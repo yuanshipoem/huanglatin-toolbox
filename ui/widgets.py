@@ -3795,7 +3795,7 @@ class AppSettingsDialog(_DialogBase):
         layout.setSpacing(6)
         title = QLabel("机器人造型")
         title.setStyleSheet(f"color:{p.text}; font-size:12px; font-weight:600;")
-        note = QLabel("造型只换剪影，配色按来源：米色 WorkBuddy、蓝色 Harness")
+        note = QLabel("造型是平台默认剪影；同平台的不同会话会自动带不同小配饰和轻微偏色，仍保留平台色系")
         note.setWordWrap(True)
         note.setStyleSheet(f"color:{p.text_tertiary}; font-size:11px;")
         self.skin_platform = SegmentBar(["WorkBuddy", "Harness"], 0)

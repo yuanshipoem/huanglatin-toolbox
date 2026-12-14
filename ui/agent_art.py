@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import random
 from dataclasses import dataclass
@@ -1463,6 +1464,107 @@ def robot_skin(value) -> str:
     return value if value in SKIN_LABELS else DEFAULT_SKIN
 
 
+# 同一平台的不同会话：在平台基础造型上再叠一件小配饰，并做一点稳定偏色。
+# 造型数固定为 8，调用方给同一平台的会话排 rank 时，8 个会话以内必然错开。
+LOOK_VARIANTS = 8
+
+
+@dataclass(frozen=True)
+class RobotLook:
+    """一个会话的稳定外观：平台剪影 + 小配饰 + 略微偏色后的三档配色。"""
+
+    skin: str = DEFAULT_SKIN
+    variant: int = 0
+    body: str = ""
+    dark: str = ""
+    light: str = ""
+
+
+def _tinted_color(hex_color: str, hue_shift: float, sat_shift: float, val_shift: float) -> str:
+    """在 HSV 空间做小幅平移：色相 ±4°、饱和度 ±4%、明度 ±4%，色系不变。"""
+    color = QColor(hex_color)
+    h, s, v, _a = color.getHsvF()
+    if h >= 0:
+        color.setHsvF(
+            (h + hue_shift) % 1.0,
+            max(0.0, min(1.0, s + sat_shift)),
+            max(0.0, min(1.0, v + val_shift)),
+            1.0,
+        )
+    return color.name()
+
+
+def look_for_session(
+    session_id: str,
+    provider: Provider,
+    base_skin: str = DEFAULT_SKIN,
+    rank: int | None = None,
+) -> RobotLook:
+    """按会话 id 生成稳定外观；同一会话每次启动都长得一样。
+
+    rank 是调用方给同平台会话排好的 0..7 序号：给了它就按序号分配配饰，
+    保证 8 个以内不撞；不给时用 id 哈希，适合单独画一只的场合。
+    偏色始终来自 id 哈希，与排序无关。
+    """
+    digest = hashlib.sha1(str(session_id or "").encode("utf-8", "surrogatepass")).digest()
+    variant = int(rank) % LOOK_VARIANTS if rank is not None else digest[0] % LOOK_VARIANTS
+    hue_shift = ((digest[1] % 9) - 4) / 360.0
+    sat_shift = ((digest[2] % 9) - 4) / 100.0
+    val_shift = ((digest[3] % 9) - 4) / 100.0
+    body, dark, light = _BODY.get(provider, _BODY[Provider.GENERIC])
+    return RobotLook(
+        skin=robot_skin(base_skin),
+        variant=variant,
+        body=_tinted_color(body, hue_shift, sat_shift, val_shift),
+        dark=_tinted_color(dark, hue_shift, sat_shift, val_shift),
+        light=_tinted_color(light, hue_shift, sat_shift, val_shift),
+    )
+
+
+def _draw_look_variant(
+    box,
+    body: QColor,
+    dark: QColor,
+    light: QColor,
+    accent: QColor,
+    variant: int,
+    hop: float,
+) -> None:
+    """在平台基础剪影上叠的小配饰。位置避开眼睛，挂在脑门/耳侧/脖子。"""
+    y = hop
+    if variant == 1:  # 右侧短天线
+        box(13, 0 + y, 1, 1, accent)
+        box(13, 1 + y, 1, 2, light)
+        box(12, 2 + y, 1, 1, dark)
+    elif variant == 2:  # 头顶一小撮呆毛
+        box(4, 1 + y, 2, 1, light)
+        box(5, 0 + y, 1, 1, light)
+        box(6, 1 + y, 1, 1, _alpha(accent.name(), 0.8))
+    elif variant == 3:  # 半透明护目镜 + 侧夹
+        box(3, 3 + y, 10, 1, _alpha(accent.name(), 0.62))
+        box(13, 3 + y, 1, 2, dark)
+    elif variant == 4:  # 头戴耳机
+        box(1, 4 + y, 2, 4, dark)
+        box(13, 4 + y, 2, 4, dark)
+        box(1, 5 + y, 1, 2, accent)
+        box(14, 5 + y, 1, 2, accent)
+        box(3, 1 + y, 10, 1, dark)
+        box(4, 0 + y, 8, 1, dark)
+    elif variant == 5:  # 贝雷帽
+        box(5, 0 + y, 6, 1, dark)
+        box(4, 1 + y, 8, 2, body)
+        box(3, 3 + y, 10, 1, accent)
+        box(7, 0 + y, 2, 1, light)
+    elif variant == 6:  # 脖子上的领结
+        box(5, 8 + y, 2, 2, _alpha(accent.name(), 0.82))
+        box(9, 8 + y, 2, 2, _alpha(accent.name(), 0.82))
+        box(7, 8 + y, 2, 2, dark)
+    elif variant == 7:  # 围巾
+        box(4, 8 + y, 8, 1, accent)
+        box(10, 9 + y, 2, 2, _alpha(accent.name(), 0.9))
+        box(10, 11 + y, 2, 1, _alpha(accent.name(), 0.55))
+
+
 def draw_robot(
     p: QPainter,
     origin: QPointF,
@@ -1473,9 +1575,21 @@ def draw_robot(
     t: float,
     seed: float,
     skin: str = DEFAULT_SKIN,
+    *,
+    look: Optional[RobotLook] = None,
 ) -> None:
-    """在 16×16 网格上画一只机器人。所有坐标都是整数格，天然对齐像素。"""
-    body, dark, light = _BODY.get(provider, _BODY[Provider.GENERIC])
+    """在 16×16 网格上画一只机器人。所有坐标都是整数格，天然对齐像素。
+
+    look 由会话决定：保留 provider 的基础色系与平台造型，只叠加小配饰和轻微偏色；
+    不传 look 时（设置页预览、待机画面）保持平台默认形象。
+    """
+    if look is not None:
+        body, dark, light = look.body, look.dark, look.light
+        skin = robot_skin(look.skin)
+        variant = look.variant
+    else:
+        body, dark, light = _BODY.get(provider, _BODY[Provider.GENERIC])
+        variant = 0
     accent = _STATE_ACCENT.get(state, AMBER)
     body_c = QColor(body)
     dark_c = QColor(dark)
@@ -1538,6 +1652,9 @@ def draw_robot(
             )
     else:
         _skin_draw(skin)(p, box, body_c, dark_c, light_c, accent_c, state, frame, hop, eyes_closed, look)
+
+    if variant:
+        _draw_look_variant(box, body_c, dark_c, light_c, accent_c, variant, hop)
 
     # 思考三点 / 打盹 zz
     if state is AgentState.THINKING:

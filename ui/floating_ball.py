@@ -1531,11 +1531,12 @@ class FloatingBall(QWidget):
         now: float,
         seed: float,
         skin: str,
+        look: Optional[art.RobotLook] = None,
     ) -> QPixmap:
         """按帧缓存机器人：这些状态只随 8fps 帧号变化，没必要每帧重画几十个矩形。"""
         frame = int(since * 8)
         closed = state is AgentState.IDLE or (now + seed) % 4.6 < 0.12
-        key = (provider, state, unit, frame, closed, skin)
+        key = (provider, state, unit, frame, closed, skin, look)
         cached = self._sprite_cache.get(key)
         if cached is not None:
             return cached
@@ -1551,7 +1552,7 @@ class FloatingBall(QWidget):
         # 整个机器人就糊成一块——这里必须吸整
         painter.translate(art.snap(side * unit, dpr), art.snap(top * unit, dpr))
         art.draw_robot(
-            painter, QPointF(0, 0), unit, provider, state, since, now, seed, skin
+            painter, QPointF(0, 0), unit, provider, state, since, now, seed, skin, look=look
         )
         painter.end()
         if len(self._sprite_cache) > 32:
@@ -1780,6 +1781,19 @@ class FloatingBall(QWidget):
             self._paint_banner(painter, content, now)
             return
 
+        # 同平台会话按 id 排序排 rank，保证 8 个以内配饰必然错开；
+        # 每个会话的偏色则由 id 哈希决定，重启后仍然稳定。
+        by_provider: dict = {}
+        for item in sessions:
+            by_provider.setdefault(item.provider, []).append(item)
+        looks: dict = {}
+        for provider_key, group in by_provider.items():
+            base_skin = self.skin_for(provider_key)
+            for rank, item in enumerate(sorted(group, key=lambda s: str(s.id))):
+                looks[id(item)] = art.look_for_session(
+                    item.id, item.provider, base_skin, rank=rank
+                )
+
         for index, session in enumerate(sessions[:visible]):
             row, col = divmod(index, cols)
             cell = QRectF(
@@ -1804,13 +1818,14 @@ class FloatingBall(QWidget):
             )
             since = max(0.0, now - session.since if session.since else 0.0)
             seed = (hash(session.id) % 100) / 10.0
-            skin = self.skin_for(session.provider)
+            look = looks.get(id(session))
+            skin = look.skin if look is not None else self.skin_for(session.provider)
             if session.state in (AgentState.WORKING, AgentState.THINKING, AgentState.IDLE):
                 # 这三态只随 8fps 帧号变化，按帧缓存成位图，每帧一次 blit 就够
                 painter.drawPixmap(
                     QPointF(sn(origin_x - unit), sn(origin_y - 8 * unit)),
                     self._robot_pixmap(
-                        session.provider, session.state, unit, since, now, seed, skin
+                        session.provider, session.state, unit, since, now, seed, skin, look
                     ),
                 )
             else:
@@ -1824,6 +1839,7 @@ class FloatingBall(QWidget):
                     now,
                     seed,
                     skin,
+                    look=look,
                 )
             if show_tape:
                 art.draw_tape(
