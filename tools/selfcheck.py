@@ -38,7 +38,7 @@ from core.models import Catalog  # noqa: E402
 from core.agents.models import AgentSession, AgentState, Provider  # noqa: E402
 from ui.main_window import MainWindow  # noqa: E402
 from ui.theme import Theme, stylesheet  # noqa: E402
-from ui.widgets import AppSettingsDialog  # noqa: E402
+from ui.settings_dialogs import AppSettingsDialog  # noqa: E402
 
 failures: list[str] = []
 
@@ -382,7 +382,7 @@ def main() -> int:
     step("硬件报告图离屏生成", report_image)
 
     def about_dialog():
-        from ui.widgets import AboutDialog
+        from ui.settings_dialogs import AboutDialog
 
         dialog = AboutDialog(catalog.app_name, catalog.subtitle, len(catalog.categories), catalog.tool_count)
         dialog.show()

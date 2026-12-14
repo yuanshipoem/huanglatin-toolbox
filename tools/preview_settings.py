@@ -20,7 +20,7 @@ from PySide6.QtWidgets import QApplication
 from core.agents.models import AgentState, Provider
 from ui import agent_art as art
 from ui.theme import Theme, stylesheet
-from ui.widgets import AppSettingsDialog
+from ui.settings_dialogs import AppSettingsDialog
 
 OUT = Path(__file__).resolve().parent.parent.parent
 

@@ -242,9 +242,8 @@ class Theme:
         return key if key in allowed else ("light" if light else "dark")
 
     @classmethod
-    def set_mode(cls_mode, mode: str) -> None:  # noqa: N805 - 保持类方法签名兼容
-        """设置顶层模式；system 模式下立即按系统方案刷新明暗态。"""
-        cls = cls_mode
+    def set_theme_mode(cls, mode: str) -> None:
+        """设置顶层模式（system/light/dark）；system 模式下立即刷新明暗态。"""
         cls.theme_mode = mode if mode in THEME_MODES else "system"
         cls.sync_system_dark()
 

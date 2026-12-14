@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import faulthandler
+import os
 import sys
 import traceback
 from pathlib import Path
@@ -127,7 +128,9 @@ def main() -> None:
     app.setFont(base_font)
 
     # 单实例：第二次启动只把已有窗口叫到前台，避免两个进程同时写数据文件
-    instance = SingleInstance("huanglatin-toolbox")
+    # HUANGLATIN_INSTANCE_KEY 只给并行测试/打包冒烟用，正式用户保持默认 key。
+    instance_key = os.environ.get("HUANGLATIN_INSTANCE_KEY", "huanglatin-toolbox")
+    instance = SingleInstance(instance_key)
     if not instance.acquire():
         if not instance.notified:
             # 旧实例拿着锁却没应答（卡在模态框、正在启动）：说清楚，别静默退出

@@ -30,6 +30,24 @@ python tools/selfcheck.py        # 真实离屏 UI 与持久化冒烟
 
 应用 logo：`assets/logo.png`（卡通黄鼹鼠），同时用作窗口图标；缺失时自动回退到内置矢量图标。
 
+## 发布与更新
+
+```bash
+pip install -r requirements-dev.txt -r requirements-build.txt
+python tools/preflight.py                    # 先跑测试 + 离屏自检
+python tools/build_release.py --dry-run      # 检查 PyInstaller / Inno Setup / 签名配置
+python tools/build_release.py                # 生成 dist/黄拉丁工具箱.exe 与安装包
+```
+
+- **产物**：`dist/黄拉丁工具箱.exe`（onefile）、`dist/HuangLatinToolbox-Setup-<版本>.exe`（Inno Setup 6，按用户安装、不要求管理员）、`dist/SHA256SUMS.txt`。
+- **版本号**：唯一来源是 `core/models.py` 的 `APP_VERSION`，同时写入关于面板、`tools/version_info.py` 生成的 exe 版本资源与安装包版本。
+- **安装包**：`packaging/installer.iss`；配置了 `assets/logo.ico`，安装到 `{autopf}\黄拉丁工具箱`；卸载不会删除 `%APPDATA%\HuangLatinToolbox` 的用户数据。
+- **代码签名**（可选）：`HUANGLATIN_SIGN_CERT`（.pfx 路径）+ `HUANGLATIN_SIGN_PASSWORD`，或 `HUANGLATIN_SIGN_THUMBPRINT` 使用证书存储；找不到证书时默认跳过，CI 发布用 `--require-sign` 强制要求。时间戳地址默认 `http://timestamp.digicert.com`，可用 `HUANGLATIN_SIGN_TIMESTAMP_URL` 覆盖。
+- **更新检查**：关于面板底部「检查更新」手动触发，只读 HTTPS 清单，不自动下载/安装。清单地址优先级：`core/update.py` 的 `UPDATE_MANIFEST_URL` > 环境变量 `HUANGLATIN_UPDATE_URL`；也可用 `python tools/make_update_manifest.py --version 1.4.2 --url https://…/HuangLatinToolbox-Setup-1.4.2.exe --notes-file notes.md --output dist/update.json` 生成清单。
+- **CI 发布**：`.github/workflows/release.yml` 在推送 `v*` 标签（或手动触发）时构建并上传产物；配置 `HUANGLATIN_SIGN_CERT_BASE64` / `HUANGLATIN_SIGN_PASSWORD` secrets 后自动签名。
+- 「内置绿色工具」打包预留 `--bundle-dir <目录>`（会放进 `bundle/`）；清单与启动路径的对接仍按 `docs/packaging-plan.md` 推进，默认不把 `passwords.txt`、用户数据或调试文件带进包。
+- 构建机还需安装 Inno Setup 6（例如 `winget install JRSoftware.InnoSetup`）；并行冒烟测试打包版时可用环境变量 `HUANGLATIN_INSTANCE_KEY` 隔离单实例锁，正式运行不要设置。
+
 ## 界面能力
 
 - **清晰渲染**：所有图标与插画按设备像素比（DPI）生成，Windows 高缩放屏上不糊；
@@ -293,6 +311,7 @@ huanglatin_toolbox/
 │   ├── clipboard.py        # 剪贴板历史：监听、去重、持久化、写回（与悬浮球解耦）
 │   ├── storage.py          # 原子写入、上一版备份、坏文件隔离
 │   ├── paths.py            # 数据目录定位：APPDATA / --data-dir / 旧数据迁移
+│   ├── update.py           # 轻量更新检查：版本比较、清单解析、HTTPS 抓取
 │   ├── launcher.py         # 启动程序、定位文件、提取系统图标
 │   ├── hardware.py         # 硬件静态信息与实时采样
 │   └── agents/             # agent 会话发现与状态推断（不依赖 Qt）
@@ -318,21 +337,31 @@ huanglatin_toolbox/
 │   └── main_window.py      # 主窗口组装与隐藏自定义模式
 ├── assets/
 │   ├── logo.png            # 应用图标（主题可选）
+│   ├── logo.ico            # PyInstaller / 安装包图标（多尺寸）
 │   └── logo_splash.png     # 启动页专用高清 logo（透明底）
+├── packaging/
+│   ├── huanglatin_toolbox.spec  # PyInstaller onefile 配置
+│   └── installer.iss       # Inno Setup 6 安装脚本
 ├── tools/
 │   ├── agent_probe.py      # 探针：不开界面打印会话与状态判定依据
 │   ├── preflight.py        # 提交前快检：编译 + pytest + selfcheck
 │   ├── selfcheck.py        # 真实离屏 UI 与持久化自检
+│   ├── version_info.py     # 生成 exe 版本资源
+│   ├── build_release.py    # 一键 exe + 安装包 + 可选签名 + SHA256
+│   ├── make_update_manifest.py  # 生成 update.json
 │   └── repro_harness_state.py  # 回归：伪造 .dsh 验证 Harness 5 种状态场景（只读，不碰真实数据）
 ├── tests/                  # pytest 单元测试（Qt 离屏，不碰真实用户数据）
-├── .github/workflows/ci.yml # GitHub Actions：Windows + pytest + selfcheck
+├── .github/workflows/ci.yml      # GitHub Actions：Windows + pytest + selfcheck
+├── .github/workflows/release.yml # 标签发布：构建、可选签名、上传产物
 ├── data/
 │   └── tools.json          # 只放出厂清单与发布设置（用户数据不在这里）
 ├── docs/
-│   └── agent-monitor-plan.md  # 悬浮球 agent 监视方案（含设计规格）
+│   ├── agent-monitor-plan.md  # 悬浮球 agent 监视方案（含设计规格）
+│   └── packaging-plan.md      # 打包策略与内置工具清单
 ├── preview/                # 预览图（`_old_scripts/` 是停用的早期截图脚本，现行脚本在 tools/）
 ├── requirements.txt
 ├── requirements-dev.txt    # 开发依赖（pytest / pytest-qt）
+├── requirements-build.txt  # 发布依赖（PyInstaller）
 └── run.bat
 ```
 

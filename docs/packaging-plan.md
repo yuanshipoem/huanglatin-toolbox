@@ -98,3 +98,13 @@
 | 大文件（视频/PDF/压缩包） | 剔除 |
 | 体积 vs 完整性 | 完整优先 |
 | passwords.txt | 2026-12-14 改：不随包分发（原"一定打包"决定作废，安全优先） |
+
+## 8. Sprint 3 已落地的发布骨架（2026-12-14）
+
+- **exe**：`packaging/huanglatin_toolbox.spec`（PyInstaller onefile，控制台关闭、exe 图标与版本资源来自 `assets/logo.ico` + `core/models.py` 的 `APP_VERSION`）。只带 `data/tools.json` 和 `assets/`，不带用户数据、`passwords.txt`、调试探针。
+- **安装包**：`packaging/installer.iss`（Inno Setup 6），把单个 exe 装到 `{autopf}\黄拉丁工具箱`，**按用户安装免管理员**；卸载保留 `%APPDATA%\HuangLatinToolbox`。
+- **一键脚本**：`tools/build_release.py`（`--dry-run` / `--skip-sign` / `--require-sign` / `--bundle-dir`），生成 `dist/HuangLatinToolbox-Setup-<版本>.exe` 和 `dist/SHA256SUMS.txt`。`--bundle-dir` 目前只把目录带进包内 `bundle/`，还没与 `data/tools.json` 的启动路径自动对接。
+- **更新检查**：`core/update.py` + 关于面板底部「检查更新」按钮；清单由 `tools/make_update_manifest.py` 生成。默认不联网、不自动下载；配置 `UPDATE_MANIFEST_URL` 或环境变量 `HUANGLATIN_UPDATE_URL` 后可用。
+- **CI**：`.github/workflows/release.yml` 在 `v*` 标签上构建；配置 `HUANGLATIN_SIGN_CERT_BASE64` / `HUANGLATIN_SIGN_PASSWORD` secrets 后自动签名，否则给未签名构建警告并继续。
+- 第 6 节剩余待办：把内置工具清单映射进 `data/tools.json`、并让启动器解析包内 `bundle/` 路径（Sprint 4 之后继续）。
+- 2026-12-14 实机验证：PyInstaller 6.22.3 构建出 43.9MB onefile；Inno Setup 6.7.3 构建出 45.6MB 安装包；静默安装 / 卸载成功且卸载清理安装目录；打包 exe 在隔离单实例键（测试环境变量 `HUANGLATIN_INSTANCE_KEY`，默认仍为 `huanglatin-toolbox`）下可正常启动并写数据目录。真实签名与 tag 发布仍需配证书后验证。
