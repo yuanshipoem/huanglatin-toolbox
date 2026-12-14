@@ -1344,14 +1344,162 @@ def draw_banner(
 # 弹幕：多条轨道，在机器人身后的屏内从右往左滚。字号随屏宽自适应。
 DANMAKU_GAP = 18.0  # 同轨相邻两条弹幕的最小间隔（像素）
 DANMAKU_TOP_CLEARANCE = 16.0  # 顶部留白：让位给「最及时的消息提醒」横幅
-DANMAKU_BOTTOM_CLEARANCE = 6.0  # 底部留白：别贴到屏底
+DANMAKU_BOTTOM_CLEARANCE = 5.0  # 底部留白：别贴到屏底
+DANMAKU_CHIP_PAD = 2.6
+DANMAKU_ICON_GAP = 2.2
+
+_DANMAKU_ICON_BY_STATE = {
+    AgentState.WORKING: "working",
+    AgentState.THINKING: "thinking",
+    AgentState.WAITING: "waiting",
+    AgentState.DONE: "done",
+    AgentState.IDLE: "idle",
+    AgentState.OFFLINE: "offline",
+}
 
 
 def danmaku_font_size(content_width: float) -> float:
-    """弹幕字号随内容宽度缩放，夹在 6~10px，让不同缩放比例下字与屏的
+    """弹幕字号随内容宽度缩放，夹在 7~11px，让不同缩放比例下字与屏的
     比例始终协调——194% 缩放下逻辑宽度小，字也会相应变小，不会挤爆或失踪。"""
-    size = content_width * 0.055
-    return max(6.0, min(10.0, size))
+    size = content_width * 0.058
+    return max(7.0, min(11.0, size))
+
+
+def danmaku_icon_for_state(state: AgentState) -> str:
+    """状态到弹幕前导图标的映射；未知状态退到一个小圆点。"""
+    return _DANMAKU_ICON_BY_STATE.get(state, "dot")
+
+
+def danmaku_label(head: str, body: str) -> str:
+    """弹幕的可读文本：名字与正文用一段留白隔开，渲染时再分色。"""
+    head = (head or "").strip()
+    body = (body or "").strip()
+    if head and body:
+        return f"{head} · {body}"
+    return head or body
+
+
+def danmaku_icon_width(font: QFont) -> float:
+    """前导图标跟着字号走，6~9px 之间，窄屏不会把小图标挤成一点。"""
+    return min(9.0, max(6.0, float(font.pixelSize()) * 0.95))
+
+
+def danmaku_item_width(font: QFont, head: str, body: str) -> float:
+    """整条弹幕（底板 + 图标 + 文本）的宽度，只在进场时算一次。"""
+    text_width = metrics_of(font).horizontalAdvance(danmaku_label(head, body))
+    return (
+        DANMAKU_CHIP_PAD * 2.0
+        + danmaku_icon_width(font)
+        + DANMAKU_ICON_GAP
+        + text_width
+    )
+
+
+def _with_alpha(color, alpha: float) -> QColor:
+    value = QColor(color)
+    value.setAlphaF(max(0.0, min(1.0, alpha)))
+    return value
+
+
+def _draw_danmaku_icon(
+    p: QPainter,
+    x: float,
+    cy: float,
+    size: float,
+    icon: str,
+    color: str,
+    phase: float,
+    fade: float,
+) -> None:
+    """画弹幕前导小图标：像素几何比字体符号更清晰，也能各自做小动效。"""
+    p.save()
+    p.setRenderHint(QPainter.Antialiasing, False)
+    p.setPen(Qt.NoPen)
+    base = QColor(color)
+
+    if icon == "working":
+        pulse = 0.78 + 0.22 * (0.5 + 0.5 * math.sin(phase * 4.4))
+        base.setAlphaF(0.94 * fade * pulse)
+        p.setBrush(base)
+        p.drawPolygon(
+            QPolygonF(
+                [
+                    QPointF(x + size * 0.12, cy - size * 0.42),
+                    QPointF(x + size * 0.84, cy),
+                    QPointF(x + size * 0.12, cy + size * 0.42),
+                ]
+            )
+        )
+        # 两条速度线：让它看起来是在往前赶，而不是静止的播放键
+        p.setBrush(_with_alpha(color, 0.55 * fade * pulse))
+        p.drawRect(QRectF(x - size * 0.16, cy - size * 0.28, size * 0.16, max(1.0, size * 0.14)))
+        p.drawRect(QRectF(x - size * 0.16, cy + size * 0.14, size * 0.16, max(1.0, size * 0.14)))
+    elif icon == "thinking":
+        dot = max(1.0, size * 0.17)
+        for index in range(3):
+            bob = math.sin(phase * 5.0 + index * 1.15)
+            alpha = 0.55 + 0.35 * (0.5 + 0.5 * bob)
+            p.setBrush(_with_alpha(color, alpha * fade))
+            dx = x + size * (0.10 + index * 0.32)
+            dy = cy - dot / 2.0 - size * 0.16 * bob
+            p.drawRect(QRectF(dx, dy, dot, dot))
+    elif icon == "waiting":
+        pulse = 0.72 + 0.28 * (0.5 + 0.5 * math.sin(phase * 4.2))
+        p.setBrush(_with_alpha(color, 0.96 * fade * pulse))
+        bar_w = max(1.2, size * 0.26)
+        p.drawRect(QRectF(x + size * 0.36, cy - size * 0.56, bar_w, size * 0.64))
+        p.drawRect(QRectF(x + size * 0.36, cy + size * 0.26, bar_w, size * 0.28))
+        # 等待越久，旁侧的小心跳越亮
+        p.setBrush(_with_alpha(color, 0.5 * fade * pulse))
+        p.drawRect(QRectF(x + size * 0.82, cy - size * 0.10, max(1.0, size * 0.14), max(1.0, size * 0.20)))
+    elif icon == "done":
+        pulse = 0.82 + 0.18 * (0.5 + 0.5 * math.sin(phase * 5.2))
+        pen = QPen(_with_alpha(color, 0.95 * fade * pulse), max(1.0, size * 0.17))
+        pen.setCapStyle(Qt.SquareCap)
+        p.setPen(pen)
+        p.setBrush(Qt.NoBrush)
+        p.drawLine(QPointF(x + size * 0.10, cy + size * 0.02), QPointF(x + size * 0.36, cy + size * 0.30))
+        p.drawLine(QPointF(x + size * 0.36, cy + size * 0.30), QPointF(x + size * 0.86, cy - size * 0.38))
+        # 小星点
+        p.setPen(Qt.NoPen)
+        p.setBrush(_with_alpha(color, 0.75 * fade * pulse))
+        star = max(1.0, size * 0.13)
+        p.drawRect(QRectF(x + size * 0.78, cy - size * 0.58, star, star))
+    elif icon == "idle":
+        p.setBrush(_with_alpha(color, 0.55 * fade))
+        for index, width in enumerate((0.22, 0.34, 0.5)):
+            p.drawRect(
+                QRectF(
+                    x + size * 0.10,
+                    cy - size * 0.30 + index * size * 0.28,
+                    size * width,
+                    max(1.0, size * 0.13),
+                )
+            )
+    elif icon == "broadcast":
+        pulse = 0.70 + 0.30 * (0.5 + 0.5 * math.sin(phase * 2.8))
+        p.setBrush(_with_alpha(color, 0.90 * fade * pulse))
+        p.drawPolygon(
+            QPolygonF(
+                [
+                    QPointF(x + size * 0.48, cy - size * 0.46),
+                    QPointF(x + size * 0.92, cy),
+                    QPointF(x + size * 0.48, cy + size * 0.46),
+                    QPointF(x + size * 0.04, cy),
+                ]
+            )
+        )
+    elif icon == "offline":
+        pen = QPen(_with_alpha(color, 0.9 * fade), max(1.0, size * 0.16))
+        pen.setCapStyle(Qt.SquareCap)
+        p.setPen(pen)
+        p.drawLine(QPointF(x + size * 0.18, cy - size * 0.34), QPointF(x + size * 0.78, cy + size * 0.34))
+        p.drawLine(QPointF(x + size * 0.78, cy - size * 0.34), QPointF(x + size * 0.18, cy + size * 0.34))
+    else:
+        p.setBrush(_with_alpha(color, 0.85 * fade))
+        dot = max(1.0, size * 0.20)
+        p.drawRect(QRectF(x + size * 0.38, cy - dot / 2.0, dot, dot))
+    p.restore()
 
 
 def draw_danmaku(
@@ -1362,10 +1510,9 @@ def draw_danmaku(
 ) -> None:
     """屏内滚动弹幕：机器人身后实时滚过的 agent 信息。
 
-    内容是「状态 + 会话名 + 短详情」拼成的一条；轨道数随屏幕高度伸缩，
-    每条在自己的行里从右往左匀速飘过，各行均分屏高、互不重叠。
-    顶部留出一段空白（DANMAKU_TOP_CLEARANCE），让位给「最及时的消息提醒」
-    横幅——弹幕只在空白区之下滚动，绝不压到顶部提醒。
+    每条弹幕是一块半透明 HUD 小牌：状态色前导图标 + 亮色会话名 + 柔和正文，
+    状态决定图标的呼吸/闪动节奏；文字在右缘 24px 淡入、离场 24px 淡出，
+    进入时从下方轻托 2px。机器人永远是主角，弹幕只压低亮度从身后流过去。
     """
     if lanes is None:
         return
@@ -1376,32 +1523,106 @@ def draw_danmaku(
     p.setRenderHint(QPainter.Antialiasing, False)
     font = _cjk(danmaku_font_size(content.width()))
     p.setFont(font)
+    metrics = metrics_of(font)
     lane_count = len(rows)
-    line_h = QFontMetricsF(font).height() + 4.0
-    # 顶部留白 + 底部也收一点，弹幕区整体居中于「下方」这块可用空间
+    line_h = metrics.height() + 5.0
     usable_top = content.top() + DANMAKU_TOP_CLEARANCE
     usable_h = content.height() - DANMAKU_TOP_CLEARANCE - DANMAKU_BOTTOM_CLEARANCE
     top = usable_top + (usable_h - lane_count * line_h) / 2.0
+
     for lane_index, lane in enumerate(rows):
-        # 各行均分：第 i 行的基线在 top + i*line_h + 字高（baseline 略下沉）
-        baseline_y = top + lane_index * line_h + QFontMetricsF(font).ascent()
+        row_top = top + lane_index * line_h
+        baseline_y = row_top + (line_h - metrics.height()) / 2.0 + metrics.ascent()
         for item in lane:
-            # 文字左缘 = 屏幕右缘 - offset（offset 匀速递增 → 文字匀速左移）
             left = content.right() - item.offset
             right = left + item.width
             if right < content.left() or left > content.right():
                 continue
-            # 进场：文字左缘刚过屏幕右缘，用 24px 淡入；
+
+            # 进场：文字左缘刚过屏幕右缘，24px 淡入并轻托 2px；
             # 出场：文字右缘快出屏幕左缘，用 24px 淡出。
             fade = 1.0
+            entering = False
             if right > content.right():
                 fade = max(0.0, min(1.0, (content.right() - left) / 24.0))
+                entering = True
             elif right < content.left() + 24.0:
                 fade = max(0.0, min(1.0, (right - content.left()) / 24.0))
             if fade <= 0.02:
                 continue
-            p.setPen(_alpha(item.color, 0.85 * fade))
-            p.drawText(QPointF(left, baseline_y), item.text)
+
+            icon = getattr(item, "icon", "dot") or "dot"
+            head = getattr(item, "head", "") or ""
+            body = getattr(item, "body", "") or ""
+            if head or body:
+                label = danmaku_label(head, body)
+            else:
+                label = getattr(item, "text", "")
+            phase = t + float(getattr(item, "seed", 0.0))
+            if icon == "waiting":
+                pulse = 0.74 + 0.26 * (0.5 + 0.5 * math.sin(phase * 4.2))
+            elif icon == "done":
+                pulse = 0.86 + 0.14 * (0.5 + 0.5 * math.sin(phase * 5.2))
+            elif icon == "working":
+                pulse = 0.90 + 0.10 * (0.5 + 0.5 * math.sin(phase * 4.4))
+            else:
+                pulse = 1.0
+            lift = (1.0 - fade) * 2.0 if entering else 0.0
+            item_top = row_top + lift
+            item_base = baseline_y + lift
+            chip = QRectF(left, item_top + 0.8, item.width, line_h - 1.6)
+
+            # 半透明状态色底板 + 左侧 1.4px 色条：在 CRT 暗底上更醒目，仍然很轻
+            p.setPen(Qt.NoPen)
+            p.setBrush(_with_alpha(item.color, 0.10 * fade * pulse))
+            p.drawRoundedRect(chip, 2.2, 2.2)
+            p.setBrush(_with_alpha(item.color, 0.62 * fade * pulse))
+            p.drawRect(QRectF(left + 0.6, item_top + 1.4, 1.4, line_h - 2.8))
+
+            icon_size = danmaku_icon_width(font)
+            icon_x = left + DANMAKU_CHIP_PAD
+            _draw_danmaku_icon(
+                p, icon_x, item_top + line_h / 2.0, icon_size, icon, item.color, phase, fade * pulse
+            )
+            text_x = icon_x + icon_size + DANMAKU_ICON_GAP
+
+            # 文字下的 1px 暗影：轻但能让 7px 字在亮场景/暖灯下也立得住
+            p.setPen(_with_alpha("#000000", 0.52 * fade))
+            p.drawText(QPointF(text_x + 0.6, item_base + 0.6), label)
+
+            if head and body:
+                head_color = _with_alpha(item.color, 0.96 * fade * pulse)
+                body_color = _mix(item.color, "#F2EAD8", 0.58)
+                body_color.setAlphaF(max(0.0, min(1.0, 0.74 * fade * pulse)))
+                p.setPen(head_color)
+                p.drawText(QPointF(text_x, item_base), head)
+                p.setPen(body_color)
+                p.drawText(
+                    QPointF(text_x + metrics.horizontalAdvance(head), item_base),
+                    f" · {body}",
+                )
+            elif head:
+                p.setPen(_with_alpha(item.color, 0.94 * fade * pulse))
+                p.drawText(QPointF(text_x, item_base), head)
+            else:
+                body_color = _mix(item.color, "#F2EAD8", 0.58)
+                body_color.setAlphaF(max(0.0, min(1.0, 0.78 * fade * pulse)))
+                p.setPen(body_color)
+                p.drawText(QPointF(text_x, item_base), body)
+
+            # 工作中的小光标在底板右沿一闪一闪：像正在敲字
+            if icon == "working":
+                blink = 0.25 + 0.75 * (0.5 + 0.5 * math.sin(phase * 7.0))
+                p.setPen(Qt.NoPen)
+                p.setBrush(_with_alpha(item.color, 0.70 * fade * blink))
+                p.drawRect(
+                    QRectF(
+                        left + item.width - DANMAKU_CHIP_PAD + 0.6,
+                        item_top + line_h * 0.28,
+                        max(1.0, 1.2),
+                        line_h * 0.44,
+                    )
+                )
     p.restore()
 
 

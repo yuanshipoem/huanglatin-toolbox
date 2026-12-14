@@ -45,7 +45,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QApplication, QMenu, QWidget
 
-from core.agents.models import AgentSession, AgentState
+from core.agents.models import AgentSession, AgentState, Provider
 
 from . import agent_art as art
 from . import water_art, weather_art as wa
@@ -65,6 +65,48 @@ STATE_COLOR = {
     AgentState.IDLE: art.DIM,
     AgentState.OFFLINE: art.SNOW,
 }
+
+# 工具名 → 短促的中文动作。弹幕只有 6~10px 字，宁可说「跑命令」也不甩一串
+# 英文标识符；匹配用子串，兼容 shell_exec / functions.bash / WebSearch 等写法。
+_TOOL_ACTION_RULES = (
+    (("web", "fetch", "http", "url", "browser", "联网"), "查资料"),
+    (("test", "pytest", "unittest", "jest"), "跑测试"),
+    (("bash", "shell", "terminal", "cmd", "powershell", "exec", "run"), "跑命令"),
+    (("image", "screenshot", "看图"), "看图"),
+    (("notebook", "笔记"), "改笔记"),
+    (("todo", "plan", "计划"), "列清单"),
+    (("task", "agent", "subagent", "delegate", "派活"), "派活"),
+    (("edit", "write", "apply_patch", "patch", "replace", "修改"), "改代码"),
+    (("read", "cat", "view", "open", "读取"), "翻文件"),
+    (("glob", "find", "ls", "list", "tree", "查找文件"), "找文件"),
+    (("grep", "search", "ripgrep", "rg", "搜代码"), "搜代码"),
+    (("python", "script", "脚本"), "跑脚本"),
+    (("整理回复", "回复", "reply"), "组织回复"),
+)
+
+
+def _describe_tool(detail: str) -> str:
+    """把工具名压缩成弹幕可读的中文动作，如 Bash → 跑命令。"""
+    raw = (detail or "").strip()
+    if not raw:
+        return ""
+    lowered = raw.lower()
+    short = lowered.rsplit(".", 1)[-1]
+    for needles, verb in _TOOL_ACTION_RULES:
+        if any(needle in short or needle in raw for needle in needles):
+            return verb
+    name = art.elide(raw.split()[0], 8, 12) or "工具"
+    return f"调用 {name}"
+
+
+def _provider_label(provider: Provider) -> str:
+    """弹幕里只给两个真实来源起名字，泛型来源不硬凑一个英文名。"""
+    value = getattr(provider, "value", str(provider))
+    if value == "workbuddy":
+        return "WorkBuddy"
+    if value == "harness":
+        return "Harness"
+    return ""
 
 # 赛博怀表圆片配色：金属表壳 + 辉光管（Nixie）橙红数字（深色模式）
 _NIXIE = "#FF9A3C"        # 辉光管主辉光（经典霓虹橙）
@@ -185,15 +227,29 @@ def _qt_safe_callbacks(cls):
 
 
 class _DanmakuItem:
-    """一条滚动弹幕：文案、颜色、当前偏移（右缘离屏右缘的像素）。"""
+    """一条滚动弹幕：文案、状态色与 HUD 小牌的各个组成段。"""
 
-    __slots__ = ("text", "color", "offset", "width")
+    __slots__ = ("text", "color", "offset", "width", "icon", "head", "body", "seed")
 
-    def __init__(self, text: str, color: str, offset: float, width: float):
+    def __init__(
+        self,
+        text: str,
+        color: str,
+        offset: float,
+        width: float,
+        icon: str = "dot",
+        head: str = "",
+        body: str = "",
+        seed: float = 0.0,
+    ):
         self.text = text
         self.color = color
         self.offset = offset
         self.width = width
+        self.icon = icon
+        self.head = head
+        self.body = body
+        self.seed = seed
 
 
 class _DanmakuLanes:
@@ -1576,13 +1632,14 @@ class FloatingBall(QWidget):
 
         # 轨道数 = 可用高度能放几行（顶部/底部留白后，字高约 10px，行距再留呼吸）
         font = art._cjk(art.danmaku_font_size(content.width()))
-        line_h = QFontMetricsF(font).height() + 4.0
+        metrics = QFontMetricsF(font)
+        line_h = metrics.height() + 5.0
         usable_h = (
             content.height()
             - art.DANMAKU_TOP_CLEARANCE
             - art.DANMAKU_BOTTOM_CLEARANCE
         )
-        lane_count = max(2, min(8, int(usable_h / line_h)))
+        lane_count = max(2, min(4, int(usable_h / line_h)))
         self._lanes.resize(lane_count)
 
         if self._last_danmaku == 0.0:
@@ -1633,81 +1690,151 @@ class FloatingBall(QWidget):
         lane_index = candidates[0][0]
         lane = self._lanes.rows[lane_index]
 
-        text, color = self._next_danmaku(lane_index)
+        text, color, icon, head, body = self._next_danmaku(lane_index, now)
         if not text:
             return
-        width = QFontMetricsF(font).horizontalAdvance(text)
+        if head or body:
+            width = art.danmaku_item_width(font, head, body)
+        else:
+            width = metrics.horizontalAdvance(text)
         # 新弹幕左缘放在屏幕右缘 + 间隔处，整条从右侧滑入
-        lane.append(_DanmakuItem(text, color, -gap, width))
+        lane.append(
+            _DanmakuItem(
+                text,
+                color,
+                -gap,
+                width,
+                icon=icon,
+                head=head,
+                body=body,
+                seed=(now * 0.37 + lane_index * 0.87) % 6.283,
+            )
+        )
         # 记下下次允许进场的时间：基础间隔 + 按文案长短加点余量，长句多歇一会
-        hold = 1.1 + min(0.9, width / content.width() * 1.4)
+        hold = 1.0 + min(1.0, width / max(1.0, content.width()) * 1.4)
         self._danmaku_next_at = now + hold
 
-    def _next_danmaku(self, lane_index: int):
-        """按当前会话状态生成一条弹幕文案，返回 (text, color)。
+    def _next_danmaku(self, lane_index: int, now: float = 0.0):
+        """按当前会话状态生成一条弹幕，返回 (text, color, icon, head, body)。
 
-        为让弹幕不显得重复，做了两件事：
-        - 每种状态备多句模板，轮转着用；
-        - 用最近发出的文案去重，同一「会话 + 模板」短时间内不再出现。
+        内容分两层：
+        - 单会话：状态色图标 + 会话名 + 随状态/工具/项目/耗时变化的中文短句；
+        - 全局简报：会话多于一个时，每 5 条插一条汇总（在线数、在忙/等你/刚完成），
+          让弹幕不只是各个会话的独白，也有整屏的节奏。
+        同一「名字 + 正文」在最近 24 条内不重复；若全被最近用过，轮转最旧的一条。
         """
         if not self._sessions:
-            return "", art.AMBER
+            return "", art.AMBER, "dot", "", ""
         active = [s for s in self._sessions if s.state is not AgentState.OFFLINE]
         if not active:
-            return "", art.AMBER
+            return "", art.AMBER, "dot", "", ""
+        now = now or time.time()
         # 用一个稳定递增的序号轮转，各轨道起点错开、互不复读同一条
         self._danmaku_seq = getattr(self, "_danmaku_seq", 0) + 1
-        session = active[(self._danmaku_seq + lane_index) % len(active)]
-        color = STATE_COLOR.get(session.state, art.AMBER)
-        name = session.display_title
-        detail = session.detail.strip()
-        age = session.age_text()
+        seq = self._danmaku_seq
 
-        # 每种状态的多种说法，轮转着用，让弹幕不显得单调
-        if session.state is AgentState.WORKING:
-            if detail:
-                variants = [
-                    f"▶ {name} · {detail}",
-                    f"⚙ {name} 正在处理",
-                    f"… {name} 忙活着",
-                ]
-            else:
-                variants = [f"▶ {name} 干活中", f"⚙ {name} 正在处理", f"… {name} 忙活着"]
-        elif session.state is AgentState.THINKING:
-            if detail:
-                variants = [
-                    f"… {name} · {detail}",
-                    f"◌ {name} 思考中",
-                    f"≋ {name} 推演中",
-                ]
-            else:
-                variants = [f"… {name} 在思考", f"◌ {name} 思考中", f"≋ {name} 推演中"]
-        elif session.state is AgentState.WAITING:
-            variants = [
-                f"✓ {name} 等你确认",
-                f"☐ {name} 已完成，待你定夺",
-                f"❯ {name} 就等你一句话",
+        busy_n = sum(1 for s in active if s.is_busy)
+        waiting_n = sum(1 for s in active if s.state is AgentState.WAITING)
+        done_n = sum(1 for s in active if s.state is AgentState.DONE or s.just_done(now))
+        aggregate = len(active) > 1 and seq % 5 == 0
+
+        if aggregate:
+            color = art.PHOSPHOR
+            icon = "broadcast"
+            head = "简报"
+            body_options = [
+                f"{len(active)} 个会话在线 · {busy_n} 个在忙",
+                f"{busy_n} 个在忙 / {len(active)} 个在线",
+                f"{waiting_n} 个会话正在等你" if waiting_n else f"画面里还有 {len(active)} 个会话",
+                f"{done_n} 个刚交付，去看看吧" if done_n else f"共 {len(active)} 个会话，各忙各的",
+                f"眼下 {waiting_n} 个等你 · {busy_n} 个在忙",
             ]
-        elif session.state is AgentState.DONE:
-            variants = [f"★ {name} 刚完成", f"✓ {name} 收工了", f"🎉 {name} 搞定"]
-        else:  # IDLE
-            if age:
-                variants = [f"· {name} 空闲 {age}", f"· {name} 待命中", f"· {name} 歇着呢"]
+        else:
+            session = active[(seq + lane_index) % len(active)]
+            state = session.state
+            color = STATE_COLOR.get(state, art.AMBER)
+            icon = art.danmaku_icon_for_state(state)
+            head = art.elide(session.display_title.strip() or "未命名会话", 8, 12) or "未命名会话"
+            action = _describe_tool(session.detail)
+            age = session.age_text(now)
+            project = art.elide(session.project.strip(), 6, 10) if session.project.strip() else ""
+            provider = _provider_label(session.provider)
+
+            if state is AgentState.WORKING:
+                if action:
+                    body_options = [
+                        f"正在{action}",
+                        f"还在{action}",
+                        f"专心{action}",
+                        f"{action}中" + (f" · {age}" if age else ""),
+                        f"{provider} · {action}" if provider else f"正在{action}",
+                    ]
+                    if project:
+                        body_options.append(f"{project} · {action}")
+                else:
+                    body_options = [
+                        "正在敲键盘" + (f" · 已跑 {age}" if age else ""),
+                        "忙得正起劲",
+                        "埋头干活中",
+                        f"{provider} · 在线干活" if provider else "手指在键盘上飞",
+                        "这一轮还没完",
+                    ]
+            elif state is AgentState.THINKING:
+                body_options = [
+                    "正在推演中" + (f" · {age}" if age else ""),
+                    "把步骤拆开来想",
+                    "在脑子里跑方案",
+                    "灵光一闪之前",
+                    "认真琢磨中",
+                    f"{provider} · 帮你想主意" if provider else "仔细盘一盘",
+                ]
+                if project:
+                    body_options.append(f"{project} · 正在构思")
+            elif state is AgentState.WAITING:
+                wait_age = f" · {age}" if age else ""
+                body_options = [
+                    "等你确认" + wait_age,
+                    "把球传给你了",
+                    "就差你一句话",
+                    "来验收一下吧",
+                    "等你回一声",
+                    "待你定夺" + wait_age,
+                ]
+            elif state is AgentState.DONE:
+                body_options = [
+                    "收工了，来验收",
+                    "又搞定一件",
+                    "交付完成",
+                    "值得鼓个掌",
+                    "刚刚交卷",
+                    "成果已就绪",
+                ]
+            elif state is AgentState.IDLE:
+                idle_age = f" · 静了 {age}" if age else ""
+                body_options = [
+                    "歇着呢" + idle_age,
+                    "待命中",
+                    "暂时安静",
+                    "喝口茶等你",
+                    "在后台打盹",
+                ]
             else:
-                variants = [f"· {name} 空闲", f"· {name} 待命中", f"· {name} 歇着呢"]
+                body_options = ["暂时离线", "不在状态", "等它回来"]
 
         # 去重：最近发过的「完整文案」不再重复。宁可换一句，也不让同一条
-        # 在短时间内刷屏。窗口取最近 12 条，覆盖约十余秒内的所有弹幕。
+        # 在短时间内刷屏。窗口取最近 24 条，覆盖约十余秒内的所有弹幕。
         self._danmaku_recent = getattr(self, "_danmaku_recent", [])
-        chosen = next((t for t in variants if t not in self._danmaku_recent), None)
+        pairs = [(f"{head} · {body}", body) for body in body_options if body]
+        chosen = next((pair for pair in pairs if pair[0] not in self._danmaku_recent), None)
         if chosen is None:
-            # 三句都在最近出现过（极端：长时间状态不变且只有一条会话）：
-            # 退而求其次，用最久没出现的那句，避免总是重复同一句
-            chosen = variants[len(self._danmaku_recent) % len(variants)]
-        self._danmaku_recent.append(chosen)
-        if len(self._danmaku_recent) > 12:
-            self._danmaku_recent = self._danmaku_recent[-12:]
-        return chosen, color
+            # 全部都在最近出现过（极端：长时间状态不变且只有一条会话）：
+            # 退而求其次，轮转最旧的那句，避免总是重复同一句
+            chosen = pairs[len(self._danmaku_recent) % len(pairs)]
+        full, body = chosen
+        self._danmaku_recent.append(full)
+        if len(self._danmaku_recent) > 24:
+            self._danmaku_recent = self._danmaku_recent[-24:]
+        return full, color, icon, head, body
 
     def _paint_screen(self, painter: QPainter, content: QRectF, now: float) -> None:
         # 水屏：工具箱在喝水页时，小电脑屏幕切成整屏像素水缸
