@@ -128,6 +128,18 @@ def _alpha(hex_color: str, alpha: float) -> QColor:
     return color
 
 
+def _mix(a, b, t: float) -> QColor:
+    """两个颜色按比例混一档：给像素画补中间调、手部亮色和脚底暗部用。"""
+    ca, cb = QColor(a), QColor(b)
+    t = max(0.0, min(1.0, float(t)))
+    return QColor(
+        round(ca.red() + (cb.red() - ca.red()) * t),
+        round(ca.green() + (cb.green() - ca.green()) * t),
+        round(ca.blue() + (cb.blue() - ca.blue()) * t),
+        round(ca.alpha() + (cb.alpha() - ca.alpha()) * t),
+    )
+
+
 def device_pixmap(width: float, height: float, ratio: float) -> QPixmap:
     """按设备像素开一张透明位图，逻辑尺寸与请求值严格对齐。
 
@@ -1443,6 +1455,17 @@ def robot_size(unit: int) -> int:
     return 16 * unit
 
 
+# 像素动画帧率：8fps 太"省电"，工作/思考时会给手臂一点更利索的节奏；
+# 缓存键与 draw_robot 共用这一个值，改这里两边不会错帧。
+ROBOT_FPS = 12
+BLINK_PERIOD = 4.6
+
+
+def blink_at(t: float, seed: float) -> bool:
+    """眨眼时间：调用方与绘制端共用，缓存键里的 closed 才不会和画面不同步。"""
+    return (t + seed) % BLINK_PERIOD < 0.12
+
+
 # 机器人造型：ids 写进 state.json，labels 给设置页的挑选手牌用。
 # 造型只管"剪影"，配色仍按 provider 走——挑了自己喜欢的形状，也还分得清
 # 哪只是 WorkBuddy（米色）、哪只是 Harness（蓝色）。
@@ -1529,6 +1552,7 @@ def _draw_look_variant(
     accent: QColor,
     variant: int,
     hop: float,
+    frame: int = 0,
 ) -> None:
     """在平台基础剪影上叠的小配饰。位置避开眼睛，挂在脑门/耳侧/脖子。"""
     y = hop
@@ -1536,33 +1560,47 @@ def _draw_look_variant(
         box(13, 0 + y, 1, 1, accent)
         box(13, 1 + y, 1, 2, light)
         box(12, 2 + y, 1, 1, dark)
+        # 顶端信号点轻轻闪
+        if (frame // 3) % 2 == 0:
+            box(14, 0 + y, 1, 1, _alpha(light.name(), 0.65))
     elif variant == 2:  # 头顶一小撮呆毛
+        sway = 1 if (frame // 4) % 2 else 0
         box(4, 1 + y, 2, 1, light)
-        box(5, 0 + y, 1, 1, light)
+        box(5 + sway, 0 + y, 1, 1, light)
         box(6, 1 + y, 1, 1, _alpha(accent.name(), 0.8))
     elif variant == 3:  # 半透明护目镜 + 侧夹
         box(3, 3 + y, 10, 1, _alpha(accent.name(), 0.62))
         box(13, 3 + y, 1, 2, dark)
+        # 一道高光沿镜片慢慢扫过去
+        glint = 4 + (frame // 3) % 7
+        box(glint, 3 + y, 1, 1, _alpha(light.name(), 0.55))
     elif variant == 4:  # 头戴耳机
+        pulse = 0.5 + 0.5 * (0.5 + 0.5 * math.sin(frame * 0.55))
         box(1, 4 + y, 2, 4, dark)
         box(13, 4 + y, 2, 4, dark)
-        box(1, 5 + y, 1, 2, accent)
-        box(14, 5 + y, 1, 2, accent)
+        box(1, 5 + y, 1, 2, _alpha(accent.name(), 0.55 + 0.35 * pulse))
+        box(14, 5 + y, 1, 2, _alpha(accent.name(), 0.55 + 0.35 * pulse))
         box(3, 1 + y, 10, 1, dark)
         box(4, 0 + y, 8, 1, dark)
+        box(6, 0 + y, 2, 1, _alpha(light.name(), 0.35))
     elif variant == 5:  # 贝雷帽
-        box(5, 0 + y, 6, 1, dark)
-        box(4, 1 + y, 8, 2, body)
-        box(3, 3 + y, 10, 1, accent)
-        box(7, 0 + y, 2, 1, light)
+        tilt = 1 if (frame // 6) % 2 else 0
+        box(5 + tilt, 0 + y, 6, 1, dark)
+        box(4 + tilt, 1 + y, 8, 2, body)
+        box(3 + tilt, 3 + y, 10, 1, accent)
+        box(7 + tilt, 0 + y, 2, 1, light)
     elif variant == 6:  # 脖子上的领结
-        box(5, 8 + y, 2, 2, _alpha(accent.name(), 0.82))
-        box(9, 8 + y, 2, 2, _alpha(accent.name(), 0.82))
+        spread = 1 if (frame // 4) % 2 else 0
+        box(5 - spread, 8 + y, 2, 2, _alpha(accent.name(), 0.82))
+        box(9 + spread, 8 + y, 2, 2, _alpha(accent.name(), 0.82))
         box(7, 8 + y, 2, 2, dark)
+        box(7, 8 + y, 2, 1, _alpha(light.name(), 0.25))
     elif variant == 7:  # 围巾
+        tail = 1 if (frame // 4) % 2 else 0
         box(4, 8 + y, 8, 1, accent)
         box(10, 9 + y, 2, 2, _alpha(accent.name(), 0.9))
-        box(10, 11 + y, 2, 1, _alpha(accent.name(), 0.55))
+        box(10 + tail, 11 + y, 2, 1, _alpha(accent.name(), 0.55))
+        box(5, 8 + y, 2, 1, _alpha(light.name(), 0.18))
 
 
 def draw_robot(
@@ -1606,32 +1644,42 @@ def draw_robot(
     def box(x: float, y: float, w: float, h: float, color: QColor) -> None:
         p.fillRect(QRectF(x, y, w, h), color)
 
-    frame = int(t_state * 8)  # 8fps 帧步进：像素动画的"顿"本身就是复古感
-    blink = (t + seed) % 4.6 < 0.12
+    frame = int(t_state * ROBOT_FPS)
+    blink = blink_at(t, seed)
     hop = 0.0
     if state is AgentState.DONE:
-        phase = min(1.0, t_state / 0.32)
-        hop = -2.0 * math.sin(math.pi * phase)
-    elif state is AgentState.IDLE:
-        hop = 0.0
+        # 完成时连蹦两下，整格跳，像素边缘保持利落
+        phase = min(1.0, t_state / 0.65)
+        hop = round(-2.2 * abs(math.sin(math.pi * 2 * phase)) * (1.0 - phase * 0.25))
 
-    # 光环：在机器人背后
+    # 光环：在机器人背后，虚线随等待时间流动
     if state is AgentState.WAITING:
         pulse = 0.55 + 0.45 * (0.5 + 0.5 * math.sin(t * 2.6))
         pen = QPen(_alpha(HOT, 0.55 * pulse), 0.55)
         pen.setStyle(Qt.CustomDashLine)
         pen.setDashPattern([1.6, 1.4])
+        pen.setDashOffset(-(t * 1.8) % 3.0)
         p.setPen(pen)
         p.setBrush(Qt.NoBrush)
         p.drawEllipse(QPointF(8, 8 + hop), 7.6, 7.6)
         p.setPen(Qt.NoPen)
 
-    # 星星：完成瞬间头顶一颗（放大一点，小尺寸下也读得出来）
+    # 星星 + 四散的碎光：完成瞬间头顶亮起来
     if state is AgentState.DONE:
         size = 1.0 + 0.2 * math.sin(min(1.0, t_state / 3.0) * math.pi * 4)
         cx, cy = 8.0, -2.6 + hop
         box(cx - 1.5 * size, cy - 0.5, 3.0 * size, 1, accent_c)
         box(cx - 0.5, cy - 1.5 * size, 1, 3.0 * size, accent_c)
+        for index, (sx, sy) in enumerate(((1.0, -0.5), (14.8, 0.5), (2.2, 4.0), (13.6, 6.2))):
+            drift = (t_state * (1.3 + index * 0.17) + index * 0.41) % 1.0
+            alpha = max(0.0, 0.95 * (1.0 - drift))
+            color = QColor(accent if index % 2 == 0 else "#FFE7B8")
+            color.setAlphaF(alpha)
+            yy = sy - drift * 2.2 + hop
+            box(sx, yy, 1, 1, color)
+            if index % 2 == 0:
+                box(sx - 1, yy, 1, 1, QColor(color.red(), color.green(), color.blue(), int(alpha * 55)))
+                box(sx + 1, yy, 1, 1, QColor(color.red(), color.green(), color.blue(), int(alpha * 55)))
 
     # 眼睑/表情参数
     eyes_closed = state is AgentState.IDLE or blink
@@ -1654,15 +1702,23 @@ def draw_robot(
         _skin_draw(skin)(p, box, body_c, dark_c, light_c, accent_c, state, frame, hop, eyes_closed, look)
 
     if variant:
-        _draw_look_variant(box, body_c, dark_c, light_c, accent_c, variant, hop)
+        _draw_look_variant(box, body_c, dark_c, light_c, accent_c, variant, hop, frame)
 
-    # 思考三点 / 打盹 zz
+    # 思考三点：逐帧浮起，像在脑子里数拍子
     if state is AgentState.THINKING:
         step = (frame // 2) % 3
         for index in range(3):
             on = index <= step
-            color = _alpha(accent, 0.95 if on else 0.25)
-            box(6 + index * 2, -2.4 + hop, 1, 1, color)
+            color = _alpha(accent, 0.95 if on else 0.22)
+            bob = 1 if (frame // 2 + index) % 2 else 0
+            box(6 + index * 2, -3 + hop - bob, 1, 1, color)
+            if on:
+                box(6 + index * 2, -3 + hop - bob, 1, 1, color)
+    elif state is AgentState.WAITING:
+        # 举手之外再加一枚闪烁的小“！”，从上半身外沿冒出来
+        if (frame // 3) % 2 == 0:
+            box(14.6, 2.0 + hop, 1, 2, accent_c)
+            box(14.6, 4.6 + hop, 1, 1, _alpha(accent, 0.65))
     elif state is AgentState.IDLE:
         float_y = (t_state * 1.1) % 3.0
         alpha = max(0.0, 0.7 - float_y * 0.22)
@@ -1672,7 +1728,7 @@ def draw_robot(
         p.drawText(QRectF(9.8, -2.4 - float_y, 3, 3), Qt.AlignLeft | Qt.AlignVCenter, "z")
         p.drawText(QRectF(11.6, -4.2 - float_y, 3, 3), Qt.AlignLeft | Qt.AlignVCenter, "z")
 
-    # 掉线：三条雪花横条 + 整体变暗
+    # 掉线：三条雪花横条
     if state is AgentState.OFFLINE:
         p.setBrush(_alpha(SNOW, 0.5))
         for index in range(3):
@@ -1685,127 +1741,257 @@ def _draw_workbuddy(p, box, body, dark, light, accent, state, frame, hop, closed
     """圆头、双圆眼、耳钮、栅格嘴——像台老式收音机。
 
     骨架固定为「头 1..7 / 脖子空一行 / 身体 9..12 / 腿 13..14」，
-    中间那行必须留空，否则头和身子会糊成一整块。
+    中间那行主体留空，只在正中补一小段暗色脖子，否则头和身子会糊成一整块。
     """
     y = hop
-    # 耳钮
+    # 耳钮：亮面 + 底部暗边，左耳带状态灯
     box(2, 3 + y, 2, 3, body)
     box(12, 3 + y, 2, 3, body)
+    box(2, 4 + y, 1, 1, _mix(body, light, 0.55))
+    box(12, 4 + y, 1, 1, _mix(body, light, 0.55))
+    box(2, 5 + y, 2, 1, _mix(body, dark, 0.28))
+    box(12, 5 + y, 2, 1, _mix(body, dark, 0.28))
     box(2, 3 + y, 1, 1, accent if state is AgentState.WORKING else light)
-    # 头（1px 切角模拟圆头）
+    if state in (AgentState.WAITING, AgentState.DONE):
+        box(13, 3 + y, 1, 1, accent)
+    # 头（1px 切角模拟圆头）+ 高光/右侧阴影
     box(5, 1 + y, 6, 1, body)
     box(4, 2 + y, 8, 5, body)
     box(5, 7 + y, 6, 1, body)
+    box(5, 1 + y, 2, 1, light)
+    box(11, 2 + y, 1, 5, _mix(body, dark, 0.22))
+    box(5, 7 + y, 6, 1, _mix(body, dark, 0.14))
+    # 脸颊一点暖色
+    cheek = _alpha(accent.name(), 0.32)
+    box(4, 5 + y, 1, 1, cheek)
+    box(11, 5 + y, 1, 1, cheek)
     # 眼睛
-    if closed:
+    if state is AgentState.DONE:
+        box(5, 4 + y, 2, 1, dark)
+        box(6, 3 + y, 1, 1, dark)
+        box(9, 4 + y, 2, 1, dark)
+        box(10, 3 + y, 1, 1, dark)
+    elif state is AgentState.OFFLINE:
+        for ex in (5, 9):
+            box(ex, 3 + y, 1, 1, dark)
+            box(ex + 1, 4 + y, 1, 1, dark)
+            box(ex + 1, 3 + y, 1, 1, dark)
+            box(ex, 4 + y, 1, 1, dark)
+    elif closed:
         box(5, 4 + y, 2, 1, dark)
         box(9, 4 + y, 2, 1, dark)
     else:
         box(5, 3 + y, 2, 2, light)
         box(9, 3 + y, 2, 2, light)
-        pupil_y = 3 + y + (1 if look > 0 else 0)
-        box(5, pupil_y, 1, 1, dark)
-        box(9, pupil_y, 1, 1, dark)
-    # 栅格嘴
-    box(6, 6 + y, 1, 1, dark)
-    box(8, 6 + y, 1, 1, dark)
-    # 身体（与头之间留一行空隙）
+        pupil_x = 6 if look > 0 else 5
+        pupil_y = 4 if look >= 0 else 3
+        box(pupil_x, pupil_y + y, 1, 1, dark)
+        box(pupil_x + 4, pupil_y + y, 1, 1, dark)
+        if state is AgentState.WAITING:
+            box(6, 3 + y, 1, 1, _alpha(accent.name(), 0.8))
+            box(10, 3 + y, 1, 1, _alpha(accent.name(), 0.8))
+    # 嘴：工作专注、等待张嘴、完成笑、思考抿成一点
+    if state is AgentState.DONE:
+        box(6, 6 + y, 1, 1, dark)
+        box(9, 6 + y, 1, 1, dark)
+        box(7, 7 + y, 2, 1, dark)
+    elif state is AgentState.WAITING:
+        box(7, 6 + y, 2, 2, dark)
+    elif state is AgentState.THINKING:
+        box(7, 6 + y, 2, 1, _alpha(dark.name(), 0.7))
+    else:
+        box(6, 6 + y, 1, 1, dark)
+        box(8, 6 + y, 1, 1, dark)
+    # 身体：肩线、胸口小面板、底部暗边
     box(5, 9 + y, 6, 4, body)
+    box(5, 9 + y, 6, 1, _mix(body, light, 0.45))
     box(6, 10 + y, 1, 2, _alpha("#000000", 0.12))
-    _draw_limbs(box, body, dark, state, frame, hop, 2, 12, 5, 9)
+    box(7, 10 + y, 2, 2, _mix(body, dark, 0.45))
+    blink_frame = (frame // 3) % 2 == 0 if state is AgentState.WORKING else True
+    led = accent if blink_frame and state is not AgentState.IDLE else _alpha(accent.name(), 0.45)
+    box(7, 10 + y, 2, 1, led)
+    box(5, 12 + y, 6, 1, _mix(body, dark, 0.16))
+    box(7, 8 + y, 2, 1, _mix(body, dark, 0.30))
+    _draw_limbs(box, body, dark, light, state, frame, hop, 2, 12, 5, 9)
 
 
 def _draw_harness(p, box, body, dark, light, accent, state, frame, hop, closed) -> None:
     """方头、单条眼槽、顶部提手——示波器语汇，和玩具感拉开距离。"""
     y = hop
-    # 提手
+    # 提手：顶面高光
     box(6, 0 + y, 4, 1, body)
     box(5, 1 + y, 1, 1, body)
     box(10, 1 + y, 1, 1, body)
+    box(7, 0 + y, 2, 1, light)
     # 方头
     box(3, 2 + y, 10, 6, body)
     box(4, 2 + y, 4, 1, light)
+    box(11, 3 + y, 1, 4, _mix(body, dark, 0.24))
+    box(4, 7 + y, 8, 1, _mix(body, dark, 0.14))
+    # 机壳角上的小螺丝
+    box(3, 2 + y, 1, 1, _mix(body, dark, 0.45))
+    box(12, 7 + y, 1, 1, _mix(body, dark, 0.45))
     # 眼槽
     box(4, 4 + y, 8, 2, dark)
-    if not closed:
-        scan = (frame // 2) % 3
-        pupil_x = 5 + scan * 2
-        if state is AgentState.THINKING:
-            pupil_x = 5
-        box(pupil_x, 4 + y, 2, 2, accent if state is AgentState.WAITING else light)
-    else:
+    box(4, 4 + y, 2, 1, _alpha(light.name(), 0.12))
+    box(11, 5 + y, 1, 1, _alpha(light.name(), 0.28))
+    if state is AgentState.DONE:
+        box(5, 5 + y, 2, 1, light)
+        box(6, 4 + y, 1, 1, light)
+        box(9, 5 + y, 2, 1, light)
+        box(10, 4 + y, 1, 1, light)
+    elif state is AgentState.OFFLINE:
+        for ex in (5, 9):
+            box(ex, 4 + y, 1, 1, light)
+            box(ex + 1, 5 + y, 1, 1, light)
+            box(ex + 1, 4 + y, 1, 1, light)
+            box(ex, 5 + y, 1, 1, light)
+    elif closed:
         box(5, 5 + y, 6, 1, light)
-    # 身体 + 散热槽
+    else:
+        if state is AgentState.WAITING:
+            pupil_x = 7
+            pupil_color = accent
+        elif state is AgentState.THINKING:
+            pupil_x = 5
+            pupil_color = light
+        else:
+            scan = (frame // 3) % 3
+            pupil_x = 5 + scan * 2
+            pupil_color = light
+        box(pupil_x, 4 + y, 2, 2, pupil_color)
+        if pupil_color is not light:
+            box(pupil_x, 4 + y, 1, 1, _alpha(light.name(), 0.55))
+    # 脖子
+    box(6, 8 + y, 4, 1, _mix(body, dark, 0.30))
+    # 身体 + 散热槽 + 状态灯
     box(4, 9 + y, 8, 4, body)
+    box(4, 9 + y, 8, 1, _mix(body, light, 0.35))
     box(5, 10 + y, 6, 1, _alpha("#000000", 0.22))
-    box(5, 12 + y, 6, 1, _alpha("#000000", 0.22))
-    _draw_limbs(box, body, dark, state, frame, hop, 1, 13, 4, 10, reach=0)
+    box(5, 11 + y, 6, 1, _alpha(light.name(), 0.10))
+    box(5, 12 + y, 6, 1, _alpha("#000000", 0.18))
+    led = accent if (frame // 3) % 2 == 0 else _alpha(accent.name(), 0.4)
+    box(10, 10 + y, 1, 1, led)
+    _draw_limbs(box, body, dark, light, state, frame, hop, 1, 13, 4, 10, reach=0)
 
 
 def _draw_limbs(
-    box, body, dark, state, frame, hop, arm_l: float, arm_r: float,
+    box, body, dark, light, state, frame, hop, arm_l: float, arm_r: float,
     leg_l: float, leg_r: float, reach: int = 1,
 ) -> None:
-    """手臂与腿：姿态随状态变。
+    """手臂与腿：姿态随状态变，手套亮一档、鞋底压暗一格。
 
     横向位置必须由造型给：身子 4 格宽的手贴着身子，8 格宽的得往外挪，
     一套固定坐标画所有造型，手就会浮在半空或者长进身子里。
     reach 是「举手时往外张几格」——两格宽的手再往外挪会顶到 16 格边界。
     """
     y = hop
+    hand = _mix(body, light, 0.62)
+
+    def arm(x: float, top: float) -> None:
+        box(x, top, 2, 2, body)
+        box(x, top + 2, 2, 1, hand)
+
     if state is AgentState.WORKING:
-        box(arm_l, 9 + y - (frame % 2), 2, 3, body)
-        box(arm_r, 9 + y - ((frame + 1) % 2), 2, 3, body)
+        # 四拍打字：左右手交替，指尖像在敲东西
+        tap = (frame // 3) % 4
+        l_up = tap in (0, 1)
+        r_up = tap in (2, 3)
+        arm(arm_l, 9 + y - (1 if l_up else 0))
+        arm(arm_r, 9 + y - (1 if r_up else 0))
     elif state is AgentState.WAITING:
-        box(arm_l, 9 + y, 2, 3, body)
-        box(arm_r, 5 + y, 2, 3, body)
+        # 右手举起来招手：左右摆一格
+        wave = 1 if (frame // 3) % 2 else 0
+        arm(arm_l, 9 + y)
+        arm(arm_r + wave, 5 + y)
     elif state is AgentState.DONE:
-        box(arm_l - reach, 5 + y, 2, 3, body)
-        box(arm_r + reach, 5 + y, 2, 3, body)
+        # 举双手欢呼，两臂交错上下摆
+        cheer = (frame // 4) % 2
+        arm(arm_l - reach, 5 + y - cheer)
+        arm(arm_r + reach, 5 + y - (1 - cheer))
     elif state is AgentState.THINKING:
-        box(arm_l, 9 + y, 2, 3, body)
-        box(arm_r - 1, 6 + y, 2, 2, body)
+        # 右手托腮，手指轻点下巴
+        bob = 1 if (frame // 4) % 2 else 0
+        arm(arm_l, 9 + y)
+        arm(arm_r - 1, 6 + y + bob)
+    elif state is AgentState.OFFLINE:
+        arm(arm_l, 10 + y)
+        arm(arm_r, 10 + y)
     else:
-        box(arm_l, 9 + y, 2, 3, body)
-        box(arm_r, 9 + y, 2, 3, body)
-    # 腿：比身子暗、但比暗部亮一档。原来直接用 dark（#4A3A21）画，
-    # 屏面底色是近黑，两条腿整个糊进背景里——放大看就是"机器人没有下半身"。
-    # 混 45% 身子色，既保住"腿是暗的"，又能站在屏幕上看清。
-    leg = QColor(
-        round(dark.red() * 0.55 + body.red() * 0.45),
-        round(dark.green() * 0.55 + body.green() * 0.45),
-        round(dark.blue() * 0.55 + body.blue() * 0.45),
-    )
-    box(leg_l, 13 + y, 2, 2, leg)
-    box(leg_r, 13 + y, 2, 2, leg)
+        arm(arm_l, 9 + y)
+        arm(arm_r, 9 + y)
+
+    # 腿：比身子暗、但比暗部亮一档；脚底再压暗一格，像穿了小靴子
+    leg = _mix(dark, body, 0.45)
+    sole = _mix(dark, body, 0.22)
+    box(leg_l, 13 + y, 2, 1, leg)
+    box(leg_l, 14 + y, 2, 1, sole)
+    box(leg_r, 13 + y, 2, 1, leg)
+    box(leg_r, 14 + y, 2, 1, sole)
 
 
 def _draw_round(p, box, body, dark, light, accent, state, frame, hop, closed, look) -> None:
     """圆脑袋、单像素豆眼、胸前一盏小灯——最讨喜的一只。"""
     y = hop
-    # 天线：一格杆顶着个小球
-    box(7, 0 + y, 2, 1, accent if state is AgentState.WORKING else light)
+    # 天线：一格杆顶着一个小球，工作时明灭
+    ant = accent if state in (AgentState.WORKING, AgentState.WAITING) else light
+    if state is AgentState.WORKING and (frame // 3) % 2:
+        ant = _alpha(accent.name(), 0.45)
+    box(8, 0 + y, 1, 1, ant)
+    box(8, 1 + y, 1, 1, _mix(body, dark, 0.30))
     # 圆头：中间三行最宽、上下各收一档，10 格宽才真的"圆"得起来
     box(5, 1 + y, 6, 1, body)
     box(4, 2 + y, 8, 1, body)
     box(3, 3 + y, 10, 3, body)
     box(4, 6 + y, 8, 1, body)
     box(5, 7 + y, 6, 1, body)
-    # 眼：1px 豆眼，会看向干活的方向
-    if closed:
+    box(5, 1 + y, 2, 1, light)
+    box(11, 3 + y, 1, 3, _mix(body, dark, 0.22))
+    box(4, 6 + y, 1, 1, _mix(body, dark, 0.16))
+    box(11, 6 + y, 1, 1, _mix(body, dark, 0.16))
+    # 脸颊
+    box(4, 5 + y, 1, 1, _alpha(accent.name(), 0.35))
+    box(11, 5 + y, 1, 1, _alpha(accent.name(), 0.35))
+    # 眼：1px 豆眼，会看向干活的方向；等待时睁大，完成弯成月牙
+    if state is AgentState.DONE:
+        box(5, 4 + y, 2, 1, dark)
+        box(6, 3 + y, 1, 1, dark)
+        box(9, 4 + y, 2, 1, dark)
+        box(10, 3 + y, 1, 1, dark)
+    elif state is AgentState.OFFLINE:
+        for ex in (5, 9):
+            for dx, dy in ((0, 0), (1, 0), (0, 1), (1, 1)):
+                if dx == dy:
+                    box(ex + dx, 4 + y + dy, 1, 1, dark)
+                else:
+                    box(ex + dx, 4 + y + dy, 1, 1, dark)
+    elif closed:
         box(5, 4 + y, 2, 1, dark)
         box(9, 4 + y, 2, 1, dark)
     else:
         ex = 5 + (1 if look > 0 else (-1 if look < 0 else 0))
-        box(ex, 4 + y, 1, 1, dark)
-        box(ex + 4, 4 + y, 1, 1, dark)
-    # 嘴：一格暖色
-    box(7, 6 + y, 2, 1, _alpha(accent, 0.6))
-    # 身子：肩线亮一档，胸口一盏灯
+        height = 2 if state is AgentState.WAITING else 1
+        box(ex, 4 + y, 1, height, dark)
+        box(ex + 4, 4 + y, 1, height, dark)
+    # 嘴：一格暖色，状态不同宽窄不同
+    if state is AgentState.DONE:
+        box(6, 6 + y, 1, 1, dark)
+        box(9, 6 + y, 1, 1, dark)
+        box(7, 7 + y, 2, 1, dark)
+    elif state is AgentState.WAITING:
+        box(7, 6 + y, 2, 1, dark)
+    else:
+        box(7, 6 + y, 2, 1, _alpha(accent, 0.65))
+    # 身子：肩线亮一档，胸口一盏灯（工作时呼吸明灭）
     box(5, 9 + y, 6, 4, body)
     box(5, 9 + y, 6, 1, light)
-    box(7, 11 + y, 2, 1, accent if state is not AgentState.IDLE else _alpha(accent, 0.4))
-    _draw_limbs(box, body, dark, state, frame, hop, 2, 12, 5, 9)
+    box(5, 12 + y, 6, 1, _mix(body, dark, 0.16))
+    lamp = accent if state is not AgentState.IDLE else _alpha(accent, 0.4)
+    if state is AgentState.WORKING and (frame // 3) % 2:
+        lamp = _alpha(accent.name(), 0.45)
+    box(7, 10 + y, 2, 1, _mix(body, dark, 0.28))
+    box(7, 11 + y, 2, 1, lamp)
+    _draw_limbs(box, body, dark, light, state, frame, hop, 2, 12, 5, 9)
 
 
 def _draw_cat(p, box, body, dark, light, accent, state, frame, hop, closed, look) -> None:
@@ -1818,11 +2004,24 @@ def _draw_cat(p, box, body, dark, light, accent, state, frame, hop, closed, look
     box(11, 2 + y, 2, 1, body)
     box(4, 1 + y, 1, 1, _alpha(accent, 0.55))  # 耳窝
     box(11, 1 + y, 1, 1, _alpha(accent, 0.55))
-    # 头
+    # 头 + 高光/侧影
     box(4, 2 + y, 8, 6, body)
     box(4, 2 + y, 8, 1, light)
+    box(11, 3 + y, 1, 4, _mix(body, dark, 0.22))
+    box(4, 7 + y, 8, 1, _mix(body, dark, 0.14))
     # 眼：竖着的亮线，闭眼就是两条横线
-    if closed:
+    if state is AgentState.DONE:
+        box(5, 5 + y, 2, 1, light)
+        box(6, 4 + y, 1, 1, light)
+        box(10, 5 + y, 2, 1, light)
+        box(11, 4 + y, 1, 1, light)
+    elif state is AgentState.OFFLINE:
+        for ex in (5, 10):
+            box(ex, 4 + y, 1, 1, dark)
+            box(ex, 5 + y, 1, 1, dark)
+            box(ex + 1, 4 + y, 1, 1, dark)
+            box(ex + 1, 5 + y, 1, 1, dark)
+    elif closed:
         box(5, 4 + y, 2, 1, dark)
         box(9, 4 + y, 2, 1, dark)
     else:
@@ -1831,72 +2030,129 @@ def _draw_cat(p, box, body, dark, light, accent, state, frame, hop, closed, look
         if look > 0:
             box(5, 5 + y, 1, 1, dark)
             box(10, 5 + y, 1, 1, dark)
-    # 胡须：贴着脸颊往外两根
+        elif look < 0:
+            box(5, 4 + y, 1, 1, dark)
+            box(10, 4 + y, 1, 1, dark)
+    # 胡须：贴着脸颊往外两根，外端偶尔抖一下
+    twitch = (frame // 10) % 2
     box(1, 4 + y, 2, 1, dark)
-    box(2, 6 + y, 1, 1, dark)
+    box(2, 6 + y + twitch, 1, 1, dark)
     box(13, 4 + y, 2, 1, dark)
-    box(12, 6 + y, 1, 1, dark)
-    # 鼻子
+    box(12, 6 + y + twitch, 1, 1, dark)
+    # 鼻子 + 小嘴
     box(7, 5 + y, 2, 1, _alpha(accent, 0.7))
-    # 身子 + 项圈
+    box(6, 6 + y, 1, 1, dark)
+    box(8, 6 + y, 1, 1, dark)
+    # 身子 + 项圈 + 小铃铛
     box(5, 9 + y, 6, 4, body)
     box(5, 9 + y, 6, 1, _alpha(accent, 0.6))
-    _draw_limbs(box, body, dark, state, frame, hop, 2, 12, 5, 9)
+    box(5, 12 + y, 6, 1, _mix(body, dark, 0.16))
+    box(7, 10 + y, 2, 1, accent if state in (AgentState.WORKING, AgentState.WAITING) else _alpha(accent, 0.45))
+    _draw_limbs(box, body, dark, light, state, frame, hop, 2, 12, 5, 9)
 
 
 def _draw_cyclops(p, box, body, dark, light, accent, state, frame, hop, closed, look) -> None:
     """宽眼槽、一根天线、下巴格栅：更"机器"的一只。"""
     y = hop
-    box(7, 0 + y, 1, 1, accent if state is AgentState.WORKING else light)
+    ant = accent if state in (AgentState.WORKING, AgentState.WAITING) else light
+    if state is AgentState.WORKING and (frame // 3) % 2:
+        ant = _alpha(accent.name(), 0.45)
+    box(7, 0 + y, 1, 1, ant)
     # 头：1px 切角
     box(4, 1 + y, 8, 1, body)
     box(3, 2 + y, 10, 5, body)
     box(4, 7 + y, 8, 1, body)
+    box(5, 1 + y, 2, 1, light)
+    box(11, 2 + y, 1, 4, _mix(body, dark, 0.22))
+    box(4, 7 + y, 8, 1, _mix(body, dark, 0.14))
     # 独眼：暗槽 + 亮瞳，像一枚镜头——比"亮底暗瞳"更像只有一只眼
     box(4, 3 + y, 8, 3, dark)
-    if closed:
+    box(4, 3 + y, 2, 1, _alpha(light.name(), 0.12))
+    if state is AgentState.DONE:
+        box(5, 5 + y, 6, 1, light)
+        box(6, 4 + y, 4, 1, light)
+    elif state is AgentState.OFFLINE:
+        for ex in (5, 9):
+            box(ex, 4 + y, 1, 1, light)
+            box(ex + 1, 5 + y, 1, 1, light)
+            box(ex + 1, 4 + y, 1, 1, light)
+            box(ex, 5 + y, 1, 1, light)
+    elif closed:
         box(5, 4 + y, 6, 1, light)  # 眯起来：只剩一条亮缝
     else:
-        px = 6 + ((frame // 2) % 2) * 2
-        box(px, 4 + y, 2, 2, light)
-        box(px, 4 + y, 1, 1, accent if state is AgentState.WAITING else dark)
+        if state is AgentState.WAITING:
+            px = 6
+            pupil = accent
+        elif state is AgentState.THINKING:
+            px = 5
+            pupil = light
+        else:
+            px = 6 + ((frame // 3) % 2) * 2
+            pupil = light
+        box(px, 4 + y, 2, 2, pupil)
+        if pupil is not light:
+            box(px, 4 + y, 1, 1, _alpha(light.name(), 0.55))
+        else:
+            box(px, 4 + y, 1, 1, _alpha(accent.name(), 0.65))
     # 下巴格栅
     box(6, 6 + y, 1, 1, dark)
     box(8, 6 + y, 1, 1, dark)
-    # 身子 + 一道散热槽
+    # 身子 + 散热槽 + 指示灯
     box(4, 9 + y, 8, 4, body)
+    box(4, 9 + y, 8, 1, _mix(body, light, 0.35))
     box(5, 10 + y, 6, 1, _alpha("#000000", 0.20))
-    _draw_limbs(box, body, dark, state, frame, hop, 1, 13, 4, 10, reach=0)
+    box(5, 12 + y, 6, 1, _mix(body, dark, 0.16))
+    box(10, 10 + y, 1, 1, accent if (frame // 3) % 2 == 0 else _alpha(accent.name(), 0.4))
+    _draw_limbs(box, body, dark, light, state, frame, hop, 1, 13, 4, 10, reach=0)
 
 
 def _draw_tv(p, box, body, dark, light, accent, state, frame, hop, closed, look) -> None:
     """电视脑袋：两根天线、一块小屏、右侧一颗旋钮。"""
     y = hop
-    # 天线
+    # 天线：顶端信号灯明灭
+    tip = accent if (frame // 3) % 2 == 0 else light
     box(4, 0 + y, 1, 2, light)
     box(11, 0 + y, 1, 2, light)
-    box(3, 0 + y, 1, 1, accent)
-    box(12, 0 + y, 1, 1, accent)
+    box(3, 0 + y, 1, 1, tip)
+    box(12, 0 + y, 1, 1, tip)
     # 电视头 3..12：比肩膀宽一点就够，再宽手臂会像挂在脑袋上
     box(3, 2 + y, 10, 6, body)
     box(3, 2 + y, 10, 1, light)
+    box(12, 3 + y, 1, 4, _mix(body, dark, 0.22))
+    box(3, 7 + y, 10, 1, _mix(body, dark, 0.14))
     # 屏：暗底 + 一条反光
     box(4, 3 + y, 6, 4, dark)
     box(4, 3 + y, 6, 1, _alpha(light, 0.22))
-    if closed:
+    if state is AgentState.DONE:
+        box(5, 5 + y, 2, 1, light)
+        box(6, 4 + y, 1, 1, light)
+        box(8, 5 + y, 2, 1, light)
+        box(9, 4 + y, 1, 1, light)
+    elif state is AgentState.OFFLINE:
+        for ex in (5, 8):
+            box(ex, 4 + y, 1, 1, light)
+            box(ex + 1, 5 + y, 1, 1, light)
+            box(ex + 1, 4 + y, 1, 1, light)
+            box(ex, 5 + y, 1, 1, light)
+    elif closed:
         box(5, 5 + y, 4, 1, light)
     else:
         eye = accent if state is AgentState.WAITING else light
-        box(5, 4 + y, 1, 2, eye)
-        box(8, 4 + y, 1, 2, eye)
-    # 右侧旋钮
+        ex = 5 + (1 if look > 0 else (-1 if look < 0 else 0))
+        box(ex, 4 + y, 1, 2, eye)
+        box(ex + 3, 4 + y, 1, 2, eye)
+    # 右侧旋钮：亮面、暗槽、暖色刻度
     box(10, 3 + y, 2, 1, light)
+    box(10, 4 + y, 2, 1, _mix(body, dark, 0.25))
     box(10, 5 + y, 2, 1, _alpha(accent, 0.75))
-    # 脖子 + 身子
+    # 脖子 + 身子 + 通风口 + 指示灯
     box(7, 8 + y, 2, 1, dark)
     box(4, 9 + y, 8, 4, body)
-    box(5, 9 + y, 6, 1, _alpha("#000000", 0.16))
-    _draw_limbs(box, body, dark, state, frame, hop, 1, 13, 4, 10, reach=0)
+    box(4, 9 + y, 8, 1, _mix(body, light, 0.35))
+    box(5, 10 + y, 6, 1, _alpha("#000000", 0.18))
+    box(5, 12 + y, 6, 1, _mix(body, dark, 0.16))
+    box(10, 10 + y, 1, 1, accent if (frame // 3) % 2 == 0 else _alpha(accent.name(), 0.4))
+    _draw_limbs(box, body, dark, light, state, frame, hop, 1, 13, 4, 10, reach=0)
 
 
 def _draw_miffy(p, box, body, dark, light, accent, state, frame, hop, closed, look) -> None:
@@ -1908,18 +2164,34 @@ def _draw_miffy(p, box, body, dark, light, accent, state, frame, hop, closed, lo
     """
     y = hop
     ear = accent if state is AgentState.WORKING else body
-    # 两只长耳：竖直 3 格，顶上加一点高光
+    # 两只长耳：竖直 3 格，顶上加一点高光，内耳压一档暗
     box(5, 0 + y, 2, 3, ear)
     box(9, 0 + y, 2, 3, ear)
     box(5, 0 + y, 1, 1, light)
     box(9, 0 + y, 1, 1, light)
+    box(6, 1 + y, 1, 2, _alpha(dark.name(), 0.18))
+    box(10, 1 + y, 1, 2, _alpha(dark.name(), 0.18))
     # 圆头：中间三行最宽，上沿让位给耳朵
     box(5, 2 + y, 6, 1, body)
     box(4, 3 + y, 8, 1, body)
     box(3, 4 + y, 10, 3, body)
     box(4, 7 + y, 8, 1, body)
-    # 豆眼：会看向干活的方向
-    if closed:
+    box(5, 2 + y, 2, 1, light)
+    box(11, 4 + y, 1, 3, _mix(body, dark, 0.20))
+    box(4, 7 + y, 8, 1, _mix(body, dark, 0.14))
+    # 豆眼：会看向干活的方向；完成弯成笑眼
+    if state is AgentState.DONE:
+        box(5, 5 + y, 2, 1, dark)
+        box(6, 4 + y, 1, 1, dark)
+        box(9, 5 + y, 2, 1, dark)
+        box(10, 4 + y, 1, 1, dark)
+    elif state is AgentState.OFFLINE:
+        for ex in (5, 9):
+            box(ex, 4 + y, 1, 1, dark)
+            box(ex + 1, 5 + y, 1, 1, dark)
+            box(ex + 1, 4 + y, 1, 1, dark)
+            box(ex, 5 + y, 1, 1, dark)
+    elif closed:
         box(5, 5 + y, 2, 1, dark)
         box(9, 5 + y, 2, 1, dark)
     else:
@@ -1931,17 +2203,17 @@ def _draw_miffy(p, box, body, dark, light, accent, state, frame, hop, closed, lo
     box(7, 6 + y, 1, 1, dark)
     box(6, 7 + y, 1, 1, dark)
     box(6, 6 + y, 1, 1, dark)
-    box(6, 8 + y, 1, 1, dark)
     box(8, 6 + y, 1, 1, dark)
     # 脸颊一点红
     box(3, 6 + y, 1, 1, _alpha(accent, 0.5))
     box(12, 6 + y, 1, 1, _alpha(accent, 0.5))
-    # 身子：比头窄，裙摆往外张一格
+    # 身子：比头窄，裙摆往外张一格；肩线亮、裙摆压暗
     box(5, 9 + y, 6, 3, body)
     box(4, 12 + y, 8, 1, body)
     box(5, 9 + y, 6, 1, light)
-    _draw_limbs(box, body, dark, state, frame, hop, 2, 12, 5, 9)
-
+    box(5, 11 + y, 6, 1, _mix(body, dark, 0.12))
+    box(4, 12 + y, 8, 1, _mix(body, dark, 0.10))
+    _draw_limbs(box, body, dark, light, state, frame, hop, 2, 12, 5, 9)
 
 def _skin_draw(skin: str):
     """造型 → 画法。未知值退回圆头，别让配置文件里一个错字把机器人画没。"""

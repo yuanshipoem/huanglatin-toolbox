@@ -1533,15 +1533,15 @@ class FloatingBall(QWidget):
         skin: str,
         look: Optional[art.RobotLook] = None,
     ) -> QPixmap:
-        """按帧缓存机器人：这些状态只随 8fps 帧号变化，没必要每帧重画几十个矩形。"""
-        frame = int(since * 8)
-        closed = state is AgentState.IDLE or (now + seed) % 4.6 < 0.12
+        """按帧缓存机器人：这些状态只随固定帧率变化，没必要每帧重画几十个矩形。"""
+        frame = int(since * art.ROBOT_FPS)
+        closed = state is AgentState.IDLE or art.blink_at(now, seed)
         key = (provider, state, unit, frame, closed, skin, look)
         cached = self._sprite_cache.get(key)
         if cached is not None:
             return cached
 
-        side, top = 1, 8  # 给思考点与 Zzz 留出上方余量
+        side, top = 1, 8  # 给思考点、Zzz 与完成碎光留出上方余量
         dpr = self.devicePixelRatioF()
         pixmap = art.device_pixmap(
             (16 + side * 2) * unit, (16 + top + side) * unit, dpr
@@ -1555,7 +1555,7 @@ class FloatingBall(QWidget):
             painter, QPointF(0, 0), unit, provider, state, since, now, seed, skin, look=look
         )
         painter.end()
-        if len(self._sprite_cache) > 32:
+        if len(self._sprite_cache) > 160:
             self._sprite_cache.clear()
         self._sprite_cache[key] = pixmap
         return pixmap
@@ -1821,7 +1821,7 @@ class FloatingBall(QWidget):
             look = looks.get(id(session))
             skin = look.skin if look is not None else self.skin_for(session.provider)
             if session.state in (AgentState.WORKING, AgentState.THINKING, AgentState.IDLE):
-                # 这三态只随 8fps 帧号变化，按帧缓存成位图，每帧一次 blit 就够
+                # 这三态只随固定帧号变化，按帧缓存成位图，每帧一次 blit 就够
                 painter.drawPixmap(
                     QPointF(sn(origin_x - unit), sn(origin_y - 8 * unit)),
                     self._robot_pixmap(

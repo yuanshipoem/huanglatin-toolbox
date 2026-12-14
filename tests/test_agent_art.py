@@ -64,3 +64,28 @@ def test_rendered_robots_visibly_differ(qapp):
     first = art.look_for_session("a", Provider.HARNESS, "classic", rank=0)
     second = art.look_for_session("b", Provider.HARNESS, "classic", rank=1)
     assert render(first) != render(second)
+
+
+def _render_state(provider, skin, state, t_state):
+    image = QImage(200, 200, QImage.Format_ARGB32)
+    image.fill(QColor("#F4F1EA"))
+    painter = QPainter(image)
+    look = art.look_for_session(f"test:{skin}:{state.value}", provider, skin, rank=1)
+    art.draw_robot(
+        painter, QPointF(20, 30), 8, provider, state, t_state, 0.7, 0.3, skin, look=look
+    )
+    painter.end()
+    return image
+
+
+def test_animation_advances_and_states_render(qapp):
+    # 同一状态不同帧必须产生不同画面（12fps 动画确实在动）
+    assert _render_state(Provider.WORKBUDDY, "classic", AgentState.WORKING, 0.0) != _render_state(
+        Provider.WORKBUDDY, "classic", AgentState.WORKING, 0.25
+    )
+    # 所有皮肤 × 状态 × 带 look 的路径都能画，不抛异常（包括 WAITING 的 Harness）
+    skins = ["classic", "round", "cat", "cyclops", "tv", "miffy"]
+    for skin in skins:
+        for provider in (Provider.WORKBUDDY, Provider.HARNESS):
+            for state in AgentState:
+                _render_state(provider, skin, state, 0.45)
