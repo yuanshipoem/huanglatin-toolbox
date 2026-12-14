@@ -32,6 +32,10 @@ python tools/selfcheck.py        # 真实离屏 UI 与持久化冒烟
 
 ## 发布与更新
 
+**一键发布（推荐）**：双击项目根目录的 `一键发布.cmd`（或运行 `.venv\Scripts\python.exe tools\one_click_release.py`）。脚本会依次执行本地快检 → 提交所有改动 → 推送 `main` → 打 `v<APP_VERSION>` 标签并推送，由 GitHub Actions 自动构建并发布安装包；如果该版本标签已存在，会自动把 `APP_VERSION` 的补丁位加一后继续。首次需要完成一次 GitHub 登录授权。
+
+手动/本地构建：
+
 ```bash
 pip install -r requirements-dev.txt -r requirements-build.txt
 python tools/preflight.py                    # 先跑测试 + 离屏自检
@@ -347,7 +351,8 @@ huanglatin_toolbox/
 │   ├── preflight.py        # 提交前快检：编译 + pytest + selfcheck
 │   ├── selfcheck.py        # 真实离屏 UI 与持久化自检
 │   ├── version_info.py     # 生成 exe 版本资源
-│   ├── build_release.py    # 一键 exe + 安装包 + 可选签名 + SHA256
+│   ├── build_release.py    # 本地一键 exe + 安装包 + 可选签名 + SHA256
+│   ├── one_click_release.py # 一键提交/推送/打标签，触发 GitHub Actions 发布
 │   ├── make_update_manifest.py  # 生成 update.json
 │   └── repro_harness_state.py  # 回归：伪造 .dsh 验证 Harness 5 种状态场景（只读，不碰真实数据）
 ├── tests/                  # pytest 单元测试（Qt 离屏，不碰真实用户数据）
@@ -362,6 +367,7 @@ huanglatin_toolbox/
 ├── requirements.txt
 ├── requirements-dev.txt    # 开发依赖（pytest / pytest-qt）
 ├── requirements-build.txt  # 发布依赖（PyInstaller）
+├── 一键发布.cmd            # 双击一键发布到 GitHub Releases
 └── run.bat
 ```
 
