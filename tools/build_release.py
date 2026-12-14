@@ -96,8 +96,23 @@ def find_signtool() -> Path | None:
     return None
 
 
+def _redact_command(cmd: list[str]) -> str:
+    """命令回显时隐藏 signtool 的 /p 密码，避免 CI 或终端日志泄露。"""
+    redacted: list[str] = []
+    hide_next = False
+    for part in cmd:
+        text = str(part)
+        if hide_next:
+            redacted.append("***")
+            hide_next = False
+        else:
+            redacted.append(text)
+            hide_next = text == "/p"
+    return " ".join(redacted)
+
+
 def _run(cmd: list[str], *, cwd: Path = ROOT, env: dict[str, str] | None = None) -> None:
-    print("+", " ".join(str(part) for part in cmd))
+    print("+", _redact_command(cmd))
     subprocess.run([str(part) for part in cmd], cwd=str(cwd), env=env, check=True)
 
 

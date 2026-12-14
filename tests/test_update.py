@@ -182,3 +182,14 @@ def test_about_dialog_shows_update_available(qapp):
     assert dialog._update_download_url == "https://example.com/releases/1.5.0"
     assert "1.5.0" in dialog.update_status.toolTip()
     dialog.done(0)
+
+
+def test_build_release_redacts_signing_password():
+    from tools.build_release import _redact_command
+
+    shown = _redact_command(
+        ["signtool", "sign", "/fd", "SHA256", "/f", "cert.pfx", "/p", "secret-pass", "app.exe"]
+    )
+    assert "/p ***" in shown
+    assert "secret-pass" not in shown
+

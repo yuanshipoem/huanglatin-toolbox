@@ -29,6 +29,17 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements-dev.txt -r requirements-build.txt
 
+      - name: Verify tag matches APP_VERSION
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        run: |
+          $version = python -c "import sys; sys.path.insert(0, '.'); from core.models import APP_VERSION; print(APP_VERSION)"
+          $tag = "${{ github.ref_name }}"
+          if ($tag -ne "v$version") {
+            Write-Error "标签 $tag 与 core/models.py 的 APP_VERSION ($version) 不一致"
+            exit 1
+          }
+
       - name: Run tests and UI smoke
         run: |
           python -m pytest
@@ -45,11 +56,14 @@ jobs:
           }
 
       - name: Decode signing certificate
-        if: ${{ secrets.HUANGLATIN_SIGN_CERT_BASE64 != '' }}
         shell: pwsh
         env:
           SIGN_B64: ${{ secrets.HUANGLATIN_SIGN_CERT_BASE64 }}
         run: |
+          if ([string]::IsNullOrWhiteSpace($env:SIGN_B64)) {
+            Write-Host "未配置签名证书，本次生成未签名构建"
+            exit 0
+          }
           $path = Join-Path $env:RUNNER_TEMP "huanglatin-signing.pfx"
           [IO.File]::WriteAllBytes($path, [Convert]::FromBase64String($env.SIGN_B64))
           "HUANGLATIN_SIGN_CERT=$path" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8NoBOM
