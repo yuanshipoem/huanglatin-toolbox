@@ -96,6 +96,8 @@ def main() -> int:
 
     catalog = temp_catalog()
     window = MainWindow(catalog)
+    # 全新数据目录没有城市，首次 show() 会弹城市输入框；自检必须无人值守
+    window._prompt_city_on_first_run = lambda: None
     window.show()
     for _ in range(3):
         app.processEvents()
