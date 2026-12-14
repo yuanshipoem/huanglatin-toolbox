@@ -1,0 +1,81 @@
+{
+  "version": 2,
+  "appName": "黄拉丁工具箱",
+  "settings": {
+    "lockCustomization": false
+  },
+  "categories": [
+    {
+      "id": "mytools",
+      "name": "我的作品",
+      "icon": "star",
+      "description": "你自己开发的小工具与小程序",
+      "color": "indigo",
+      "tools": []
+    },
+    {
+      "id": "research",
+      "name": "学术研究",
+      "icon": "book-open",
+      "description": "文献、实验与科研常用软件",
+      "color": "violet",
+      "tools": []
+    },
+    {
+      "id": "writing",
+      "name": "写作排版",
+      "icon": "edit",
+      "description": "论文写作、排版与参考资料管理",
+      "color": "blue",
+      "tools": []
+    },
+    {
+      "id": "data",
+      "name": "数据分析",
+      "icon": "chart",
+      "description": "统计、可视化与数据处理",
+      "color": "teal",
+      "tools": []
+    },
+    {
+      "id": "notes",
+      "name": "笔记知识",
+      "icon": "book",
+      "description": "笔记、知识库与灵感收集",
+      "color": "amber",
+      "tools": []
+    },
+    {
+      "id": "dev",
+      "name": "编程开发",
+      "icon": "code",
+      "description": "编辑器、环境与开发者工具",
+      "color": "cyan",
+      "tools": []
+    },
+    {
+      "id": "productivity",
+      "name": "效率工具",
+      "icon": "bolt",
+      "description": "日常提效与自动化小工具",
+      "color": "orange",
+      "tools": []
+    },
+    {
+      "id": "utility",
+      "name": "系统实用",
+      "icon": "gear",
+      "description": "文件、系统与桌面实用程序",
+      "color": "green",
+      "tools": []
+    },
+    {
+      "id": "other",
+      "name": "其他",
+      "icon": "grid",
+      "description": "暂时不想归类的工具",
+      "color": "slate",
+      "tools": []
+    }
+  ]
+}

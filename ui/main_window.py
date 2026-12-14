@@ -1,0 +1,3156 @@
+"""主窗口：无边框容器、标题栏、侧边栏与工具网格的组装。"""
+
+from __future__ import annotations
+
+import sys
+import time
+import uuid
+from datetime import datetime
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Tuple
+
+from core.paths import crash_log_path
+
+_CRASH_LOG_PATH = crash_log_path()
+
+import psutil
+from PySide6.QtCore import (
+    QAbstractNativeEventFilter,
+    QEasingCurve,
+    QEvent,
+    QObject,
+    QPoint,
+    QPointF,
+    QPropertyAnimation,
+    QRect,
+    QRectF,
+    Qt,
+    QTimer,
+    Signal,
+)
+from PySide6.QtGui import QColor, QFont, QIcon, QKeySequence, QPainter, QPixmap, QShortcut
+from PySide6.QtWidgets import (
+    QApplication,
+    QFileDialog,
+    QFrame,
+    QGraphicsOpacityEffect,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QMenu,
+    QMessageBox,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QStackedWidget,
+    QSystemTrayIcon,
+    QVBoxLayout,
+    QWidget,
+)
+
+from core import autostart
+from core.agents.activity import AgentActivityLog
+from core.clipboard import DEFAULT_EXCLUDE_TEXT, ClipboardStore, ClipboardWatcher
+from core.launcher import (
+    FILE_DIALOG_FILTER,
+    find_replacement,
+    icon_for_path,
+    is_launchable,
+    launch_tool,
+    reveal_in_explorer,
+)
+from core.models import Catalog, Category, Tool
+from core.weather import WeatherService
+
+from .activity_page import ActivityPage
+from .agent_watch import AgentWatchThread
+from . import agent_art as art
+from .clipboard_panel import ClipboardPanel
+from .floating_ball import FloatingBall
+from .hardware_page import HardwarePage
+from .quit_dialog import QuitDialog
+from .session_focus import focus_session
+from .sound import SoundKit
+from .weather_page import WeatherPage
+from .hydration_page import HydrationPage
+from core.hydration import HydrationTracker
+from .theme import (
+    Theme,
+    app_icon,
+    category_tile_pixmap,
+    glyph_icon,
+    icon_from_file,
+    icon_pixmap,
+    stylesheet,
+)
+from .widgets import (
+    AboutDialog,
+    AddToolCard,
+    AppSettingsDialog,
+    CategoryButton,
+    CategoryDialog,
+    FlowLayout,
+    Toast,
+    ToolCard,
+    ToolDialog,
+    WindowButton,
+    _MotionMixin,
+    menu_style,
+    mix_color,
+    set_card_tips_enabled,
+)
+
+
+def _motion_enabled() -> bool:
+    """尊重系统的「显示动画」偏好；关掉时所有过渡直接落到终态。"""
+    if sys.platform != "win32":
+        return True
+    try:
+        import ctypes
+
+        enabled = ctypes.c_int(1)
+        SPI_GETCLIENTAREAANIMATION = 0x1042
+        ok = ctypes.windll.user32.SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION, 0, ctypes.byref(enabled), 0
+        )
+        return bool(enabled.value) if ok else True
+    except Exception:
+        return True
+
+
+class ClickableLabel(QLabel):
+    """可点击的页脚标签，用于隐藏入口。"""
+
+    def __init__(self, text: str = "", parent: Optional[QWidget] = None):
+        super().__init__(text, parent)
+        self._callback = None
+
+    def set_callback(self, callback) -> None:
+        self._callback = callback
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton and self._callback:
+            self._callback()
+        super().mousePressEvent(event)
+
+
+class GlobalHotkeyFilter(QAbstractNativeEventFilter):
+    """Windows 全局热键：处理 WM_HOTKEY 消息（RegisterHotKey 配套）。"""
+
+    WM_HOTKEY = 0x0312
+
+    def __init__(self, hotkey_id: int, callback):
+        super().__init__()
+        self.hotkey_id = hotkey_id
+        self.callback = callback
+
+    def nativeEventFilter(self, event_type, message):  # noqa: N802
+        if event_type == b"windows_generic_MSG":
+            try:
+                import ctypes.wintypes
+
+                msg = ctypes.wintypes.MSG.from_address(int(message))
+                if msg.message == self.WM_HOTKEY and int(msg.wParam) == self.hotkey_id:
+                    # 绝不在原生事件过滤器上下文里直接做 GUI 操作（show /
+                    # activateWindow / setFocus / 写剪贴板）。那会与 Qt 自身的
+                    # 事件循环处理交错，在 Windows 上可引发重入崩溃（闪退）。
+                    # 投递到下一轮主线程事件循环执行，回调就在安全的栈上跑。
+                    QTimer.singleShot(0, self._safe_callback)
+                    return True, 0
+            except Exception:
+                pass
+        return False, 0
+
+    def _safe_callback(self) -> None:
+        try:
+            self.callback()
+        except Exception:
+            pass
+
+
+class SessionTracker(QObject):
+    """会话计时：轮询进程是否还活着，进程退出时把本次使用时长写进使用记录。
+
+    工具箱启动的是独立进程，没法直接拿退出事件，所以用轻量轮询——
+    每 8 秒一次、只碰自己启动的那几个 pid，开销可以忽略。
+    """
+
+    POLL_MS = 8000
+    MAX_HOURS = 12.0
+
+    def __init__(self, catalog: Catalog, parent: Optional[QObject] = None):
+        super().__init__(parent)
+        self.catalog = catalog
+        self._sessions: Dict[int, Tuple[str, float, float]] = {}
+        self._timer = QTimer(self)
+        self._timer.setInterval(self.POLL_MS)
+        self._timer.timeout.connect(self._poll)
+        self._timer.start()
+
+    def watch(self, tool_id: str, pid: int) -> None:
+        if not pid:
+            return
+        try:
+            created = psutil.Process(pid).create_time()
+        except Exception:
+            return
+        self._sessions[int(pid)] = (tool_id, time.time(), created)
+
+    @staticmethod
+    def _alive(pid: int, created: float) -> bool:
+        try:
+            process = psutil.Process(pid)
+            return process.is_running() and abs(process.create_time() - created) < 1.5
+        except Exception:
+            return False
+
+    def _poll(self) -> None:
+        now = time.time()
+        for pid, (tool_id, start, created) in list(self._sessions.items()):
+            elapsed = now - start
+            if self._alive(pid, created) and elapsed < self.MAX_HOURS * 3600:
+                continue
+            self._sessions.pop(pid, None)
+            self.catalog.record_session(tool_id, elapsed)
+
+    def flush(self) -> None:
+        """应用退出时，仍在运行的会话按「用到此刻」记账，不丢数据。"""
+        now = time.time()
+        for _pid, (tool_id, start, _created) in list(self._sessions.items()):
+            self.catalog.record_session(tool_id, now - start)
+        self._sessions.clear()
+
+
+class NavButton(_MotionMixin, QFrame):
+    """侧边栏固定导航项（硬件检测 / 使用记录）。"""
+
+    def __init__(self, text: str, icon_name: str, callback, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.text = text
+        self.icon_name = icon_name
+        self.callback = callback
+        self.selected = False
+        self.hovered = False
+        self._setup_motion()
+        self.setFixedHeight(42)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+
+    def set_selected(self, selected: bool) -> None:
+        if self.selected == selected:
+            return
+        self.selected = selected
+        self._animate_selected(1.0 if selected else 0.0)
+
+    def enterEvent(self, event) -> None:
+        self.hovered = True
+        self._animate_hover(1.0)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self.hovered = False
+        self._animate_hover(0.0)
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton and self.callback:
+            self.callback()
+
+    def paintEvent(self, event) -> None:
+        p = Theme.palette()
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        sel, hov = self._sel, self._hov
+        rect = self.rect().adjusted(1, 0, -1, 0)
+        if hov > 0.01 and sel < 0.99:
+            hover_bg = QColor(p.surface)
+            hover_bg.setAlpha(int(255 * hov * (1 - sel)))
+            painter.setBrush(hover_bg)
+            painter.setPen(Qt.NoPen)
+            painter.drawRoundedRect(rect, 10, 10)
+        if sel > 0.01:
+            pill = QColor(p.accent_soft)
+            pill.setAlpha(int(255 * sel))
+            painter.setBrush(pill)
+            painter.setPen(Qt.NoPen)
+            painter.drawRoundedRect(rect, 10, 10)
+            indicator = QRect(4, int(21 - 11 * sel), 3, int(22 * sel))
+            painter.setBrush(QColor(p.accent))
+            painter.drawRoundedRect(indicator, 1.5, 1.5)
+
+        icon = glyph_icon(self.icon_name, 19, mix_color(QColor(p.icon_tint), QColor(p.accent), sel).name())
+        painter.drawPixmap(15, 12, 19, 19, icon_pixmap(icon, 19))
+        font = QFont()
+        font.setPixelSize(Theme.px(13))
+        font.setBold(sel > 0.5)
+        painter.setFont(font)
+        painter.setPen(mix_color(QColor(p.text), QColor(p.accent), sel))
+        painter.drawText(45, 27, self.text)
+        painter.end()
+
+
+class TitleBar(QWidget):
+    """可拖动、可双击最大化的自定义标题栏。"""
+
+    # 拖动位移 (dx, dy) / 松手：喝水页的水面据此产生跟手倾斜与惯性晃动
+    dragMotion = Signal(float, float)
+    dragStopped = Signal()
+
+    def __init__(self, parent: "MainWindow"):
+        super().__init__(parent)
+        self.main_window = parent
+        self.setFixedHeight(58)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self._drag_position: Optional[QPoint] = None
+        self._drag_last_pos: Optional[QPoint] = None
+        self._drag_last_vel = QPointF(0.0, 0.0)
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(22, 0, 16, 0)
+        layout.setSpacing(8)
+
+        # 左侧隐藏的天气小入口：配合小电脑屏幕的辅助功能，不占侧边栏正式导航位。
+        # 一个低调的线性太阳图标，藏在标题栏最左端。
+        self.weather_button = WindowButton("sun", "天气 · 当前与未来 7 天", self)
+        self.weather_button.clicked.connect(self.main_window._show_weather)
+        layout.addWidget(self.weather_button)
+
+        # 喝水入口：紧跟天气 icon，风格一致的小圆按钮
+        self.water_button = WindowButton("drop", "喝水管理 · 今日记录", self)
+        self.water_button.clicked.connect(self.main_window._show_hydration)
+        layout.addWidget(self.water_button)
+
+        # 左侧留白：品牌区只在侧边栏出现，避免重复标识
+        layout.addStretch()
+        self.custom_badge = QLabel("自定义模式")
+        custom_font = QFont()
+        custom_font.setPixelSize(Theme.px(10))
+        custom_font.setBold(True)
+        self.custom_badge.setFont(custom_font)
+        self.custom_badge.hide()
+        layout.addWidget(self.custom_badge)
+
+        self.settings_button = WindowButton("gear", "设置", self)
+        self.settings_button.clicked.connect(self.main_window.open_app_settings)
+
+        self.title_label = QLabel("", self)
+        self.title_label.setAlignment(Qt.AlignCenter)
+        title_font = QFont()
+        title_font.setPixelSize(Theme.px(13))
+        title_font.setBold(True)
+        self.title_label.setFont(title_font)
+        # 标题不放进布局流：由 resizeEvent 手动钉在整条标题栏的几何中心，
+        # 否则会被右侧 6 个窗口按钮挤偏（左右 stretch 不对称）。
+        layout.addStretch()
+
+        # 右侧固定入口：设置 / 关于 常驻，不依赖自定义模式
+        layout.addWidget(self.settings_button)
+        self.about_button = WindowButton("info", "关于", self)
+        self.about_button.clicked.connect(self.main_window.open_about)
+        layout.addWidget(self.about_button)
+
+        self.theme_button = WindowButton("moon", "切换浅色 / 深色外观", self)
+        self.theme_button.clicked.connect(self.main_window.toggle_theme)
+        layout.addWidget(self.theme_button)
+
+        self.minimize_button = WindowButton("minus", "最小化", self)
+        self.minimize_button.clicked.connect(self.main_window.showMinimized)
+        layout.addWidget(self.minimize_button)
+
+        self.maximize_button = WindowButton("square", "最大化 / 还原", self)
+        self.maximize_button.clicked.connect(self.main_window.toggle_maximized)
+        layout.addWidget(self.maximize_button)
+
+        self.close_button = WindowButton("close", "关闭", self)
+        self.close_button.clicked.connect(self.main_window.close)
+        layout.addWidget(self.close_button)
+
+        self.refresh()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        """让标题文字真正居中于整个标题栏宽度，而非「左右 stretch 之间」。
+
+        布局流里左右 stretch 因右侧多出 6 个窗口按钮而不对称，标题会偏左。
+        这里手动按标题自身宽度把它钉在整条标题栏的几何中心。
+        """
+        super().resizeEvent(event)
+        self._center_title()
+
+    def _center_title(self) -> None:
+        # 标题占一个固定宽度的居中区域（文字在区域内 AlignCenter），
+        # 这样 setText 改变文字内容时几何位置不动，仍稳稳钉在标题栏中心。
+        label_w = int(self.width() * 0.6)
+        label_h = self.height()
+        x = int((self.width() - label_w) / 2)
+        self.title_label.setGeometry(x, 0, label_w, label_h)
+
+    def refresh(self) -> None:
+        p = Theme.palette()
+        self.title_label.setStyleSheet(f"color:{p.text_secondary}; background:transparent;")
+        self.custom_badge.setStyleSheet(
+            f"color:{p.custom_badge}; background:{p.accent_soft}; "
+            "border-radius:9px; padding:3px 9px; margin-right:6px;"
+        )
+        self.theme_button.setIcon(
+            glyph_icon("sun" if Theme.dark else "moon", 15, p.window_btn)
+        )
+        self.theme_button.setToolTip(f"切换主题（下一个：{Theme.next_label()}）")
+        self.settings_button.refresh()
+        self.about_button.refresh()
+        self.minimize_button.refresh()
+        self.maximize_button.refresh()
+        self.close_button.refresh()
+        self.update()
+
+    def update_maximize_icon(self) -> None:
+        p = Theme.palette()
+        name = "restore" if self.main_window.isMaximized() else "square"
+        self.maximize_button.symbol = name
+        self.maximize_button.setIcon(glyph_icon(name, 15, p.window_btn))
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton:
+            self._drag_position = event.globalPosition().toPoint() - self.main_window.pos()
+            self._drag_last_pos = self.main_window.pos()
+            self._drag_last_vel = QPointF(0.0, 0.0)
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._drag_position is not None and event.buttons() & Qt.LeftButton:
+            new_pos = event.globalPosition().toPoint() - self._drag_position
+            self.main_window.move(new_pos)
+            # 位移差→速度→加速度，传给水钟做惯性晃动。
+            # 用 QPointF 保留小数，慢速拖动也能积累出足够的加速度。
+            if self._drag_last_pos is not None:
+                step = QPointF(new_pos - self._drag_last_pos)
+                # 传位移而非加速度：鼠标事件的加速度噪声大、数值太小
+                self.dragMotion.emit(step.x(), step.y())
+                self._drag_last_vel = step
+            self._drag_last_pos = new_pos
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if self._drag_position is not None:
+            self.dragStopped.emit()
+        self._drag_position = None
+        self._drag_last_pos = None
+        self._drag_last_vel = QPointF(0.0, 0.0)
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton:
+            self.main_window.toggle_maximized()
+        super().mouseDoubleClickEvent(event)
+
+
+class CardGrid(QWidget):
+    """承载流式卡片布局，并让高度随宽度自动变化。"""
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.flow = FlowLayout(self, spacing=20, margin=4)
+
+    def hasHeightForWidth(self) -> bool:
+        return True
+
+    def heightForWidth(self, width: int) -> int:
+        return self.flow.heightForWidth(width)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self.relayout()
+
+    def relayout(self) -> None:
+        needed = self.flow.heightForWidth(self.width())
+        if needed > 0 and self.height() != needed:
+            self.setFixedHeight(needed)
+
+
+# 窗口四边留白 = 投影画布：左右各 26、顶 20、底 44（底部要容下 offset 6 + spread 20）
+SHADOW_MARGINS = (26, 20, 26, 44)
+
+
+def _delay_setting(value) -> int:
+    """启动延迟只允许 0–120 秒。state.json 是手改得动的，读坏了不能连累启动。"""
+    try:
+        seconds = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return max(0, min(120, seconds))
+
+
+def _interval_setting(value) -> int:
+    """天气刷新间隔只认三档，其余一律回落到 30 分钟。"""
+    try:
+        minutes = int(value)
+    except (TypeError, ValueError):
+        return 30
+    return minutes if minutes in (15, 30, 60) else 30
+
+
+class MainWindow(QWidget):
+    """黄拉丁工具箱主窗口。"""
+
+    UNLOCK_CLICKS = 5
+
+    def __init__(
+        self,
+        catalog: Catalog,
+        progress: Optional[Callable[[float, str], None]] = None,
+    ):
+        super().__init__()
+        self.catalog = catalog
+        self._boot_progress = progress
+        self.current_category_id = catalog.categories[0].id if catalog.categories else ""
+        self.category_buttons: Dict[str, CategoryButton] = {}
+        self.card_widgets: list = []
+        self._searching = False
+        self._search_results: list = []
+        self._search_index = 0
+        self._custom_mode = False
+        self._unlock_clicks = 0
+        self._hardware_scan_started = False
+        self._smart_view: Optional[str] = None  # None / "recent" / "frequent"
+        self._tray: Optional[QSystemTrayIcon] = None
+        self._tray_hint_shown = False
+        self._force_quit = False
+        self._ball: Optional[FloatingBall] = None
+        self._ball_screen_mode: Optional[str] = None
+        self._weather_timer: Optional[QTimer] = None
+        self._settings_dialog = None  # 设置面板开着时用它做实时预览
+        # 跟随系统配色：Windows 设置里改浅色/深色时即时同步（仅 system 模式生效）
+        self._system_scheme = None
+        try:
+            hints = QApplication.instance().styleHints()
+            self._system_scheme = hints
+            hints.colorSchemeChanged.connect(self._on_system_scheme_changed)
+        except Exception:
+            pass  # 老版本 Qt 无此信号，跟随系统退化为启动时读取一次
+        # 预览期的设置覆盖：不写盘，读设置时先看这里（见 preview_ui_settings）
+        self._ui_preview: Optional[dict] = None
+        self._agent_thread: Optional[AgentWatchThread] = None
+        self._agent_sessions: list = []
+        self._done_seen: dict = {}
+        self._done_primed = False
+        # 音效：四个事件共用一条通道（见 ui/sound.py），音量档与开关都读设置
+        self._sound = SoundKit(catalog.user_path.parent)
+        saved_volume = str(catalog.ui.get("sound_volume", "normal"))
+        self._sound.set_volume(saved_volume if saved_volume in ("soft", "normal") else "normal")
+        # 会话状态快照：只存 id → state.value，用来识别"开工/等你"这类跃迁
+        self._agent_states: dict = {}
+        self._nudged: set = set()
+        # Agent 活动统计：快照流压缩成忙碌区段 + 完成事件，落盘独立小文件
+        self._agent_log = AgentActivityLog(catalog.user_path.parent / "agent_activity.json")
+        for warning in self._agent_log.warnings:
+            print(warning, file=sys.stderr)
+        # 喝水管理：记录 + 到点提醒；视觉暂不进悬浮球，先在工具箱页里落地
+        self.hydration = HydrationTracker(catalog.user_path.parent / "hydration.json")
+        for warning in self.hydration.warnings:
+            print(warning, file=sys.stderr)
+        self._water_timer: Optional[QTimer] = None
+        self._water_reminded_at = 0.0
+        # 天气服务：缓存落在 data 目录旁，首次启动时无城市、由用户输入后记住
+        self.weather_service = WeatherService(catalog.user_path.parent / "weather_cache.json")
+        self._weather_city: str = str(catalog.ui.get("weather_city", ""))
+        # 钓鱼面板的水体与玩法也要记住，否则每次重启都得重填
+        self._fishing_water: str = str(catalog.ui.get("fishing_water", ""))
+        self._fishing_mode: str = str(catalog.ui.get("fishing_mode", "rod"))
+        self._page_anim: Optional[QPropertyAnimation] = None
+        self._grid_anim: Optional[QPropertyAnimation] = None
+        self._opacity_anim: Optional[QPropertyAnimation] = None
+        self._first_show = True
+        self._hotkey_filter: Optional[GlobalHotkeyFilter] = None
+        self.HOTKEY_ID = 0xB108
+        # 剪贴板管理器：独立浮层，与悬浮球零耦合；默认 Alt+` 唤出
+        self._clip_hotkey_filter: Optional[GlobalHotkeyFilter] = None
+        self.CLIP_HOTKEY_ID = 0xB109
+        self._clip_store: Optional[ClipboardStore] = None
+        self._clip_watcher: Optional[ClipboardWatcher] = None
+        self._clip_panel: Optional[ClipboardPanel] = None
+
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.Window)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setWindowTitle("黄拉丁工具箱")
+        self.resize(1220, 800)
+        self.setMinimumSize(980, 640)
+        self.setAcceptDrops(True)
+
+        outer_layout = QVBoxLayout(self)
+        # 四边留白就是投影的"画布"：原来只留 12px，44px 的模糊投影被窗口边缘切出一道硬边
+        outer_layout.setContentsMargins(*SHADOW_MARGINS)
+        outer_layout.setSpacing(0)
+
+        self.container = QFrame()
+        self.container.setObjectName("container")
+        container_layout = QVBoxLayout(self.container)
+        container_layout.setContentsMargins(0, 0, 0, 0)
+        container_layout.setSpacing(0)
+
+        # 投影改由 paintEvent 自己画（见 _shadow_pixmap）：Qt 的 DropShadowEffect
+        # 只看得到 44px 模糊的一半，边缘被切成硬片，还带明显色阶。
+        self._shadow_cache: Optional[QPixmap] = None
+        self._shadow_key: Optional[tuple] = None
+
+        self.title_bar = TitleBar(self)
+        container_layout.addWidget(self.title_bar)
+
+        body = QFrame()
+        body_layout = QHBoxLayout(body)
+        body_layout.setContentsMargins(0, 0, 0, 0)
+        body_layout.setSpacing(0)
+        container_layout.addWidget(body, 1)
+
+        body_layout.addWidget(self._build_sidebar())
+        body_layout.addWidget(self._build_content(), 1)
+
+        outer_layout.addWidget(self.container)
+        self._boot_stage(0.25, "搭好窗口骨架")
+
+        self.toast = Toast(self.container)
+        self.tracker = SessionTracker(catalog, self)
+        app = QApplication.instance()
+        if app is not None:
+            app.aboutToQuit.connect(self.tracker.flush)
+            app.aboutToQuit.connect(self._stop_agent_watch)
+            app.aboutToQuit.connect(self._agent_log.flush)
+            app.aboutToQuit.connect(self._shutdown_clipboard)
+        self.hardware_page.reportSaved.connect(self._on_report_saved)
+        self._install_shortcuts()
+        self._rebuild_sidebar()
+        self._boot_stage(0.50, "载入分类与工具")
+        self._show_category(self.current_category_id)
+        self._boot_stage(0.68, "装配首页")
+        self._setup_tray()
+        self._register_global_hotkey()
+        self._setup_clipboard()
+        self._sync_agent_watch()
+        self._setup_weather_timer()
+        self._setup_water_timer()
+        self._boot_stage(0.88, "连接系统服务")
+        # 音效合成让出启动路径：等界面稳下来再算那 0.2 秒
+        QTimer.singleShot(2500, self._sound.warm_up)
+        self._boot_stage(1.0, "准备就绪")
+        # 硬件静态信息不在启动时预扫：首次进入硬件页才扫（WMI 要起 PowerShell，
+        # 与启动速度无关的事不该抢开机那几百毫秒）
+
+    # ------------------------------------------------------------------
+    # 界面构建
+    # ------------------------------------------------------------------
+
+    def _boot_stage(self, fraction: float, label: str) -> None:
+        """启动分阶段汇报；回调由 main 的启动页接管，失败不能影响构造。"""
+        callback = self._boot_progress
+        if callback is None:
+            return
+        try:
+            callback(fraction, label)
+        except Exception:
+            pass
+
+    def _build_sidebar(self) -> QWidget:
+        sidebar = QFrame()
+        sidebar.setObjectName("sidebar")
+        sidebar.setFixedWidth(248)
+        sidebar.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Expanding)
+        layout = QVBoxLayout(sidebar)
+        layout.setContentsMargins(20, 18, 18, 16)
+        layout.setSpacing(12)
+
+        brand_row = QHBoxLayout()
+        brand_row.setSpacing(11)
+        self.brand_icon = QLabel()
+        self.brand_icon.setFixedSize(42, 42)
+        self.brand_icon.setPixmap(app_icon(42))
+        brand_row.addWidget(self.brand_icon)
+
+        brand_text = QVBoxLayout()
+        brand_text.setSpacing(2)
+        self.brand_title = QLabel(self.catalog.app_name)
+        self.brand_title.setObjectName("brandTitle")
+        brand_font = QFont()
+        brand_font.setPixelSize(Theme.px(15))
+        brand_font.setBold(True)
+        self.brand_title.setFont(brand_font)
+        self.brand_subtitle = QLabel(self.catalog.subtitle)
+        self.brand_subtitle.setObjectName("brandSubtitle")
+        subtitle_font = QFont()
+        subtitle_font.setPixelSize(Theme.px(9))
+        subtitle_font.setBold(True)
+        self.brand_subtitle.setFont(subtitle_font)
+        brand_text.addWidget(self.brand_title)
+        brand_text.addWidget(self.brand_subtitle)
+        brand_row.addLayout(brand_text, 1)
+        layout.addLayout(brand_row)
+        layout.addSpacing(6)
+
+        self.search_edit = QLineEdit()
+        self.search_edit.setObjectName("search")
+        self.search_edit.setPlaceholderText("搜索工具 · 拼音")
+        self.search_edit.setToolTip("↑↓ 选择 · Enter 启动 · Esc 清空（Ctrl+F 聚焦）")
+        self.search_edit.installEventFilter(self)
+        self.search_edit.addAction(glyph_icon("search", 16), QLineEdit.LeadingPosition)
+        self.search_action = self.search_edit.addAction(glyph_icon("clear", 14), QLineEdit.TrailingPosition)
+        self.search_action.setVisible(False)
+        self.search_action.triggered.connect(self.search_edit.clear)
+        self.search_edit.textChanged.connect(self._on_search)
+        layout.addWidget(self.search_edit)
+
+        # 使用明细与统计报表合并为一个入口，页内用分段条切换
+        self.usage_nav = NavButton("使用记录", "clock", self._show_usage)
+        self.usage_nav.setToolTip("使用明细与统计报表，一页看完")
+        layout.addWidget(self.usage_nav)
+
+        self.hardware_nav = NavButton("硬件检测", "chip", self._show_hardware)
+        layout.addWidget(self.hardware_nav)
+        layout.addSpacing(2)
+
+        section_row = QHBoxLayout()
+        section = QLabel("分类")
+        section.setObjectName("sectionLabel")
+        section_font = QFont()
+        section_font.setPixelSize(Theme.px(10))
+        section_font.setBold(True)
+        section.setFont(section_font)
+        self.section_label = section
+        section_row.addWidget(section)
+        section_row.addStretch()
+
+        self.add_category_button = QPushButton()
+        self.add_category_button.setObjectName("iconButton")
+        self.add_category_button.setIcon(glyph_icon("plus", 15))
+        self.add_category_button.setToolTip("添加分类")
+        self.add_category_button.setFixedSize(26, 26)
+        self.add_category_button.clicked.connect(lambda: self.open_category_dialog(None))
+        self.add_category_button.hide()
+        section_row.addWidget(self.add_category_button)
+        layout.addLayout(section_row)
+
+        self.category_scroll = QScrollArea()
+        self.category_scroll.setWidgetResizable(True)
+        self.category_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.category_host = QWidget()
+        self.category_layout = QVBoxLayout(self.category_host)
+        self.category_layout.setContentsMargins(0, 0, 6, 0)
+        self.category_layout.setSpacing(2)
+        self.category_layout.addStretch()
+        self.category_scroll.setWidget(self.category_host)
+        layout.addWidget(self.category_scroll, 1)
+
+        self.footer_label = ClickableLabel("")
+        self.footer_label.setObjectName("footerLabel")
+        footer_font = QFont()
+        footer_font.setPixelSize(Theme.px(10))
+        self.footer_label.setFont(footer_font)
+        self.footer_label.setAlignment(Qt.AlignCenter)
+        self.footer_label.setContentsMargins(0, 4, 0, 0)
+        self.footer_label.setCursor(Qt.PointingHandCursor)
+        self.footer_label.set_callback(lambda: self._try_unlock("footer"))
+        layout.addWidget(self.footer_label)
+
+        return sidebar
+
+    def _build_content(self) -> QWidget:
+        content = QWidget()
+        content.setObjectName("content")
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(38, 32, 38, 28)
+        layout.setSpacing(0)
+
+        header = QHBoxLayout()
+        header.setSpacing(14)
+        header_text = QVBoxLayout()
+        header_text.setSpacing(7)
+
+        self.header_title = QLabel("")
+        self.header_title.setObjectName("headerTitle")
+        title_font = QFont()
+        title_font.setPixelSize(Theme.px(30))
+        title_font.setBold(True)
+        self.header_title.setFont(title_font)
+        self.header_title.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        header_text.addWidget(self.header_title)
+
+        self.header_subtitle = QLabel("")
+        self.header_subtitle.setObjectName("headerSubtitle")
+        subtitle_font = QFont()
+        subtitle_font.setPixelSize(Theme.px(12))
+        self.header_subtitle.setFont(subtitle_font)
+        self.header_subtitle.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        header_text.addWidget(self.header_subtitle)
+        header.addLayout(header_text, 1)
+
+        self.count_label = QLabel("")
+        self.count_label.setObjectName("countLabel")
+        count_font = QFont()
+        count_font.setPixelSize(Theme.px(12))
+        count_font.setBold(True)
+        self.count_label.setFont(count_font)
+        self.count_label.setAlignment(Qt.AlignTop | Qt.AlignRight)
+        header.addWidget(self.count_label)
+        header_host = QWidget()
+        header_host.setLayout(header)
+        header_host.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        layout.addWidget(header_host)
+
+        # 使用记录模块的分段条：明细 / 统计报表。两个页面各放一条、状态同步，
+        # 视觉上就是同一模块的两个分页，避免把 ActivityPage 拆散重排。
+        from .widgets import SegmentBar
+
+        self.usage_segment_host = QWidget()
+        segment_row = QHBoxLayout(self.usage_segment_host)
+        segment_row.setContentsMargins(0, 14, 0, 0)
+        self.usage_segment_detail = SegmentBar(["使用明细", "统计报表"])
+        self.usage_segment_detail.setFixedWidth(228)
+        self.usage_segment_detail.changed.connect(self._on_usage_segment)
+        segment_row.addWidget(self.usage_segment_detail)
+        segment_row.addStretch()
+        self.usage_segment_host.hide()
+        layout.addWidget(self.usage_segment_host)
+
+        # 自定义模式横幅：唯一的显性编辑入口说明
+        self.custom_banner = QFrame()
+        banner_layout = QHBoxLayout(self.custom_banner)
+        banner_layout.setContentsMargins(14, 9, 10, 9)
+        banner_layout.setSpacing(10)
+        banner_icon = QLabel()
+        banner_layout.addWidget(banner_icon)
+        self.banner_icon = banner_icon
+        banner_text = QLabel("自定义模式 — 右键点击分类或工具，即可添加、编辑与排序")
+        banner_font = QFont()
+        banner_font.setPixelSize(Theme.px(12))
+        banner_text.setFont(banner_font)
+        self.banner_text = banner_text
+        banner_layout.addWidget(banner_text, 1)
+        # 仅在存在失效路径时出现的维护入口（自定义模式内可见）
+        self.repair_button = QPushButton("修复失效路径")
+        self.repair_button.setObjectName("secondary")
+        self.repair_button.setFixedHeight(30)
+        self.repair_button.setCursor(Qt.PointingHandCursor)
+        self.repair_button.setToolTip("在系统 PATH 中按同名程序尝试自动修复")
+        self.repair_button.clicked.connect(self._repair_missing_paths)
+        self.repair_button.hide()
+        banner_layout.addWidget(self.repair_button)
+        exit_button = QPushButton("完成")
+        exit_button.setObjectName("primary")
+        exit_button.setFixedHeight(30)
+        exit_button.setCursor(Qt.PointingHandCursor)
+        exit_button.clicked.connect(lambda: self.set_custom_mode(False))
+        banner_layout.addWidget(exit_button)
+        self.custom_banner.hide()
+        layout.addWidget(self.custom_banner)
+
+        self.separator = QFrame()
+        self.separator.setFrameShape(QFrame.HLine)
+        self.separator.setFixedHeight(1)
+        layout.addSpacing(22)
+        layout.addWidget(self.separator)
+        layout.addSpacing(24)
+
+        # ---- 滚动区：分类 / 搜索网格 与 使用记录页共用一个滚动容器 ----
+        self.scroll_area = QScrollArea()
+        self.scroll_area.setWidgetResizable(True)
+        self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+
+        self.scroll_host = QWidget()
+        self.scroll_layout = QVBoxLayout(self.scroll_host)
+        self.scroll_layout.setContentsMargins(0, 0, 0, 0)
+        self.scroll_layout.setSpacing(0)
+
+        # 使用记录页：最常用（按次数）在上，最近使用（按时间）在下
+        self.usage_host = QWidget()
+        usage_layout = QVBoxLayout(self.usage_host)
+        usage_layout.setContentsMargins(0, 0, 0, 0)
+        usage_layout.setSpacing(0)
+
+        self.frequent_title, self.frequent_hint, self.frequent_count = self._section_header(
+            usage_layout, "最常用", "按启动次数排序 · 最多 12 个"
+        )
+        self.frequent_grid = CardGrid()
+        usage_layout.addWidget(self.frequent_grid)
+        self.frequent_empty = self._section_empty(usage_layout)
+
+        usage_layout.addSpacing(26)
+        self.recent_title, self.recent_hint, self.recent_count = self._section_header(
+            usage_layout, "最近使用", "按最后启动时间排序 · 最多 12 个"
+        )
+        self.recent_grid = CardGrid()
+        usage_layout.addWidget(self.recent_grid)
+        self.recent_empty = self._section_empty(usage_layout)
+        usage_layout.addStretch()
+
+        self.usage_host.hide()
+        self.scroll_layout.addWidget(self.usage_host)
+
+        self.grid = CardGrid()
+        self.scroll_layout.addWidget(self.grid)
+        self.scroll_layout.addStretch()
+        self.scroll_area.setWidget(self.scroll_host)
+        layout.addWidget(self.scroll_area, 1)
+
+        self.empty_label = QLabel("这里还没有工具。把 .exe、快捷方式或文件夹拖进窗口，或按 Ctrl+Shift+E 添加。")
+        self.empty_label.setAlignment(Qt.AlignCenter)
+        self.empty_label.hide()
+        layout.addWidget(self.empty_label)
+
+        self.tools_page = content
+        self.hardware_page = HardwarePage()
+        self.activity_page = ActivityPage(self.catalog, self._agent_log)
+        # 统计报表页顶部放同一条分段控件，选中态与明细页互相同步
+        self.usage_segment_report = SegmentBar(["使用明细", "统计报表"])
+        self.usage_segment_report.setFixedWidth(228)
+        self.usage_segment_report.set_current(1)
+        self.usage_segment_report.changed.connect(self._on_usage_segment)
+        self.activity_page.layout().insertWidget(1, self.usage_segment_report)
+        self.weather_page = WeatherPage(self.weather_service)
+        self.weather_page.cityChanged.connect(self._on_weather_city_changed)
+        self.weather_page.loaded.connect(self._on_weather_loaded)
+        self.weather_page.fishingPrefsChanged.connect(self._on_fishing_prefs_changed)
+        self.weather_page.set_fishing_prefs(self._fishing_water, self._fishing_mode)
+        self.hydration_page = HydrationPage(self.hydration)
+        self.hydration_page.recordRequested.connect(self._record_drink)
+        self.hydration_page.settingsChanged.connect(self._apply_hydration_page_settings)
+        self.hydration_page.clearRequested.connect(self._clear_today_drinks)
+        # 拖动窗口时水面产生真实惯性：标题栏把加速度送进来
+        self.title_bar.dragMotion.connect(self.hydration_page.on_drag_motion)
+        self.title_bar.dragStopped.connect(self.hydration_page.on_drag_stop)
+        self.view_stack = QStackedWidget()
+        self.view_stack.addWidget(self.tools_page)
+        self.view_stack.addWidget(self.hardware_page)
+        self.view_stack.addWidget(self.activity_page)
+        self.view_stack.addWidget(self.weather_page)
+        self.view_stack.addWidget(self.hydration_page)
+        return self.view_stack
+
+    def _install_shortcuts(self) -> None:
+        search_shortcut = QShortcut(QKeySequence("Ctrl+F"), self)
+        search_shortcut.activated.connect(self.search_edit.setFocus)
+        clear_shortcut = QShortcut(QKeySequence("Escape"), self)
+        clear_shortcut.activated.connect(self._clear_search)
+        custom_shortcut = QShortcut(QKeySequence("Ctrl+Shift+E"), self)
+        custom_shortcut.activated.connect(lambda: self._try_unlock("shortcut"))
+
+    # ------------------------------------------------------------------
+    # 自定义模式（隐藏入口）
+    # ------------------------------------------------------------------
+
+    @property
+    def custom_mode(self) -> bool:
+        return self._custom_mode
+
+    def _try_unlock(self, source: str = "shortcut") -> None:
+        if self.catalog.customization_locked:
+            self.toast.show_message("当前为发布模式，自定义已锁定", False)
+            return
+        if self._custom_mode:
+            self.set_custom_mode(False)
+            return
+        if source == "footer":
+            self._unlock_clicks += 1
+            if self._unlock_clicks >= self.UNLOCK_CLICKS:
+                self._unlock_clicks = 0
+                self.set_custom_mode(True)
+            return
+        self.set_custom_mode(True)
+
+    def set_custom_mode(self, enabled: bool) -> None:
+        self._custom_mode = enabled
+        self.add_category_button.setVisible(enabled)
+        self.title_bar.custom_badge.setVisible(enabled)
+        self.custom_banner.setVisible(enabled)
+        self.toast.show_message("自定义模式已开启" if enabled else "自定义模式已关闭", True)
+        self._rebuild_sidebar()
+        self._render_current_view()
+        self._update_repair_button()
+        self._apply_text_colors()
+
+    def _start_hardware_scan(self) -> None:
+        if self._hardware_scan_started:
+            return
+        self._hardware_scan_started = True
+        self.hardware_page.start_scan()
+
+    def _sync_window_title(self) -> None:
+        """顶栏只放应用名：页面标题已经在大标题里，重复两遍只会显得没主次。"""
+        name = (self.catalog.app_name or "").strip() or "黄拉丁工具箱"
+        self.title_bar.title_label.setText(name)
+
+    def _show_hardware(self) -> None:
+        self.search_edit.blockSignals(True)
+        self.search_edit.clear()
+        self.search_edit.blockSignals(False)
+        self.search_action.setVisible(False)
+        self._searching = False
+        self._clear_smart_state()
+        self._switch_page(self.hardware_page)
+        self.hardware_nav.set_selected(True)
+        self._sync_window_title()
+        for button in self.category_buttons.values():
+            button.set_selected(False)
+        self._start_hardware_scan()
+
+    def _show_activity(self) -> None:
+        """使用记录的统计报表分页：每次进入都重新取数。"""
+        self.search_edit.blockSignals(True)
+        self.search_edit.clear()
+        self.search_edit.blockSignals(False)
+        self.search_action.setVisible(False)
+        self._searching = False
+        self._clear_smart_state()
+        self._switch_page(self.activity_page)
+        self.hardware_nav.set_selected(False)
+        self.usage_nav.set_selected(True)
+        self._sync_window_title()
+        for button in self.category_buttons.values():
+            button.set_selected(False)
+        self._sync_usage_segment(1)
+        self.activity_page.refresh()
+
+    def _sync_usage_segment(self, index: int) -> None:
+        """两个分页各有一条分段控件，静默同步选中态，别让信号自己再触发切页。"""
+        for bar in (self.usage_segment_detail, self.usage_segment_report):
+            bar.blockSignals(True)
+            bar.set_current(index)
+            bar.blockSignals(False)
+
+    def _on_usage_segment(self, index: int) -> None:
+        """分段条点击：0 使用明细 / 1 统计报表。"""
+        self._sync_usage_segment(index)
+        if index == 1:
+            self._show_activity()
+        else:
+            self._show_usage()
+
+    def _show_weather(self) -> None:
+        """天气页：进入时按记住的城市取数（没有则提示输入）。"""
+        self.search_edit.blockSignals(True)
+        self.search_edit.clear()
+        self.search_edit.blockSignals(False)
+        self.search_action.setVisible(False)
+        self._searching = False
+        self._clear_smart_state()
+        self._switch_page(self.weather_page)
+        self.hardware_nav.set_selected(False)
+        self._sync_window_title()
+        for button in self.category_buttons.values():
+            button.set_selected(False)
+        if self._weather_city:
+            self.weather_page.set_city(self._weather_city)
+        else:
+            self.weather_page.refresh()
+
+    def _show_hydration(self) -> None:
+        """喝水管理页：标题栏水滴入口。"""
+        self.search_edit.blockSignals(True)
+        self.search_edit.clear()
+        self.search_edit.blockSignals(False)
+        self.search_action.setVisible(False)
+        self._searching = False
+        self._clear_smart_state()
+        self._switch_page(self.hydration_page)
+        self.hardware_nav.set_selected(False)
+        self.usage_nav.set_selected(False)
+        self._sync_window_title()
+        for button in self.category_buttons.values():
+            button.set_selected(False)
+        self.hydration_page.refresh()
+
+    def _hydration_for_settings(self) -> dict:
+        s = self.hydration.summary()
+        if s.count:
+            text = f"今日 {s.count} 次 · {s.amount}/{s.goal} ml（{int(s.ratio * 100)}%）"
+        else:
+            text = "今日暂无记录"
+        return {
+            "enabled": self.hydration.enabled,
+            "interval_min": self.hydration.interval_min,
+            "amount_ml": self.hydration.amount_ml,
+            "goal_ml": self.hydration.goal_ml,
+            "summary": text,
+        }
+
+    def _apply_hydration_page_settings(self, values: dict) -> None:
+        """喝水页改了自己的间隔/饮量/目标：持久化、重置提醒计时、立即刷新评议。"""
+        self.hydration.configure(
+            enabled=bool(values.get("water_enabled", self.hydration.enabled)),
+            interval_min=values.get("interval_min", self.hydration.interval_min),
+            amount_ml=values.get("amount_ml", self.hydration.amount_ml),
+            goal_ml=values.get("goal_ml", self.hydration.goal_ml),
+        )
+        self._water_reminded_at = 0.0
+        self._setup_water_timer()
+        self.hydration_page.refresh()
+        self._push_ball_water_data()
+        # 设置面板还开着的话，把总开关状态同步过去
+        dlg = self._settings_dialog
+        if dlg is not None and getattr(dlg, "water_switch", None) is not None:
+            dlg.water_switch.setChecked(self.hydration.enabled)
+
+    def _record_drink(self) -> None:
+        """记一次喝水：重置提醒计时，刷新页面（页面开着时）。"""
+        self.hydration.record()
+        self._water_reminded_at = 0.0
+        self.hydration_page.on_recorded()
+        self._push_ball_water_data()
+        ball = getattr(self, "_ball", None)
+        if ball is not None:
+            ball.play_water_burst()
+        if self._tray is not None:
+            self._tray.showMessage(
+                self.catalog.app_name, "已记一次喝水，提醒已重置",
+                QSystemTrayIcon.Information, 1800,
+            )
+
+    def _clear_today_drinks(self) -> None:
+        self.hydration.clear_day()
+        self._water_reminded_at = 0.0
+        self.hydration_page.clear()
+        self._push_ball_water_data()
+
+    def _setup_water_timer(self) -> None:
+        """到点提醒计时：低频轮询，不干扰悬浮球 30fps 动画。"""
+        if self._water_timer is None:
+            self._water_timer = QTimer(self)
+            self._water_timer.timeout.connect(self._on_water_tick)
+        if self.hydration.enabled:
+            if not self._water_timer.isActive():
+                self._water_timer.start(30_000)  # 30 秒一查
+            self._on_water_tick()
+        else:
+            self._water_timer.stop()
+
+    def _on_water_tick(self) -> None:
+        now = time.time()
+        if self.hydration.should_remind(now):
+            # 30 秒轮询，每轮会重复命中；用 last_ts 去重，一次喝水只提醒一次
+            last = self.hydration.last_ts(now)
+            if last and self._water_reminded_at < last:
+                self._water_reminded_at = last
+                if self._tray is not None:
+                    self._tray.showMessage(
+                        "该喝水了", f"距上次喝水已 {int(self.hydration.interval_min)} 分钟 · 点标题栏水滴记录",
+                        QSystemTrayIcon.Information, 5000,
+                    )
+        if self.view_stack.currentWidget() is self.hydration_page:
+            self.hydration_page.refresh()
+
+    def _on_weather_city_changed(self, city: str) -> None:
+        """用户确认了城市：记住到 state.json，下次启动沿用。"""
+        self._weather_city = city.strip()
+        if self._weather_city:
+            self.catalog.update_ui({"weather_city": self._weather_city})
+            if self._weather_timer is not None and not self._weather_timer.isActive():
+                # 首次运行时还没有城市，定时器没起过；城市一有就该开始转
+                self._weather_timer.start()
+
+    def _on_fishing_prefs_changed(self, water: str, mode: str) -> None:
+        """记住钓鱼面板的钓点水体与玩法。"""
+        self._fishing_water = water
+        self._fishing_mode = mode
+        self.catalog.update_ui({"fishing_water": water, "fishing_mode": mode})
+
+    def _on_weather_loaded(self, report: object) -> None:
+        """天气数据加载完成：同步给悬浮球，让屏幕右上角显示像素角标。"""
+        self._sync_weather_to_ball(report)
+
+    def _sync_weather_to_ball(self, report: object = None) -> None:
+        """把天气报告推给悬浮球；ball 未创建时等创建时再设。"""
+        if report is None:
+            report = self.weather_page.report
+        if self._ball is not None:
+            self._ball.set_weather(report, self._weather_city)
+
+    def _weather_interval_ms(self) -> int:
+        try:
+            minutes = int(self._ui_setting("weather_interval", 30) or 30)
+        except (TypeError, ValueError):
+            minutes = 30
+        return max(5, min(240, minutes)) * 60_000
+
+    def _setup_weather_timer(self) -> None:
+        """定时刷新天气：球上的角标不打开天气页也要自己更新。
+
+        数据源本身就是半小时粒度（见 core/weather 的缓存策略），所以间隔只提供
+        15 / 30 / 60 分钟三档，再密也只是重复请求。
+        """
+        if self._weather_timer is None:
+            self._weather_timer = QTimer(self)
+            self._weather_timer.timeout.connect(self._auto_refresh_weather)
+        self._weather_timer.setInterval(self._weather_interval_ms())
+        if self._weather_city:
+            self._weather_timer.start()
+
+    def _auto_refresh_weather(self) -> None:
+        if not self._weather_city:
+            return
+        self.weather_page.set_city(self._weather_city)
+
+    def _on_report_saved(self, path: str, ok: bool) -> None:
+        """硬件报告导出结果 → Toast 提示。"""
+        if ok:
+            self.toast.show_message(f"报告已保存：{Path(path).name}", True)
+        else:
+            self.toast.show_message(path, False)
+
+    # ------------------------------------------------------------------
+    # 视图切换：短促淡入，别让整页像被"啪"一下拍上去
+    # ------------------------------------------------------------------
+
+    def _sync_ball_water_view(self, page: QWidget) -> None:
+        """小电脑屏幕跟随工具箱页面：喝水页↔像素水屏，其余页自动切回。"""
+        ball = getattr(self, "_ball", None)
+        if ball is None:
+            return
+        if page is self.hydration_page:
+            self._push_ball_water_data()
+            ball.enter_water_view()
+        else:
+            ball.leave_water_view()
+
+    def _push_ball_water_data(self) -> None:
+        """把今日喝水读数推给小电脑水屏（记录/改设置后也会调用）。"""
+        ball = getattr(self, "_ball", None)
+        if ball is None:
+            return
+        s = self.hydration.summary()
+        due = self.hydration.should_remind()
+        secs = self.hydration.seconds_until_due()
+        ball.set_water_data(
+            ratio=s.ratio, count=s.count, due=due, seconds_until_due=secs,
+            goal_ml=self.hydration.goal_ml, amount_ml=self.hydration.amount_ml,
+        )
+
+    def _switch_page(self, page: QWidget) -> None:
+        if self.view_stack.currentWidget() is page:
+            return
+        # 小电脑屏幕跟随页面：进入喝水页切像素水屏，离开自动切回
+        self._sync_ball_water_view(page)
+        self.view_stack.setCurrentWidget(page)
+        # 切换后确认硬件页该不该跑：离开即停表，回来再启动
+        self._sync_hardware_live()
+        if not _motion_enabled():
+            return
+        if self._page_anim is not None:
+            self._page_anim.stop()
+        effect = QGraphicsOpacityEffect(page)
+        page.setGraphicsEffect(effect)
+        effect.setOpacity(0.0)
+        anim = QPropertyAnimation(effect, b"opacity", page)
+        anim.setDuration(190)
+        anim.setStartValue(0.0)
+        anim.setEndValue(1.0)
+        anim.setEasingCurve(QEasingCurve.OutCubic)
+
+        def _cleanup() -> None:
+            page.setGraphicsEffect(None)
+            self._page_anim = None
+
+        anim.finished.connect(_cleanup)
+        self._page_anim = anim
+        anim.start()
+
+    def _fade_window(self, start: float, end: float, duration: int) -> None:
+        if not _motion_enabled():
+            self.setWindowOpacity(1.0)
+            return
+        if self._opacity_anim is not None:
+            self._opacity_anim.stop()
+        anim = QPropertyAnimation(self, b"windowOpacity", self)
+        anim.setDuration(duration)
+        anim.setStartValue(start)
+        anim.setEndValue(end)
+        anim.setEasingCurve(QEasingCurve.OutCubic)
+        self.setWindowOpacity(start)
+        self._opacity_anim = anim
+        anim.start()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        if self._first_show:
+            self._first_show = False
+            self._fade_window(0.0, 1.0, 260)
+            self._prompt_city_on_first_run()
+        self._sync_hardware_live()
+        # 小电脑和主窗口并排放在桌面上：开机就得在，不用等收起界面
+        if self._ball_stays():
+            self.show_ball()
+
+    def _prompt_city_on_first_run(self) -> None:
+        """首次运行且没设过城市时，引导输入一次，之后记住不再打扰。"""
+        if self._weather_city:
+            return
+        # 等窗口先亮出来再弹，别让输入框和开机淡入抢焦点
+        QTimer.singleShot(600, self._ask_city)
+
+    def _ask_city(self) -> None:
+        city, ok = QInputDialog.getText(
+            self,
+            "设置天气城市",
+            "欢迎使用黄拉丁工具箱。\n\n请输入你所在的城市（如「上海」），\n天气会显示在小电脑屏幕的右上角：",
+            text="",
+        )
+        if ok and city.strip():
+            self._weather_city = city.strip()
+            self.catalog.update_ui({"weather_city": self._weather_city})
+            self.weather_page.set_city(self._weather_city)
+            self._sync_weather_to_ball(self.weather_page.report)
+            if self._weather_timer is not None and not self._weather_timer.isActive():
+                self._weather_timer.start()
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        # 收进托盘 / 悬浮球时，页面自身收不到 hideEvent（只是父窗口不可见了），
+        # 这里显式停掉硬件页的 60fps 时钟与采样，别在后台空转
+        self.hardware_page.set_live(False)
+        super().hideEvent(event)
+
+    def _sync_hardware_live(self) -> None:
+        """窗口可见且正停在硬件页时才让硬件页跑动画与采样。"""
+        current = self.view_stack.currentWidget()
+        self.hardware_page.set_live(self.isVisible() and current is self.hardware_page)
+
+    # ------------------------------------------------------------------
+    # 桌面悬浮球
+    # ------------------------------------------------------------------
+
+    def _ball_enabled(self) -> bool:
+        return bool(self._ui_setting("floating_ball", True))
+
+    def _watch_enabled(self) -> bool:
+        return bool(self._ui_setting("watch_agents", True))
+
+    def _ensure_ball(self) -> FloatingBall:
+        if self._ball is None:
+            ball = FloatingBall(self.catalog.app_name)
+            ball.activated.connect(self._summon_from_ball)
+            ball.hiddenRequested.connect(self._hide_ball_from_menu)
+            ball.quitRequested.connect(lambda: self._confirm_quit("悬浮球右键菜单"))
+            ball.movedTo.connect(self._remember_ball_pos)
+            ball.scaleChanged.connect(self._on_ball_scale)
+            ball.styleChanged.connect(self._on_ball_style)
+            ball.watchChanged.connect(self._on_ball_watch)
+            ball.snapChanged.connect(self._on_ball_snap)
+            ball.danmakuChanged.connect(self._on_ball_danmaku)
+            ball.sessionActivated.connect(self._on_session_activated)
+            ball.weatherRequested.connect(self._show_weather_from_ball)
+            ball.waterRequested.connect(self._show_hydration_from_ball)
+
+            ball.set_scale(float(self._ui_setting("ball_scale", art.DEFAULT_SCALE)))
+            ball.set_style(self._ball_style())
+            ball.set_robot_skins(self._robot_skins())
+            ball.set_shell_style(self._shell_style())
+            ball.set_watching(self._watch_enabled())
+            ball.set_snap_enabled(bool(self._ui_setting("snap_to_edge", True)))
+            ball.set_danmaku(bool(self._ui_setting("danmaku", True)))
+            ball.set_idle_fps(int(self._ui_setting("idle_fps", 8)))
+            ball.set_battery_saver(bool(self._ui_setting("battery_saver", True)))
+            ball.set_always_on_top(bool(self._ui_setting("ball_always_on_top", True)))
+            ball.set_idle_dim(bool(self._ui_setting("ball_idle_dim", False)))
+            ball.set_sessions(self._agent_sessions)
+            ball.set_weather(self.weather_page.report, self._weather_city)
+            self._push_ball_water_data()
+
+            saved = self._ui_settings().get("ball_pos")
+            pos = QPoint(int(saved[0]), int(saved[1])) if isinstance(saved, (list, tuple)) and len(saved) == 2 else None
+            ball.move_to_saved(pos)
+            self._ball = ball
+            # 「显示在：主屏右下」优先于上次位置：换过显示器后位置常常已经落在屏幕外
+            self._apply_ball_screen()
+        return self._ball
+
+    def _ball_style(self) -> str:
+        """监视关掉时小电脑没有内容可显示，自动退回圆片。"""
+        style = str(self._ui_setting("ball_style", "crt"))
+        if not self._watch_enabled():
+            return "orb"
+        return style if style in ("crt", "orb") else "crt"
+
+    def _robot_skins(self) -> dict:
+        """屏内机器人造型，按平台分开存。
+
+        老配置只有 `robot_skin` 一个值，读到时当作两家的共同默认，
+        用户一旦在设置里分别挑过就用 `robot_skins`。
+        """
+        stored = self._ui_setting("robot_skins", None)
+        if isinstance(stored, dict) and stored:
+            return {str(key): art.robot_skin(value) for key, value in stored.items()}
+        legacy = art.robot_skin(self._ui_setting("robot_skin", art.DEFAULT_SKIN))
+        return {"default": legacy}
+
+    def _shell_style(self) -> str:
+        """外壳方案：监视器 / 麦金塔 / 红白电视 / 木纹电视。"""
+        return art.shell_style(self._ui_setting("shell_style", art.DEFAULT_SHELL))
+
+    def _ball_stays(self) -> bool:
+        """悬浮球（小电脑与圆片）都是桌面常驻摆件：主窗口开着也留在桌面，
+        点一下只会把工具箱叫到前台，不会收走。"""
+        return True
+
+    def show_ball(self) -> None:
+        """把悬浮球放回桌面；已经在桌面上就只刷新内容，不重播出现动画。"""
+        if not self._ball_enabled():
+            return
+        ball = self._ensure_ball()
+        ball.setWindowTitle(self.catalog.app_name)
+        ball.refresh()
+        if not ball.isVisible():
+            ball.appear()
+
+    def hide_ball(self) -> None:
+        if self._ball is not None and self._ball.isVisible():
+            self._ball.fade_out()
+
+    def _sync_ball(self) -> None:
+        """设置里改了开关：按当前窗口是否可见决定球的去留。"""
+        if self._ball is not None:
+            self._ball.set_style(self._ball_style())
+            self._ball.set_robot_skins(self._robot_skins())
+            self._ball.set_shell_style(self._shell_style())
+            self._ball.set_watching(self._watch_enabled())
+            self._ball.set_scale(float(self._ui_setting("ball_scale", art.DEFAULT_SCALE)))
+            self._ball.set_snap_enabled(bool(self._ui_setting("snap_to_edge", True)))
+            self._ball.set_danmaku(bool(self._ui_setting("danmaku", True)))
+            self._ball.set_idle_fps(int(self._ui_setting("idle_fps", 8)))
+            self._ball.set_battery_saver(bool(self._ui_setting("battery_saver", True)))
+            self._ball.set_always_on_top(bool(self._ui_setting("ball_always_on_top", True)))
+            self._ball.set_idle_dim(bool(self._ui_setting("ball_idle_dim", False)))
+        self._apply_ball_screen()
+        if not self._ball_enabled():
+            self.hide_ball()
+        elif self._ball_stays():
+            self.show_ball()
+        elif self.isVisible() and not self.isMinimized():
+            self.hide_ball()
+        else:
+            self.show_ball()
+
+    def _apply_ball_screen(self) -> None:
+        """「显示在：主屏右下」只在模式真正切换时落一次位。
+
+        如果每次同步都挪，用户拖到别处后随便改一项设置都会把球弹回角落；
+        但完全不挪又救不回"换显示器后球落在屏幕外"的情况——所以按模式变化触发。
+        """
+        mode = str(self._ui_setting("ball_screen", "last"))
+        if self._ball is None:
+            # 球还没建：先别记这个模式，等 _ensure_ball 里落位时再判一次
+            return
+        if mode == self._ball_screen_mode:
+            return
+        self._ball_screen_mode = mode
+        if mode != "primary":
+            return
+        screen = QApplication.primaryScreen()
+        if screen is None:
+            return
+        area = screen.availableGeometry()
+        self._ball.move(
+            area.right() - self._ball.width() - 24,
+            area.bottom() - self._ball.height() - 24,
+        )
+        self._remember_ball_pos(self._ball.pos())
+
+    # ------------------------------------------------------------------
+    # agent 监视
+    # ------------------------------------------------------------------
+
+    def _sync_agent_watch(self) -> None:
+        if self._watch_enabled():
+            # 手动指定的数据源路径（设置里「数据源路径」可配）；没配就 None，
+            # 交给 AgentMonitor 自己探测（环境变量 → 进程 → 锚点目录）。
+            projects_dir = self._ui_setting("workbuddy_dir", "") or None
+            dsh_dir = self._ui_setting("harness_dir", "") or None
+            new_projects = Path(projects_dir) if projects_dir else None
+            new_dsh = Path(dsh_dir) if dsh_dir else None
+
+            if self._agent_thread is not None and (
+                getattr(self._agent_thread, "projects_dir", None) != new_projects
+                or getattr(self._agent_thread, "dsh_dir", None) != new_dsh
+            ):
+                # 数据源路径变了：停掉旧线程，下面按新路径重建
+                self._agent_thread.stop()
+                self._agent_thread = None
+
+            if self._agent_thread is None:
+                thread = AgentWatchThread(
+                    self.catalog.user_path.parent,
+                    projects_dir=new_projects,
+                    dsh_dir=new_dsh,
+                    parent=self,
+                )
+                thread.snapshotReady.connect(self._on_agent_snapshot)
+                thread.start()
+                self._agent_thread = thread
+        elif self._agent_thread is not None:
+            self._agent_thread.stop()
+            self._agent_thread = None
+            self._agent_sessions = []
+            if self._ball is not None:
+                self._ball.set_sessions([])
+
+    def _stop_agent_watch(self) -> None:
+        """退出前收掉监视线程，避免 QThread 在运行中被析构。"""
+        if self._agent_thread is not None:
+            self._agent_thread.stop()
+            self._agent_thread = None
+
+    def _on_agent_snapshot(self, sessions: list) -> None:
+        self._agent_sessions = list(sessions)
+        try:
+            self._agent_log.observe(self._agent_sessions)
+        except Exception:
+            pass  # 统计是附加能力，绝不能让它影响悬浮球/完成提醒
+        self._note_done_alerts(self._agent_sessions)
+        self._note_agent_sounds(self._agent_sessions)
+        if self._ball is not None:
+            self._ball.set_sessions(self._agent_sessions)
+
+    # ------------------------------------------------------------------
+    # 音效：完成 / 催促 / 开工
+    # ------------------------------------------------------------------
+
+    def _sound_enabled(self) -> bool:
+        return bool(self._ui_setting("agent_sound", True))
+
+    # 事件 → (设置键, 默认值)：总开关之外，每个音还能单独关
+    EVENT_SWITCH = {
+        "chime": ("sound_done", True),
+        "chord": ("sound_done", True),
+        "knocks": ("sound_nudge", True),
+        "tap": ("sound_tap", False),
+    }
+
+    def _sound_volume(self) -> str:
+        volume = str(self._ui_setting("sound_volume", "normal"))
+        return volume if volume in ("soft", "normal") else "normal"
+
+    def _night_quiet(self) -> bool:
+        """夜间静音：22:00–08:00 一声不响。默认开，因为半夜"咣"一声很吓人。"""
+        if not bool(self._ui_setting("sound_night", True)):
+            return False
+        hour = datetime.now().hour
+        return hour >= 22 or hour < 8
+
+    def _play_sound(self, event: str, force: bool = False) -> bool:
+        """唯一的出口：总开关、子开关、夜间静音、音量档都在这里定。
+
+        `force=True`（设置页试听）绕过全部开关与夜间静音——用户点试听却听不到，
+        只会以为功能坏了。音量档仍然生效，否则试听就失去意义。
+        """
+        if not self._sound_enabled():
+            return False
+        if not force:
+            if self._night_quiet():
+                return False
+            switch, default = self.EVENT_SWITCH.get(event, ("", True))
+            if switch and not bool(self._ui_setting(switch, default)):
+                return False
+        self._sound.set_volume(self._sound_volume())
+        return self._sound.play(event, force=force)
+
+    def preview_sound(self, event: str) -> None:
+        """设置页的试听：绕过节流与夜间静音，让用户听到真实音量。"""
+        self._play_sound(event, force=True)
+
+    def _note_agent_sounds(self, sessions: list) -> None:
+        """状态跃迁 → 音效（完成音不在这里，见 _note_done_alerts）。
+
+        刻意不给「思考中」配音：思考是过程不是事件，给过程配音等于给心跳配音，
+        听半小时就会想去把它关掉。
+        """
+        if not self._sound_enabled():
+            self._agent_states = {s.id: s.state.value for s in sessions}
+            return
+
+        now = time.time()
+        foreground = self.isActiveWindow()
+        for session in sessions:
+            previous = self._agent_states.get(session.id)
+            current = session.state.value
+
+            if previous is not None and previous != current and current == "working":
+                # 从静止转为动起来才算"开工"；思考↔工具 这种来回切不算
+                self._nudged.discard(session.id)
+                if previous in ("idle", "waiting", "offline") and bool(
+                    self._ui_setting("sound_tap", False)
+                ):
+                    self._play_sound("tap")
+
+            # 催：干完 40 秒还没人理，而且人不在这个窗口前（在的话屏幕已经说明一切）
+            if (
+                current == "waiting"
+                and session.done_at
+                and session.id not in self._nudged
+                and not foreground
+                and bool(self._ui_setting("sound_nudge", True))
+            ):
+                age = now - session.done_at
+                if 40.0 <= age < 75.0:
+                    self._nudged.add(session.id)
+                    self._play_sound("knocks")
+
+            self._agent_states[session.id] = current
+
+        # 会话退出后清掉它的记录，别让 dict 无限长
+        alive = {session.id for session in sessions}
+        if len(self._agent_states) > len(alive):
+            self._agent_states = {
+                key: value for key, value in self._agent_states.items() if key in alive
+            }
+            self._nudged &= alive
+
+    def _note_done_alerts(self, sessions: list) -> None:
+        """有会话刚干完：闪一下任务栏，工具箱开着就再补一条 toast。
+
+        小电脑没开、或者被窗口挡住时，"完成"仍然要能被感知到——
+        这是一条与屏内横幅并行的第二条通道。
+        """
+        fresh = []
+        for session in sessions:
+            stamp = session.done_at or 0.0
+            if stamp and stamp > self._done_seen.get(session.id, 0.0):
+                self._done_seen[session.id] = stamp
+                fresh.append(session)
+        # 记的是"已经提示过的完成时刻"，不按期清理：按存活集清会让同一个会话
+        # 短暂掉出快照后，把同一笔完成再提示一遍。数量上限够大，只防长跑膨胀
+        if len(self._done_seen) > 128:
+            for key in sorted(self._done_seen, key=self._done_seen.get)[:64]:
+                self._done_seen.pop(key, None)
+        if not self._done_primed:
+            self._done_primed = True
+            return
+        if not fresh:
+            return
+        # 一次完成是句号，几个一起完成是和弦——不给每个都放一遍
+        self._play_sound("chord" if len(fresh) > 1 else "chime")
+        if not self.isActiveWindow():
+            QApplication.alert(self, 2500)
+        if self.isVisible() and not self.isMinimized():
+            self.toast.show_message(f"{fresh[0].display_title} · 已完成", True)
+
+    def _on_ball_scale(self, scale: float) -> None:
+        self._store_ui_settings({"ball_scale": round(float(scale), 2)})
+
+    def _on_ball_style(self, style: str) -> None:
+        self._store_ui_settings({"ball_style": style if style in ("crt", "orb") else "crt"})
+
+    def _on_ball_watch(self, watched: bool) -> None:
+        """右键关掉监视：立刻停线程，并退回圆片（小电脑没内容可显示）。"""
+        self._store_ui_settings({"watch_agents": bool(watched)})
+        self._sync_agent_watch()
+        self._sync_ball()
+
+    def _on_ball_snap(self, enabled: bool) -> None:
+        self._store_ui_settings({"snap_to_edge": bool(enabled)})
+
+    def _on_ball_danmaku(self, enabled: bool) -> None:
+        self._store_ui_settings({"danmaku": bool(enabled)})
+
+    def _on_session_activated(self, session_id: str) -> None:
+        """点机器人：把那个会话的宿主叫到前台，实在叫不动就给出信息。"""
+        session = next((s for s in self._agent_sessions if s.id == session_id), None)
+        if session is None:
+            return
+        if focus_session(session):
+            if not self._ball_stays():
+                self.hide_ball()
+            return
+        if session.provider.value == "workbuddy":
+            # 找不到 WorkBuddy 的窗口时才退回工具箱本体
+            if not self._ball_stays():
+                self.hide_ball()
+            self._activate_window()
+            self.toast.show_message(f"{session.display_title} · 已回到工具箱", True)
+            return
+        QApplication.clipboard().setText(f"{session.title}\n{session.path}")
+        self.toast.show_message("已复制会话信息（没找到它的窗口）", False)
+
+
+    def _summon_from_ball(self) -> None:
+        """点小电脑＝把工具箱叫出来。小电脑是桌面摆件，不跟着收走。
+
+        设置里可以把"单击机身"改成直接进天气页——钓鱼彩蛋的常客会想要这条捷径。
+        """
+        if str(self._ui_setting("ball_click_action", "toolbox")) == "weather":
+            self._show_weather_from_ball()
+            return
+        self._activate_window()
+
+    def _show_weather_from_ball(self) -> None:
+        """下档（天气详情）点小电脑屏幕＝唤出工具箱并直接切到天气页。"""
+        self._activate_window()
+        self._show_weather()
+
+    def _show_hydration_from_ball(self) -> None:
+        """水屏点小电脑屏幕＝唤出工具箱并直接切到喝水页。"""
+        self._activate_window()
+        self._show_hydration()
+
+    def _hide_ball_from_menu(self) -> None:
+        self._store_ui_settings({"floating_ball": False})
+        self.hide_ball()
+        self.toast.show_message("悬浮球已隐藏 · 可在设置中重新打开", True)
+
+    def _remember_ball_pos(self, pos: QPoint) -> None:
+        self._store_ui_settings({"ball_pos": [pos.x(), pos.y()]})
+
+    def open_app_settings(self) -> None:
+        """设置面板：外观、交互、活动记录与清单，改动即时生效。"""
+        report = self.catalog.activity_report("all")
+        # 打开面板前顺一次启动路径：整个文件夹被搬走时命令行会失效，
+        # 这时状态行写的是"将自动修正"——那就真的修，别让文案空承诺
+        autostart.repair_command()
+        boot_state = autostart.read_state()
+        dialog = AppSettingsDialog(
+            self.catalog.app_name,
+            self.catalog.subtitle,
+            ui=self._ui_settings(),
+            stats={
+                "launches": report.launches,
+                "tools_used": report.tools_used,
+                "seconds": report.seconds,
+            },
+            on_clear_activity=self._clear_activity,
+            parent=self,
+            autostart={
+                "enabled": bool(boot_state["enabled"]),
+                "summary": autostart.status_text(boot_state),
+            },
+            on_autostart_change=self._toggle_autostart,
+            on_preview_sound=self.preview_sound,
+            hydration=self._hydration_for_settings(),
+            on_water_record=self._record_drink,
+        )
+        dialog.set_clip_clear_callback(self._clear_clipboard_history)
+        # 面板里每改一项就地预览：桌面上的小电脑当场上色/换壳/改大小
+        self._settings_dialog = dialog
+        dialog.liveChanged.connect(self._on_settings_preview)
+        outcome = dialog.exec()
+        self._settings_dialog = None
+        if dialog.reset_requested:
+            answer = QMessageBox.question(
+                self,
+                "恢复默认清单",
+                "这会删除所有自定义分类与工具，确定继续吗？",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if answer == QMessageBox.Yes:
+                self.catalog.reset_to_default()
+                self.current_category_id = (
+                    self.catalog.categories[0].id if self.catalog.categories else ""
+                )
+                self.brand_title.setText(self.catalog.app_name)
+                self.brand_subtitle.setText(self.catalog.subtitle)
+                self.setWindowTitle(self.catalog.app_name)
+                self._rebuild_sidebar()
+                self._render_current_view()
+                self.toast.show_message("已恢复默认清单", True)
+            return
+        if outcome != AppSettingsDialog.Accepted:
+            # 取消：面板里试过的外观已经预览在桌面上了，退回保存过的那一套
+            self.restore_ui_settings()
+            return
+        self.apply_ui_settings(dialog.result())
+
+    def apply_ui_settings(
+        self, values: dict, persist: bool = True, notify: bool = True
+    ) -> None:
+        """套用设置面板的返回值。
+
+        `persist=False` 时不写 state.json、不弹「已保存」——面板里每改一项就调一次，
+        桌面上的小电脑当场跟着换（原来要按确定才生效，等于没有预览）。
+        """
+        name = str(values.get("name") or self.catalog.app_name)
+        subtitle = str(values.get("subtitle") or self.catalog.subtitle)
+        self.catalog.app_name = name
+        self.catalog.subtitle = subtitle
+
+        skins = values.get("robot_skins")
+        if not isinstance(skins, dict) or not skins:
+            legacy = art.robot_skin(values.get("robot_skin", art.DEFAULT_SKIN))
+            skins = {"default": legacy}
+        skins = {str(key): art.robot_skin(value) for key, value in skins.items()}
+
+        payload = {
+            "light_theme": values.get("light_theme") if values.get("light_theme") in ("light", "cream") else "light",
+            "dark_theme": values.get("dark_theme") if values.get("dark_theme") in ("dark", "retro") else "dark",
+            "theme_mode": values.get("theme_mode")
+            if values.get("theme_mode") in ("system", "light", "dark")
+            else ("dark" if values.get("dark") else "light"),
+            "dark": bool(values.get("dark", False)),
+            "font_size": values.get("font_size", "normal")
+            if values.get("font_size") in ("compact", "normal", "large")
+            else "normal",
+            "logo": values.get("logo", "default"),
+            "show_tips": bool(values.get("show_tips", True)),
+            "hide_after_launch": bool(values.get("hide_after_launch", False)),
+            "close_to_tray": bool(values.get("close_to_tray", True)),
+            "confirm_quit": bool(values.get("confirm_quit", True)),
+            "floating_ball": bool(values.get("floating_ball", True)),
+            "start_view": values.get("start_view", "window")
+            if values.get("start_view") in ("window", "ball", "tray")
+            else "window",
+            "start_delay": _delay_setting(values.get("start_delay", 0)),
+            "ball_always_on_top": bool(values.get("ball_always_on_top", True)),
+            "ball_idle_dim": bool(values.get("ball_idle_dim", False)),
+            "ball_click_action": "weather"
+            if values.get("ball_click_action") == "weather"
+            else "toolbox",
+            "ball_screen": "primary" if values.get("ball_screen") == "primary" else "last",
+            "weather_interval": _interval_setting(values.get("weather_interval", 30)),
+            "ball_style": values.get("ball_style", "crt"),
+            "shell_style": art.shell_style(values.get("shell_style", art.DEFAULT_SHELL)),
+            "robot_skins": skins,
+            "ball_scale": float(values.get("ball_scale", art.DEFAULT_SCALE)),
+            "watch_agents": bool(values.get("watch_agents", True)),
+            "snap_to_edge": bool(values.get("snap_to_edge", True)),
+            "danmaku": bool(values.get("danmaku", True)),
+            "idle_fps": int(values.get("idle_fps", 8)) if int(values.get("idle_fps", 8)) in (8, 12, 24) else 8,
+            "battery_saver": bool(values.get("battery_saver", True)),
+            "agent_sound": bool(values.get("agent_sound", True)),
+            "sound_done": bool(values.get("sound_done", True)),
+            "sound_nudge": bool(values.get("sound_nudge", True)),
+            "sound_tap": bool(values.get("sound_tap", False)),
+            "sound_night": bool(values.get("sound_night", True)),
+            "sound_volume": "soft"
+            if str(values.get("sound_volume", "normal")) == "soft"
+            else "normal",
+            "workbuddy_dir": str(values.get("workbuddy_dir") or "").strip(),
+            "harness_dir": str(values.get("harness_dir") or "").strip(),
+            "clip_enabled": bool(values.get("clip_enabled", True)),
+            "clip_hotkey": str(values.get("clip_hotkey") or "alt+`").strip(),
+            "clip_max_items": int(values.get("clip_max_items", 100)),
+            "clip_exclude_apps": str(values.get("clip_exclude_apps") or "").strip(),
+        }
+        # 先把全局主题状态对齐，再刷样式表：否则设置里选深色要等下次启动才生效
+        Theme.set_pair(
+            payload["light_theme"],
+            payload["dark_theme"],
+            dark=payload["dark"],
+            theme_mode=payload["theme_mode"],
+        )
+        Theme.set_font_size(payload["font_size"])
+        Theme.logo = payload["logo"]
+        if persist:
+            # 存盘这份就是新基准：预览覆盖没用了，清掉免得下次读到旧值
+            self._ui_preview = None
+            self._store_ui_settings(payload)
+        # 喝水设置由 tracker 自己持久化，不塞进 state.json 的 ui 白名单
+        if any(k in values for k in ("water_enabled", "interval_min", "amount_ml", "goal_ml")):
+            self.hydration.configure(
+                enabled=bool(values.get("water_enabled", self.hydration.enabled)),
+                interval_min=values.get("interval_min", self.hydration.interval_min),
+                amount_ml=values.get("amount_ml", self.hydration.amount_ml),
+                goal_ml=values.get("goal_ml", self.hydration.goal_ml),
+            )
+            self._setup_water_timer()
+
+        self.brand_title.setText(name)
+        self.brand_subtitle.setText(subtitle)
+        self.setWindowTitle(name)
+        set_card_tips_enabled(payload["show_tips"])
+        self._sound.set_volume(payload["sound_volume"])
+        self._apply_theme()
+        self._sync_agent_watch()  # 监视开关先定，外观才知道该显示什么
+        self._sync_ball()  # 悬浮球开关立即生效
+        self._setup_weather_timer()  # 刷新间隔改了要按新节拍重排
+        self._apply_clip_settings(values)
+        if notify:
+            self.toast.show_message("设置已保存", True)
+
+    def _toggle_autostart(self, enabled: bool) -> dict:
+        """写 / 删开机自启项，并把注册表里的真实结果交回设置面板。
+
+        "开"不等于"会启动"：被任务管理器禁用时 Run 键还在，批准记录是禁用。
+        我们不偷偷去改那条记录（那是越权替用户做主），只把真相摆出来——
+        开关宁可弹回去，也不能显示一个不会兑现的"已开启"。
+        """
+        if not autostart.is_supported():
+            state = autostart.read_state()
+            return {"ok": False, "enabled": False, "summary": autostart.status_text(state)}
+        ok, message = autostart.enable() if enabled else autostart.disable()
+        state = autostart.read_state()
+        if not ok:
+            summary = f"没能{'开启' if enabled else '关闭'}：{message}"
+        elif enabled and state["registered"] and state["approved"] is False:
+            summary = "启动项已写入，但它在任务管理器里仍被禁用——请到「任务管理器 → 启动应用」里启用它"
+        else:
+            summary = autostart.status_text(state)
+        return {"ok": ok, "enabled": bool(state["enabled"]), "summary": summary}
+
+    def _on_settings_preview(self, values: dict) -> None:
+        """设置面板的实时预览入口：换主题时连面板自己一起重建。"""
+        self.preview_ui_settings(values)
+        if any(k in values for k in ("light_theme", "dark_theme", "theme_mode", "dark", "font_size")) and self._settings_dialog is not None:
+            # 重建会销毁刚发出信号的那个控件，必须等这一轮事件走完
+            dialog = self._settings_dialog
+            QTimer.singleShot(0, dialog.refresh_theme)
+
+    def restore_ui_settings(self) -> None:
+        """面板取消：丢掉预览覆盖层，界面退回保存过的那套（主题也会退回来）。"""
+        self._ui_preview = None
+        merged = {"name": self.catalog.app_name, "subtitle": self.catalog.subtitle}
+        merged.update(self._ui_settings())
+        self.apply_ui_settings(merged, persist=False, notify=False)
+
+    def preview_ui_settings(self, values: dict) -> None:
+        """设置面板里的改动立刻落到桌面：只改运行态，不写盘、不弹 toast。
+
+        改动先进 `_ui_preview` 覆盖层——`_shell_style()` 这些读的都是"已存盘"那份，
+        光把值传给 apply 是没用的：不写盘就等于没改（实时预览失效的真实原因）。
+        面板取消时清空覆盖层，界面自动退回保存过的那套。
+        """
+        pending = dict(self._ui_preview or {})
+        pending.update(values)
+        self._ui_preview = pending or None
+        merged = {"name": self.catalog.app_name, "subtitle": self.catalog.subtitle}
+        merged.update(self._ui_settings())
+        self.apply_ui_settings(merged, persist=False, notify=False)
+
+    def open_about(self) -> None:
+        dialog = AboutDialog(
+            self.catalog.app_name,
+            self.catalog.subtitle,
+            len(self.catalog.categories),
+            self.catalog.tool_count,
+            self,
+        )
+        dialog.exec()
+
+    # ------------------------------------------------------------------
+    # 设置存取
+    # ------------------------------------------------------------------
+
+    def _ui_settings(self) -> dict:
+        """当前生效的设置：存盘那份叠上预览覆盖（面板里刚改、还没保存的）。"""
+        merged = dict(self.catalog.ui)
+        if self._ui_preview:
+            merged.update(self._ui_preview)
+        return merged
+
+    def _ui_setting(self, key: str, default):
+        if self._ui_preview and key in self._ui_preview:
+            return self._ui_preview[key]
+        return self.catalog.ui.get(key, default)
+
+    def _store_ui_settings(self, values: dict) -> None:
+        self.catalog.update_ui(values)
+
+    def _clear_activity(self) -> None:
+        """清空活动记录：usage / history / sessions 一并归零（界面偏好保留）。"""
+        answer = QMessageBox.question(
+            self,
+            "清空活动记录",
+            "将删除全部启动次数、使用时长、Agent 活动统计与最近动态，确定继续吗？",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if answer != QMessageBox.Yes:
+            return
+        self.catalog.state.clear_activity()
+        self._agent_log.clear()
+        self.activity_page.refresh()
+        if self._smart_view == "usage":
+            self._render_usage()
+        self.toast.show_message("活动记录已清空", True)
+
+    def _clear_clipboard_history(self) -> None:
+        """清空粘贴历史：内存态 + 落盘一起清。"""
+        answer = QMessageBox.question(
+            self,
+            "清空粘贴历史",
+            "将删除全部已记录的粘贴内容，确定继续吗？",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if answer != QMessageBox.Yes:
+            return
+        if self._clip_store is not None:
+            self._clip_store.clear()
+        if self._clip_panel is not None:
+            self._clip_panel._build_rows()
+        self.toast.show_message("粘贴历史已清空", True)
+
+    # ------------------------------------------------------------------
+    # 数据渲染
+    # ------------------------------------------------------------------
+
+    def _rebuild_sidebar(self) -> None:
+        for button in self.category_buttons.values():
+            self.category_layout.removeWidget(button)
+            button.deleteLater()
+        self.category_buttons.clear()
+
+        for category in self.catalog.categories:
+            button = CategoryButton(category)
+            button.clicked.connect(self._show_category)
+            button.contextRequested.connect(self._show_category_menu)
+            self.category_layout.insertWidget(self.category_layout.count() - 1, button)
+            self.category_buttons[category.id] = button
+
+        suffix = " · 自定义" if self._custom_mode else ""
+        self.footer_label.setText(
+            f"{len(self.catalog.categories)} 个分类 · {self.catalog.tool_count} 个工具{suffix}"
+        )
+        self._update_selection_styles()
+        self._apply_text_colors()
+
+    def _show_category(self, category_id: str) -> None:
+        if not category_id:
+            return
+        # 只有真的换了分类才做入场过渡；同一分类内的重渲染（启动后刷新等）保持安静
+        changed = category_id != self.current_category_id or self._smart_view is not None
+        self.current_category_id = category_id
+        if self.search_edit.text():
+            self.search_edit.blockSignals(True)
+            self.search_edit.clear()
+            self.search_edit.blockSignals(False)
+        self._searching = False
+        self._clear_smart_state()
+        self._switch_page(self.tools_page)
+        self.hardware_nav.set_selected(False)
+        self._update_selection_styles()
+
+        category = self.catalog.category(category_id)
+        if category is None:
+            return
+        self._sync_window_title()
+        self.header_title.setText(category.name)
+        self.header_subtitle.setText(category.description)
+        self.count_label.setText(f"{len(category.tools)} 个工具")
+        self.empty_label.setText("这里还没有工具。把 .exe、快捷方式或文件夹拖进窗口，或按 Ctrl+Shift+E 添加。")
+        self._render_cards(
+            [(category, tool) for tool in category.tools],
+            show_add_card=self._custom_mode,
+            animate=changed,
+        )
+
+    # ------------------------------------------------------------------
+    # 使用记录页：最常用 + 最近使用（同一页上下两段）
+    # ------------------------------------------------------------------
+
+    def _clear_smart_state(self) -> None:
+        self._smart_view = None
+        self.usage_nav.set_selected(False)
+        self.usage_segment_host.hide()
+
+    def _section_header(self, layout: QVBoxLayout, title: str, hint: str) -> Tuple[QLabel, QLabel, QLabel]:
+        """段落标题行：大标题 + 说明 + 右侧计数。"""
+        p = Theme.palette()
+        wrap = QWidget()
+        row = QHBoxLayout(wrap)
+        row.setContentsMargins(4, 0, 8, 12)
+        row.setSpacing(10)
+
+        title_label = QLabel(title)
+        title_font = QFont()
+        title_font.setPixelSize(Theme.px(15))
+        title_font.setBold(True)
+        title_label.setFont(title_font)
+        title_label.setStyleSheet(f"color:{p.text}; background:transparent;")
+
+        hint_label = QLabel(hint)
+        hint_font = QFont()
+        hint_font.setPixelSize(Theme.px(11))
+        hint_label.setFont(hint_font)
+        hint_label.setStyleSheet(f"color:{p.text_tertiary}; background:transparent;")
+
+        count_label = QLabel("")
+        count_label.setFont(hint_font)
+        count_label.setStyleSheet(f"color:{p.text_tertiary}; background:transparent;")
+
+        row.addWidget(title_label)
+        row.addWidget(hint_label)
+        row.addStretch()
+        row.addWidget(count_label)
+        layout.addWidget(wrap)
+        return title_label, hint_label, count_label
+
+    def _section_empty(self, layout: QVBoxLayout) -> QLabel:
+        """段落为空时的占位提示（默认隐藏）。"""
+        p = Theme.palette()
+        label = QLabel("还没有启动记录。双击任意卡片启动一次，这里就会自动生成。")
+        label_font = QFont()
+        label_font.setPixelSize(Theme.px(12))
+        label.setFont(label_font)
+        label.setAlignment(Qt.AlignCenter)
+        label.setFixedHeight(88)
+        label.setStyleSheet(f"color:{p.text_tertiary}; background:transparent;")
+        label.hide()
+        layout.addWidget(label)
+        return label
+
+    def _show_usage(self) -> None:
+        if self.search_edit.text():
+            self.search_edit.blockSignals(True)
+            self.search_edit.clear()
+            self.search_edit.blockSignals(False)
+        self.search_action.setVisible(False)
+        self._searching = False
+        self._smart_view = "usage"
+        self._switch_page(self.tools_page)
+        self.hardware_nav.set_selected(False)
+        self.usage_nav.set_selected(True)
+        self.usage_segment_host.show()
+        self._sync_usage_segment(0)
+        for button in self.category_buttons.values():
+            button.set_selected(False)
+        self._render_usage()
+
+    def _render_usage(self) -> None:
+        """一次取两段数据：次数降序 / 时间降序，各自独立成网格。"""
+        frequent = self.catalog.most_launched(limit=12)
+        recent = self.catalog.recently_launched(limit=12)
+
+        self._sync_window_title()
+        self.header_title.setText("使用记录")
+        self.header_subtitle.setText("最常用与最近使用合在一页 · 双击卡片即可启动")
+        self.count_label.setText(f"{len(recent)} 条记录")
+        self.empty_label.setText("还没有启动记录。双击工具卡片启动一次，这里会自动生成。")
+
+        self._fill_usage_grid(self.frequent_grid, frequent)
+        self._fill_usage_grid(self.recent_grid, recent)
+        self.frequent_count.setText(f"{len(frequent)} 个")
+        self.recent_count.setText(f"{len(recent)} 个")
+        self.frequent_empty.setVisible(not frequent)
+        self.recent_empty.setVisible(not recent)
+        self.frequent_grid.setVisible(bool(frequent))
+        self.recent_grid.setVisible(bool(recent))
+
+        empty = not frequent and not recent
+        self.usage_host.setVisible(not empty)
+        self.grid.hide()
+        self.scroll_area.setVisible(not empty)
+        self.empty_label.setVisible(empty)
+        self.frequent_grid.relayout()
+        self.recent_grid.relayout()
+
+    def _on_search(self, text: str) -> None:
+        self.search_action.setVisible(bool(text))
+        if not text.strip():
+            self._search_results = []
+            self._search_index = 0
+            self._clear_smart_state()
+            self._show_category(self.current_category_id)
+            return
+        self._clear_smart_state()
+        self._searching = True
+        self._switch_page(self.tools_page)
+        self.hardware_nav.set_selected(False)
+        self._update_selection_styles()
+        results = self.catalog.search(text)
+        self._search_results = list(results)
+        self._search_index = 0
+        self._sync_window_title()
+        self.header_title.setText("搜索结果")
+        self._update_search_status()
+        self._render_cards(results, show_add_card=False)
+        self._apply_search_selection()
+
+    def _update_search_status(self) -> None:
+        """搜索态文案：结果数 / 当前选中位置 / 键盘提示。"""
+        total = len(self._search_results)
+        keyword = self.search_edit.text().strip()
+        if total == 0:
+            self.header_subtitle.setText(f"没有找到与「{keyword}」相关的工具")
+            self.count_label.setText("0 个工具")
+            self.empty_label.setText("换个关键词试试。支持名称、描述、分类，以及拼音首字母（如 sj 找「数据」）。")
+            return
+        self.header_subtitle.setText(f"关键词：{keyword} · ↑↓ 选择 · Enter 启动 · Esc 返回")
+        self.count_label.setText(f"{self._search_index + 1} / {total}")
+
+    def _apply_search_selection(self) -> None:
+        """把键盘选中态落到卡片上，并保证它在可视区域内。"""
+        cards = [card for card in self.card_widgets if isinstance(card, ToolCard)]
+        target = None
+        for index, card in enumerate(cards):
+            card.set_keyboard_selected(index == self._search_index)
+            if index == self._search_index:
+                target = card
+        if target is not None:
+            self.scroll_area.ensureWidgetVisible(target, 24, 16)
+
+    def _move_search_selection(self, delta: int) -> None:
+        if not self._searching or not self.search_edit.text().strip():
+            return
+        if not self._search_results:
+            return
+        count = len(self._search_results)
+        self._search_index = max(0, min(count - 1, self._search_index + delta))
+        self._apply_search_selection()
+        self.count_label.setText(f"{self._search_index + 1} / {count}")
+
+    def _launch_search_selection(self) -> bool:
+        """Enter：启动当前选中的搜索结果。"""
+        if not self._searching or not self.search_edit.text().strip():
+            return False
+        if not self._search_results:
+            return False
+        index = max(0, min(len(self._search_results) - 1, self._search_index))
+        _category, tool = self._search_results[index]
+        self._on_launch(tool.id)
+        return True
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        """搜索框键盘导航：↑↓ 选择、Enter 启动、Esc 清空。"""
+        if obj is getattr(self, "search_edit", None) and event.type() == QEvent.KeyPress:
+            key = event.key()
+            modifiers = event.modifiers()
+            if key in (Qt.Key_Down, Qt.Key_Up):
+                self._move_search_selection(1 if key == Qt.Key_Down else -1)
+                return True
+            if modifiers & Qt.ControlModifier and key in (Qt.Key_N, Qt.Key_P):
+                self._move_search_selection(1 if key == Qt.Key_N else -1)
+                return True
+            if key in (Qt.Key_Return, Qt.Key_Enter):
+                self._launch_search_selection()
+                return True
+            if key == Qt.Key_Escape:
+                if self.search_edit.text():
+                    self.search_edit.clear()
+                return True
+        return super().eventFilter(obj, event)
+
+    def _clear_search(self) -> None:
+        if self.search_edit.text():
+            self.search_edit.clear()
+        else:
+            self._show_category(self.current_category_id)
+
+    def _update_selection_styles(self) -> None:
+        for category_id, button in self.category_buttons.items():
+            button.set_selected(not self._searching and category_id == self.current_category_id)
+
+    def _make_card(self, category: Category, tool: Tool) -> ToolCard:
+        """建一张工具卡片并接好全部信号（分类页与使用记录页共用）。"""
+        card = ToolCard(tool, category, custom_mode=self._custom_mode)
+        card.set_extra_icon(self._tool_icon(tool, category))
+        card.set_usage(self.catalog.usage_entry(tool.id))
+        card.launched.connect(self._on_launch)
+        card.editRequested.connect(self.open_tool_dialog)
+        card.removeRequested.connect(self._on_remove)
+        card.revealRequested.connect(self._on_reveal)
+        card.relocateRequested.connect(self._relocate_tool)
+        card.moveRequested.connect(self._on_move_tool)
+        return card
+
+    @staticmethod
+    def _clear_grid(grid: CardGrid) -> None:
+        while grid.flow.count():
+            item = grid.flow.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.setParent(None)
+                widget.deleteLater()
+        grid.flow.invalidate()
+
+    def _fill_usage_grid(self, grid: CardGrid, entries) -> None:
+        self._clear_grid(grid)
+        for category, tool in entries:
+            grid.flow.addWidget(self._make_card(category, tool))
+        grid.relayout()
+
+    def _render_cards(self, entries, show_add_card: bool, animate: bool = False) -> None:
+        # 分类 / 搜索结果使用主网格；使用记录页此时收起，避免两页内容叠在一处
+        self.usage_host.hide()
+        self.grid.show()
+
+        for widget in self.card_widgets:
+            self.grid.flow.removeWidget(widget)
+            widget.deleteLater()
+        self.card_widgets.clear()
+
+        for category, tool in entries:
+            card = self._make_card(category, tool)
+            self.grid.flow.addWidget(card)
+            self.card_widgets.append(card)
+
+        if show_add_card:
+            add_card = AddToolCard()
+            add_card.clicked.connect(lambda: self.open_tool_dialog(None, self.current_category_id))
+            self.grid.flow.addWidget(add_card)
+            self.card_widgets.append(add_card)
+
+        self.empty_label.setVisible(len(entries) == 0)
+        self.scroll_area.setVisible(len(entries) > 0)
+        self.grid.flow.invalidate()
+        self.grid.relayout()
+        self._update_repair_button()
+        if animate and entries:
+            self._fade_grid_in()
+
+    def _fade_grid_in(self) -> None:
+        """换分类 / 换视图时让网格轻轻浮上来，别让整块卡片硬切。"""
+        if not _motion_enabled():
+            return
+        host = self.scroll_area.widget()
+        if host is None:
+            return
+        if self._grid_anim is not None:
+            self._grid_anim.stop()
+            host.setGraphicsEffect(None)
+        effect = QGraphicsOpacityEffect(host)
+        host.setGraphicsEffect(effect)
+        effect.setOpacity(0.0)
+        anim = QPropertyAnimation(effect, b"opacity", host)
+        anim.setDuration(200)
+        anim.setStartValue(0.0)
+        anim.setEndValue(1.0)
+        anim.setEasingCurve(QEasingCurve.OutCubic)
+
+        def _cleanup() -> None:
+            host.setGraphicsEffect(None)
+            self._grid_anim = None
+
+        anim.finished.connect(_cleanup)
+        self._grid_anim = anim
+        anim.start()
+
+    @staticmethod
+    def _tool_icon(tool: Tool, category: Category) -> QIcon:
+        value = tool.icon or ""
+        if value.startswith("file:"):
+            icon = icon_from_file(value[5:], 52)
+            if not icon.isNull():
+                return icon
+        elif value == "@exe":
+            icon = icon_for_path(tool.path)
+            if not icon.isNull():
+                return icon
+        elif value.startswith("glyph:"):
+            return QIcon(category_tile_pixmap(value[6:], category.color, 52))
+        elif value:
+            # 兼容旧版本直接保存的图片路径
+            icon = icon_from_file(value, 52)
+            if not icon.isNull():
+                return icon
+
+        system_icon = icon_for_path(tool.path)
+        if not system_icon.isNull():
+            return system_icon
+        return QIcon(category_tile_pixmap(category.icon, category.color, 52))
+
+    # ------------------------------------------------------------------
+    # 分类管理
+    # ------------------------------------------------------------------
+
+    def _show_category_menu(self, category_id: str, position: QPoint) -> None:
+        if not self._custom_mode:
+            return
+        category = self.catalog.category(category_id)
+        if category is None:
+            return
+        p = Theme.palette()
+        menu = QMenu(self)
+        menu.setStyleSheet(menu_style())
+        menu.addAction(glyph_icon("plus", 15, p.text), "在此添加工具", lambda: self.open_tool_dialog(None, category_id))
+        menu.addSeparator()
+        menu.addAction(glyph_icon("up", 15, p.text), "上移分类", lambda: self._on_move_category(category_id, -1))
+        menu.addAction(glyph_icon("down", 15, p.text), "下移分类", lambda: self._on_move_category(category_id, 1))
+        menu.addAction(glyph_icon("edit", 15, p.text), "编辑分类…", lambda: self.open_category_dialog(category_id))
+        delete_action = menu.addAction(glyph_icon("trash", 15, p.text), "删除分类", lambda: self._on_remove_category(category_id))
+        delete_action.setIcon(glyph_icon("trash", 15, "#E8605A"))
+        menu.exec(self.mapToGlobal(position))
+
+    def open_category_dialog(self, category_id: Optional[str]) -> None:
+        if not self._custom_mode:
+            return
+        category = self.catalog.category(category_id) if category_id else None
+        dialog = CategoryDialog(category, self)
+        if dialog.exec() != CategoryDialog.Accepted:
+            return
+        result = dialog.result_category()
+        if category is None:
+            created = self.catalog.add_category(result.name, result.icon, result.description, result.color)
+            self.current_category_id = created.id
+            message = f"已添加分类“{created.name}”"
+        else:
+            self.catalog.update_category(
+                category_id,
+                name=result.name,
+                icon=result.icon,
+                description=result.description,
+                color=result.color,
+            )
+            message = f"已更新分类“{result.name}”"
+        self._rebuild_sidebar()
+        self._render_current_view()
+        self.toast.show_message(message, True)
+
+    def _on_move_category(self, category_id: str, delta: int) -> None:
+        if self.catalog.move_category(category_id, delta):
+            self._rebuild_sidebar()
+            self._render_current_view()
+
+    def _on_remove_category(self, category_id: str) -> None:
+        category = self.catalog.category(category_id)
+        if category is None:
+            return
+        answer = QMessageBox.question(
+            self,
+            "删除分类",
+            f"确定删除分类“{category.name}”及其中的 {len(category.tools)} 个工具吗？",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if answer != QMessageBox.Yes:
+            return
+        if self.catalog.remove_category(category_id):
+            if self.current_category_id == category_id:
+                self.current_category_id = self.catalog.categories[0].id if self.catalog.categories else ""
+            self._rebuild_sidebar()
+            self._render_current_view()
+            self.toast.show_message("已删除分类", True)
+
+    # ------------------------------------------------------------------
+    # 工具管理
+    # ------------------------------------------------------------------
+
+    def _on_launch(self, tool_id: str) -> None:
+        found = self.catalog.find_tool(tool_id)
+        if found is None:
+            return
+        _category, tool = found
+        if not tool.is_ready:
+            if tool.path_state == "missing":
+                # 绑定过但现在找不到文件：自定义模式直接给重定位，普通模式给指引
+                if self._custom_mode:
+                    self._relocate_tool(tool_id)
+                else:
+                    self.toast.show_message("程序路径已失效：右键卡片可「重新定位」", False)
+                return
+            if not self._custom_mode:
+                # 普通模式：不给绑定入口，提示如何进入自定义模式
+                if self.catalog.customization_locked:
+                    self.toast.show_message("该工具尚未绑定程序（发布版已锁定修改）", False)
+                else:
+                    self.toast.show_message("双击卡片前请先绑定程序：按 Ctrl+Shift+E 进入自定义模式", False)
+                return
+            path, _ = QFileDialog.getOpenFileName(
+                self, f"为“{tool.name}”选择程序", "", FILE_DIALOG_FILTER
+            )
+            if not path:
+                self.toast.show_message("已取消绑定", False)
+                return
+            self.catalog.update_tool(tool_id, path=path, placeholder=False)
+            tool.path = path
+            self._render_current_view()
+        ok, message, pid = launch_tool(tool)
+        if ok:
+            self.catalog.record_launch(tool.id, pid)
+            self.tracker.watch(tool.id, pid)
+            if self._smart_view == "usage":
+                self._render_usage()
+        self.toast.show_message(message, ok)
+        # 「启动后最小化」：把工具箱让给刚打开的程序
+        if ok and self._ui_setting("hide_after_launch", False):
+            # 开着悬浮球就收进球，否则退化成最小化——两种都让刚启动的程序露在前面
+            if self._ball_enabled():
+                self._collapse_to_ball()
+            else:
+                self.showMinimized()
+
+    def _on_reveal(self, tool_id: str) -> None:
+        found = self.catalog.find_tool(tool_id)
+        if found is None:
+            return
+        ok, message = reveal_in_explorer(found[1].path)
+        self.toast.show_message(message, ok)
+
+    def _relocate_tool(self, tool_id: str) -> None:
+        """为失效工具重新选择可执行文件，保留名称、图标、统计与分类。"""
+        found = self.catalog.find_tool(tool_id)
+        if found is None:
+            return
+        _category, tool = found
+        if self.catalog.customization_locked:
+            self.toast.show_message("发布版已锁定修改，无法重新定位", False)
+            return
+        start_dir = ""
+        if tool.path:
+            parent = Path(tool.path).parent
+            if parent.exists():
+                start_dir = str(parent)
+        path, _ = QFileDialog.getOpenFileName(
+            self, f"重新定位「{tool.name}」", start_dir, FILE_DIALOG_FILTER
+        )
+        if not path:
+            return
+        self.catalog.update_tool(tool_id, path=path, placeholder=False)
+        self._render_current_view()
+        self.toast.show_message(f"已重新定位 {tool.name}", True)
+
+    def _repair_missing_paths(self) -> None:
+        """批量尝试自动修复：在系统 PATH 中按同名程序查找。"""
+        missing = self.catalog.missing_path_tools()
+        if not missing:
+            self.toast.show_message("没有需要修复的工具路径", True)
+            return
+        fixed = 0
+        for _category, tool in missing:
+            replacement = find_replacement(tool)
+            if replacement:
+                tool.path = replacement
+                tool.placeholder = False
+                fixed += 1
+        if fixed:
+            self.catalog.save()
+        self._render_current_view()
+        remaining = len(missing) - fixed
+        if fixed and remaining:
+            self.toast.show_message(f"已自动修复 {fixed} 个，仍有 {remaining} 个需手动定位", True)
+        elif fixed:
+            self.toast.show_message(f"已自动修复全部 {fixed} 个失效路径", True)
+        else:
+            self.toast.show_message(f"{len(missing)} 个路径仍未找到，请右键卡片逐个重新定位", False)
+
+    def _update_repair_button(self) -> None:
+        """横幅维护入口只在「自定义模式 + 确实有失效项」时出现。"""
+        button = getattr(self, "repair_button", None)
+        if button is None:
+            return
+        count = len(self.catalog.missing_path_tools())
+        button.setVisible(self._custom_mode and count > 0)
+        button.setText(f"修复失效路径 · {count}")
+
+    def _on_move_tool(self, tool_id: str, delta: int) -> None:
+        if self.catalog.move_tool(tool_id, delta):
+            self._render_current_view()
+
+    def _on_remove(self, tool_id: str) -> None:
+        if not self._custom_mode:
+            return
+        found = self.catalog.find_tool(tool_id)
+        if found is None:
+            return
+        answer = QMessageBox.question(
+            self,
+            "移除工具",
+            f"确定要从工具箱中移除“{found[1].name}”吗？",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if answer == QMessageBox.Yes and self.catalog.remove_tool(tool_id):
+            self._rebuild_sidebar()
+            self._render_current_view()
+            self.toast.show_message("已移除工具", True)
+
+    def open_tool_dialog(self, tool_id: Optional[str], current_category_id: Optional[str] = None) -> None:
+        if not self._custom_mode:
+            return
+        found = self.catalog.find_tool(tool_id) if tool_id else None
+        tool = found[1] if found else None
+        category_id = current_category_id or (tool.category_id if tool else self.current_category_id)
+        dialog = ToolDialog(self.catalog.categories, category_id, tool, self)
+        if dialog.exec() != ToolDialog.Accepted:
+            return
+
+        new_tool = dialog.result_tool()
+        target_category = dialog.selected_category_id
+        if tool is None:
+            self.catalog.add_tool(target_category, new_tool)
+            message = f"已添加 {new_tool.name}"
+        else:
+            old_category, old_tool = found
+            if old_category.id == target_category:
+                self.catalog.update_tool(
+                    tool_id,
+                    name=new_tool.name,
+                    description=new_tool.description,
+                    path=new_tool.path,
+                    args=new_tool.args,
+                    placeholder=new_tool.placeholder,
+                    # 显式写回全部可编辑字段：ToolDialog 目前复用同一个 Tool 对象，
+                    # 但只传 5 个字段的写法太脆，任何一次“先复制再编辑”的改动都会静默丢数据
+                    version=new_tool.version,
+                    detail=new_tool.detail,
+                    icon=new_tool.icon,
+                )
+            else:
+                self.catalog.remove_tool(tool_id)
+                new_tool.id = old_tool.id
+                self.catalog.add_tool(target_category, new_tool)
+            message = f"已更新 {new_tool.name}"
+
+        self._rebuild_sidebar()
+        self._render_current_view()
+        self.toast.show_message(message, True)
+
+    def _render_current_view(self) -> None:
+        if self._searching:
+            previous = self._search_index
+            self._on_search(self.search_edit.text())
+            # 重渲染后恢复键盘选中位置（如启动工具后 usage 变化触发刷新）
+            if self._search_results:
+                self._search_index = max(0, min(previous, len(self._search_results) - 1))
+                self._apply_search_selection()
+                self.count_label.setText(f"{self._search_index + 1} / {len(self._search_results)}")
+        elif self._smart_view == "usage":
+            self._render_usage()
+        else:
+            self._show_category(self.current_category_id)
+
+    # ------------------------------------------------------------------
+    # 拖拽导入
+    # ------------------------------------------------------------------
+
+    def dragEnterEvent(self, event) -> None:  # noqa: N802
+        if self.catalog.customization_locked:
+            return
+        for url in event.mimeData().urls():
+            local = url.toLocalFile()
+            if local and is_launchable(local):
+                event.acceptProposedAction()
+                return
+
+    def dropEvent(self, event) -> None:  # noqa: N802
+        if self.catalog.customization_locked:
+            self.toast.show_message("发布模式下不能导入工具", False)
+            return
+        paths = []
+        for url in event.mimeData().urls():
+            local = url.toLocalFile()
+            if local and is_launchable(local):
+                paths.append(local)
+        if not paths:
+            return
+        target_id = (
+            self.current_category_id
+            if self.current_category_id
+            else (self.catalog.categories[0].id if self.catalog.categories else "")
+        )
+        if not target_id:
+            self.toast.show_message("请先创建一个分类再导入工具", False)
+            return
+        added = 0
+        for path in paths:
+            tool = Tool(
+                id=uuid.uuid4().hex[:10],
+                name=Path(path).stem or "未命名工具",
+                description="",
+                path=path,
+                args="",
+                icon=None,  # 自动：卡片直接显示程序自身图标
+                placeholder=False,
+            )
+            self.catalog.add_tool(target_id, tool)
+            added += 1
+        if added:
+            self._clear_smart_state()
+            self._rebuild_sidebar()
+            self._show_category(target_id)
+            self.toast.show_message(f"已导入 {added} 个工具到当前分类", True)
+
+    # ------------------------------------------------------------------
+    # 托盘与全局热键
+    # ------------------------------------------------------------------
+
+    def _setup_tray(self) -> None:
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        # 关闭窗口只是回到托盘，退出必须走托盘菜单
+        QApplication.instance().setQuitOnLastWindowClosed(False)
+        tray = QSystemTrayIcon(self)
+        tray.setIcon(QIcon(app_icon(64)))
+        tray.setToolTip(self.catalog.app_name)
+        menu = QMenu()
+        menu.addAction(glyph_icon("search", 15), "显示主窗口", self._activate_window)
+        menu.addAction(glyph_icon("monitor", 15), "收起到悬浮球", self._collapse_to_ball)
+        menu.addSeparator()
+        menu.addAction(glyph_icon("close", 15), "退出", lambda: self._confirm_quit("托盘菜单"))
+        tray.setContextMenu(menu)
+        tray.activated.connect(self._on_tray_activated)
+        tray.show()
+        self._tray = tray
+
+    def _on_tray_activated(self, reason) -> None:
+        if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
+            self._activate_window()
+
+    def _activate_window(self, focus_search: bool = False) -> None:
+        if not self._ball_stays():
+            self.hide_ball()
+        # 从悬浮球回来时窗口还挂着最小化状态，先摘掉再显示，否则会缩着弹回去
+        if self.windowState() & Qt.WindowMinimized:
+            self.setWindowState(self.windowState() & ~Qt.WindowMinimized)
+        if not self.isVisible():
+            self.show()
+        if self.windowOpacity() < 0.99:
+            self._fade_window(0.0, 1.0, 200)
+        self.raise_()
+        self.activateWindow()
+        if focus_search:
+            self.search_edit.setFocus()
+            self.search_edit.selectAll()
+
+    def summon(self) -> None:
+        """外部唤出（第二次启动 / 单实例通知）：直接亮出窗口并聚焦搜索框。"""
+        self._activate_window(focus_search=True)
+
+    def boot(self, silent: bool = False, autostart: bool = False) -> None:
+        """首帧：按「启动时显示」决定露哪一面。
+
+        三种落法回答的是同一个问题——它开机后该多"吵"：
+        主窗口（自己点开时）、悬浮球（在桌面上但不抢焦点）、托盘（完全安静）。
+
+        自启与 --silent 一律走后台：用户这时多半不在电脑前，
+        弹一个窗口正对着他的脸是最讨嫌的行为。
+        """
+        kind = str(self._ui_setting("start_view", "window"))
+        if kind not in ("window", "ball", "tray"):
+            kind = "window"
+        if kind == "ball" and not self._ball_enabled():
+            kind = "window"
+        if (silent or autostart) and kind == "window":
+            kind = "ball" if self._ball_enabled() else "tray"
+        if kind == "tray" and self._tray is None:
+            # 没有托盘就无处可去：宁可露窗口，也别让它"启动了却找不到"
+            kind = "ball" if self._ball_enabled() else "window"
+
+        if kind == "window":
+            self.show()
+            self.raise_()
+            self.activateWindow()
+        elif kind == "ball":
+            self.show_ball()
+        elif autostart and self._tray is not None:
+            self._tray.showMessage(
+                self.catalog.app_name,
+                "已在后台运行 · 按 Ctrl+Alt+Space 随时唤出",
+                QSystemTrayIcon.Information,
+                4000,
+            )
+
+        if kind != "window" and self._weather_city:
+            # 窗口没露脸时没人会去点天气页，但球上的角标得先有数据
+            self.weather_page.set_city(self._weather_city)
+
+    def _collapse_to_ball(self) -> None:
+        """把界面收进悬浮球（未启用悬浮球时退化为最小化到托盘）。"""
+        self.hide()
+        if self._ball_enabled():
+            self.show_ball()
+            return
+        if self._tray is not None:
+            self._tray.showMessage(
+                self.catalog.app_name,
+                "已收到托盘 · 可在设置中开启桌面悬浮球",
+                QSystemTrayIcon.Information,
+                2600,
+            )
+
+    def _toggle_window(self) -> None:
+        if self.isVisible() and self.isActiveWindow():
+            self._collapse_to_ball()
+        else:
+            self._activate_window(focus_search=True)
+
+    def _register_global_hotkey(self) -> None:
+        """Ctrl+Alt+Space 全局呼出 / 隐藏（仅 Windows；被占用时静默降级）。"""
+        if sys.platform != "win32":
+            return
+        try:
+            import ctypes
+
+            user32 = ctypes.windll.user32
+            MOD_CONTROL, MOD_ALT, VK_SPACE = 0x0002, 0x0001, 0x20
+            if user32.RegisterHotKey(None, self.HOTKEY_ID, MOD_CONTROL | MOD_ALT, VK_SPACE):
+                self._hotkey_filter = GlobalHotkeyFilter(self.HOTKEY_ID, self._toggle_window)
+                QApplication.instance().installNativeEventFilter(self._hotkey_filter)
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------
+    # 剪贴板管理器（独立浮层，与悬浮球零耦合）
+    # ------------------------------------------------------------------
+
+    def _setup_clipboard(self) -> None:
+        """初始化剪贴板监听与浮层，并注册唤出热键（默认 Alt+`）。"""
+        data_dir = self.catalog.user_path.parent
+        store = ClipboardStore(
+            data_dir / "clipboard_history.json",
+            max_items=int(self._ui_setting("clip_max_items", 100)),
+            exclude_apps=self._clip_exclude_apps(),
+        )
+        self._clip_store = store
+        for w in store.warnings:
+            print(w, file=sys.stderr)
+        self._clip_watcher = ClipboardWatcher(store)
+        # 关掉粘贴管理器时不监听、也不注册热键（历史仍保留，重新打开即可用）
+        if bool(self._ui_setting("clip_enabled", True)):
+            self._clip_watcher.bind()
+            self._clip_panel = ClipboardPanel(store)
+            self._register_clip_hotkey()
+        else:
+            self._clip_panel = ClipboardPanel(store)  # 面板建好但不注册热键
+
+
+    def _clip_exclude_apps(self) -> List[str]:
+        raw = self._ui_setting("clip_exclude_apps", DEFAULT_EXCLUDE_TEXT)
+        if isinstance(raw, (list, tuple)):
+            return [str(s) for s in raw if str(s).strip()]
+        return [s.strip() for s in str(raw or "").split(",") if s.strip()]
+
+    def _shutdown_clipboard(self) -> None:
+        """退出前处理剪贴板历史：按设置清空，否则把 2 秒合并写里攒着的改动落盘。"""
+        store = getattr(self, "_clip_store", None)
+        if store is None:
+            return
+        try:
+            if bool(self._ui_setting("clip_clear_on_exit", False)):
+                store.clear()
+            else:
+                store.flush()
+        except Exception:
+            pass
+
+    def _clip_hotkey_parts(self):
+        """把设置里的快捷键字符串解析成 (mods, vk)。默认 Alt+`（反引号）。"""
+        spec = str(self._ui_setting("clip_hotkey", "alt+`") or "").strip()
+        mods = 0
+        vk = 0xC0  # VK_OEM_3，反引号 / 波浪号键
+        tokens = [t.strip().lower() for t in spec.split("+")]
+        # Windows 虚拟键码映射（只覆盖常用可配置键）
+        vk_map = {
+            "`": 0xC0, "~": 0xC0, "space": 0x20, "v": 0x56, "b": 0x42,
+            "f1": 0x70, "f2": 0x71, "f3": 0x72, "f4": 0x73,
+        }
+        for tok in tokens:
+            if tok in ("ctrl", "control"):
+                mods |= 0x0002
+            elif tok == "alt":
+                mods |= 0x0001
+            elif tok in ("shift",):
+                mods |= 0x0004
+            elif tok in ("win", "meta", "cmd"):
+                mods |= 0x0008
+            else:
+                vk = vk_map.get(tok, vk)
+        if mods == 0:
+            # 没有修饰键的纯单键会误触，强制补 Alt
+            mods = 0x0001
+        return mods, vk
+
+    def _register_clip_hotkey(self) -> None:
+        """注册粘贴面板的全局唤出热键；被占用时静默降级为不可用。"""
+        if sys.platform != "win32" or self._clip_panel is None:
+            return
+        # 先注销旧的热键（改键时避免残留）
+        self._unregister_clip_hotkey()
+        try:
+            import ctypes
+
+            user32 = ctypes.windll.user32
+            mods, vk = self._clip_hotkey_parts()
+            if user32.RegisterHotKey(None, self.CLIP_HOTKEY_ID, mods, vk):
+                self._clip_hotkey_filter = GlobalHotkeyFilter(
+                    self.CLIP_HOTKEY_ID, self._clip_panel.toggle
+                )
+                QApplication.instance().installNativeEventFilter(self._clip_hotkey_filter)
+        except Exception:
+            pass
+
+    def _unregister_clip_hotkey(self) -> None:
+        if self._clip_hotkey_filter is not None:
+            try:
+                app = QApplication.instance()
+                if app is not None:
+                    app.removeNativeEventFilter(self._clip_hotkey_filter)
+            except Exception:
+                pass
+            self._clip_hotkey_filter = None
+        if sys.platform == "win32":
+            try:
+                import ctypes
+
+                ctypes.windll.user32.UnregisterHotKey(None, self.CLIP_HOTKEY_ID)
+            except Exception:
+                pass
+
+    def _apply_clip_settings(self, values: dict) -> None:
+        """套用设置面板里粘贴管理器的改动。"""
+        # 开关变化时：开→监听+注册热键，关→停监听+注销热键并收起面板
+        if "clip_enabled" in values:
+            enabled = bool(values["clip_enabled"])
+            if self._clip_watcher is not None:
+                if enabled:
+                    self._clip_watcher.bind()
+                else:
+                    self._clip_watcher.unbind()
+            if enabled:
+                self._register_clip_hotkey()
+            else:
+                self._unregister_clip_hotkey()
+                if self._clip_panel is not None:
+                    self._clip_panel.hide_panel()
+        if self._clip_store is None:
+            return
+        if "clip_max_items" in values:
+            self._clip_store.set_max_items(int(values["clip_max_items"]))
+        if "clip_exclude_apps" in values:
+            self._clip_store.set_exclude_apps(self._clip_exclude_apps())
+        if "clip_hotkey" in values and bool(self._ui_setting("clip_enabled", True)):
+            self._register_clip_hotkey()
+        if self._clip_panel is not None:
+            self._clip_panel.refresh_theme()
+
+    def _log_exit(self, source: str) -> None:
+        """记录退出请求来源，便于区分「误触/主动退出」和「真崩溃」。"""
+        try:
+            import time as _time
+
+            with open(_CRASH_LOG_PATH, "a", encoding="utf-8") as fh:
+                fh.write(
+                    f"\n===== quit requested: {source} "
+                    f"@ {_time.strftime('%Y-%m-%d %H:%M:%S')} =====\n"
+                )
+                fh.flush()
+        except Exception:
+            pass
+
+    def _confirm_quit(self, source: str) -> None:
+        """退出前二次确认，防止误触（悬浮球/托盘的『退出』一点就走）。
+
+        用户可在弹窗里勾「默认不再提醒」，偏好记到 state.json；之后退出
+        直接走。想恢复确认框，去设置→交互里把「退出前二次确认」打开。
+        """
+        self._log_exit(f"{source} (请求退出)")
+        # 已设不再提醒：跳过确认，直接退出（设置面板是唯一恢复入口）
+        if not bool(self.catalog.ui.get("confirm_quit", True)):
+            self._log_exit(f"{source} (已设不再提醒，直接退出)")
+            self._quit_app()
+            return
+        # 自定义无边框对话框：默认焦点在「取消」，回车/Esc 都不退出，
+        # 必须主动点危险色的「退出」——比系统 QMessageBox 更贴合工具箱语言。
+        remember = False
+        try:
+            confirmed, remember = QuitDialog.ask(self)
+        except Exception:
+            # 自绘对话框万一出问题，退回系统确认框，绝不让"退出"功能失效
+            confirmed = QMessageBox.question(
+                self,
+                "退出黄拉丁工具箱",
+                "确定要完全退出吗？\n\n退出后悬浮球与粘贴面板都会关闭。",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            ) == QMessageBox.Yes
+        if confirmed:
+            # 勾了「不再提醒」：先落盘，再退——务必在 _quit_app 之前写，
+            # 否则退出流程可能来不及保存这次的偏好
+            if remember:
+                self._store_ui_settings({"confirm_quit": False})
+            self._log_exit(f"{source} (用户确认退出, 不再提醒={remember})")
+            self._quit_app()
+
+    def _quit_app(self) -> None:
+        self._force_quit = True
+        if sys.platform == "win32":
+            try:
+                import ctypes
+
+                ctypes.windll.user32.UnregisterHotKey(None, self.HOTKEY_ID)
+            except Exception:
+                pass
+        if self._tray is not None:
+            self._tray.hide()
+        self._stop_agent_watch()
+        # 硬件页的 WMI 扫描/温度探测都跑在 QThread：扫描常常要 1–3 秒，
+        # 退出时不收，进程收尾会 abort（0xC0000409）
+        try:
+            self.hardware_page.shutdown()
+        except Exception:
+            pass
+        self._unregister_clip_hotkey()
+        if self._clip_watcher is not None:
+            self._clip_watcher.unbind()
+        if self._clip_panel is not None:
+            self._clip_panel.hide_panel()
+            self._clip_panel.close()
+        if self._ball is not None:
+            self._ball.close()
+        QApplication.instance().quit()
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        if self._force_quit:
+            # 自检/强制退出不经过 _quit_app，线程得在这里收掉：否则窗口析构后
+            # QThread 仍在 run()，Qt 在进程收尾时会直接 abort（0xC0000409）
+            self._stop_agent_watch()
+            try:
+                self.hardware_page.shutdown()
+            except Exception:
+                pass
+            event.accept()
+            return
+        # 设置里关掉「关闭时最小化到托盘」→ 关闭即退出
+        if not self._ui_setting("close_to_tray", True):
+            self._log_exit("主窗口关闭按钮 (close_to_tray=False)")
+            event.accept()
+            self._quit_app()
+            return
+        # 点关闭 = 收进悬浮球 / 托盘；退出走托盘菜单
+        event.ignore()
+        self.hide()
+        if self._ball_enabled():
+            self.show_ball()
+            return
+        if self._tray is not None and not self._tray_hint_shown:
+            self._tray_hint_shown = True
+            self._tray.showMessage(
+                self.catalog.app_name,
+                "已最小化到托盘 · Ctrl+Alt+Space 随时呼出",
+                QSystemTrayIcon.Information,
+                3000,
+            )
+
+    # ------------------------------------------------------------------
+    # 窗口与主题
+    # ------------------------------------------------------------------
+
+    def toggle_maximized(self) -> None:
+        if self.isMaximized():
+            self.showNormal()
+        else:
+            self.showMaximized()
+        self.title_bar.update_maximize_icon()
+
+    def changeEvent(self, event: QEvent) -> None:  # noqa: N802
+        if event.type() == QEvent.WindowStateChange:
+            margins = (0, 0, 0, 0) if self.isMaximized() else SHADOW_MARGINS
+            self.layout().setContentsMargins(*margins)
+            self._shadow_cache = None
+            self.title_bar.update_maximize_icon()
+            if self.isMinimized():
+                # 最小化时不发送 hideEvent，硬件页的时钟得在这个时机手动停掉
+                self.hardware_page.set_live(False)
+                # 等系统的最小化动画走完再收，直接 hide 会和动画抢
+                QTimer.singleShot(0, self._settle_after_minimize)
+            else:
+                self._sync_hardware_live()
+        super().changeEvent(event)
+
+    def _settle_after_minimize(self) -> None:
+        """最小化和关闭同一个归宿：收进悬浮球，而不是缩进任务栏。
+
+        没开悬浮球时保持系统默认行为，窗口留在任务栏里。
+        """
+        if not self.isMinimized() or not self._ball_enabled():
+            return
+        self.hide()
+        self.show_ball()
+
+    def toggle_theme(self) -> None:
+        Theme.toggle()  # system 模式下会自动转为固定模式，记住用户这次覆盖
+        self._store_ui_settings({"dark": Theme.dark, "theme_mode": Theme.theme_mode})
+        self._apply_theme()
+
+    def _on_system_scheme_changed(self, scheme=None) -> None:
+        """Windows 配色方案变化：仅「跟随系统」模式下同步界面。"""
+        if Theme.theme_mode != "system":
+            return
+        if not Theme.sync_system_dark():
+            return
+        self._apply_theme()
+        if self._settings_dialog is not None:
+            QTimer.singleShot(0, self._settings_dialog.refresh_theme)
+
+    # ------------------------------------------------------------------
+    # 投影
+    # ------------------------------------------------------------------
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        if self.isMaximized():
+            return  # 铺满屏幕时没有"桌面"可投影，留白也已经是 0
+        painter = QPainter(self)
+        painter.drawPixmap(0, 0, self._shadow_pixmap())
+
+    def _shadow_pixmap(self) -> QPixmap:
+        """整窗投影：画在容器之下，按尺寸缓存，只有改大小/换主题才重算。
+
+        不用 QGraphicsDropShadowEffect：它的模糊会被父控件边界裁掉，
+        只剩贴着窗口的一条硬边，暗部还会裂成同心色阶。
+        """
+        key = (
+            self.width(),
+            self.height(),
+            Theme.dark,
+            round(self.devicePixelRatioF(), 2),
+        )
+        if self._shadow_cache is not None and self._shadow_key == key:
+            return self._shadow_cache
+        ratio = self.devicePixelRatioF()
+        pixmap = art.device_pixmap(self.width(), self.height(), ratio)
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        art.draw_soft_shadow(
+            painter,
+            QRectF(self.container.geometry()),
+            1.0,
+            Theme.dark,
+            spread=20.0,
+            dy=6.0,
+            radius=12.0,
+            strength=0.85,
+        )
+        painter.end()
+        self._shadow_cache = pixmap
+        self._shadow_key = key
+        return pixmap
+
+    def _apply_theme(self) -> None:
+        """重刷所有自绘控件与样式表——切换主题、改设置后都走这里。"""
+        QApplication.instance().setStyleSheet(stylesheet())
+        # logo 换了也要跟着刷：侧边栏品牌图标、托盘、窗口图标
+        self.brand_icon.setPixmap(app_icon(42))
+        if self._tray is not None:
+            self._tray.setIcon(QIcon(app_icon(64)))
+        QApplication.instance().setWindowIcon(QIcon(app_icon(256)))
+        self.title_bar.refresh()
+        self._apply_text_colors()
+        self.hardware_nav.update()
+        self.usage_nav.update()
+        self.hardware_page.refresh()
+        self.activity_page.refresh()
+        self.weather_page.refresh()
+        self.hydration_page.refresh_theme()
+        for button in self.category_buttons.values():
+            button.refresh()
+        self._shadow_cache = None  # 换主题要重算投影（明暗两套 alpha 差一倍）
+        self._shadow_key = None
+        if self._ball is not None:
+            self._ball.update()
+        self._render_current_view()
+        self.update()
+
+    def _apply_text_colors(self) -> None:
+        p = Theme.palette()
+        self.brand_title.setStyleSheet(f"color:{p.text}; background:transparent;")
+        self.brand_subtitle.setStyleSheet(f"color:{p.text_tertiary}; background:transparent;")
+        self.section_label.setStyleSheet(f"color:{p.text_tertiary}; background:transparent;")
+        self.footer_label.setStyleSheet(f"color:{p.text_tertiary}; background:transparent;")
+        self.header_title.setStyleSheet(f"color:{p.text}; background:transparent;")
+        self.header_subtitle.setStyleSheet(f"color:{p.text_secondary}; background:transparent;")
+        self.count_label.setStyleSheet(
+            f"color:{p.text_secondary}; background:transparent; font-weight:500;"
+        )
+        self.empty_label.setStyleSheet(f"color:{p.text_secondary}; background:transparent;")
+        self.separator.setStyleSheet(f"background:{p.separator}; border:none;")
+        self.custom_banner.setStyleSheet(
+            f"QFrame#customBanner {{ background:{p.accent_soft}; border:1px solid {p.border}; "
+            f"border-radius:10px; }} QLabel {{ background:transparent; }}"
+        )
+        self.custom_banner.setObjectName("customBanner")
+        self.banner_text.setStyleSheet(f"color:{p.accent}; background:transparent; font-weight:600;")
+        self.banner_icon.setPixmap(icon_pixmap(glyph_icon("edit", 14, p.accent), 14))
+        self.add_category_button.setIcon(glyph_icon("plus", 15, p.text_secondary))
+
+        # 使用记录页的两段标题与占位提示
+        for label in (self.frequent_title, self.recent_title):
+            label.setStyleSheet(f"color:{p.text}; background:transparent;")
+        for label in (
+            self.frequent_hint,
+            self.recent_hint,
+            self.frequent_count,
+            self.recent_count,
+            self.frequent_empty,
+            self.recent_empty,
+        ):
+            label.setStyleSheet(f"color:{p.text_tertiary}; background:transparent;")

@@ -1,0 +1,29 @@
+# Python / tooling
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+
+# 本机运行数据（只保留出厂清单 data/tools.json）
+*.log
+*.tmp
+data/*.json
+data/*.json.bak
+data/*.json.tmp
+data/sounds/
+!data/tools.json
+
+# 预览与临时产物
+preview/
+dist/
+build/
+*.bak
+*.miora
+_probe_*
+settings_v2.png

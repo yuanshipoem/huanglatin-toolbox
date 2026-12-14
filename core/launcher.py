@@ -1,0 +1,169 @@
+"""工具启动与系统图标提取。
+
+这里刻意与界面解耦：界面只管展示，真正的“启动 / 定位文件 / 取图标”
+都收敛在这里，方便以后替换实现。
+"""
+
+from __future__ import annotations
+
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+from PySide6.QtCore import QFileInfo
+from PySide6.QtGui import QIcon
+from PySide6.QtWidgets import QFileIconProvider
+
+from .models import Tool
+
+# 双击/拖进来时可以接受的程序形态：快捷方式、批处理、网址、目录都算。
+LAUNCHABLE_SUFFIXES = (
+    ".exe",
+    ".lnk",
+    ".bat",
+    ".cmd",
+    ".ps1",
+    ".url",
+    ".msi",
+)
+DETACHED_PROCESS = 0x00000008
+CREATE_NEW_PROCESS_GROUP = 0x00000200
+FILE_DIALOG_FILTER = (
+    "程序与脚本 (*.exe *.lnk *.bat *.cmd *.ps1 *.url *.msi);;所有文件 (*.*)"
+)
+
+
+def is_launchable(path: str | Path) -> bool:
+    target = Path(path)
+    return target.is_dir() or target.suffix.lower() in LAUNCHABLE_SUFFIXES
+
+
+def icon_for_path(path: str | None) -> QIcon:
+    """提取文件在系统资源管理器中的图标。"""
+    if not path or not Path(path).exists():
+        return QIcon()
+    provider = QFileIconProvider()
+    icon = provider.icon(QFileInfo(path))
+    return icon if not icon.isNull() else QIcon()
+
+
+def _open_with_shell(program: Path) -> tuple[bool, str, int]:
+    """用 ShellExecute 打开快捷方式、网址、文档或目录，交给系统默认程序。"""
+    if sys.platform != "win32":
+        return False, "当前系统不支持直接打开该类型", 0
+    try:
+        os.startfile(str(program))  # type: ignore[attr-defined]
+        return True, "已打开", 0
+    except OSError as exc:
+        return False, f"打开失败：{exc.strerror or exc}", 0
+
+
+def _run_script(program: Path, args: list[str]) -> tuple[bool, str, int]:
+    """批处理/命令脚本需要借助 cmd.exe；脱离控制台启动，避免闪一下就关。"""
+    comspec = os.environ.get("COMSPEC", r"C:\Windows\System32\cmd.exe")
+    command = [comspec, "/c", str(program), *args]
+    try:
+        proc = subprocess.Popen(
+            command,
+            cwd=str(program.parent),
+            creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+            close_fds=True,
+        )
+        return True, "已启动", int(proc.pid)
+    except OSError as exc:
+        return False, f"启动失败：{exc.strerror or exc}", 0
+
+
+def launch_tool(tool: Tool) -> tuple[bool, str, int]:
+    """启动工具，返回 (是否成功, 提示信息, 进程号)。
+
+    进程号用于使用记录统计这次使用的时长；取不到时为 0。
+    """
+    if not tool.path:
+        return False, "该工具尚未绑定程序，双击卡片即可选择可执行文件", 0
+    program = Path(tool.path)
+    if not program.exists():
+        return False, f"找不到程序：{program}", 0
+
+    args = shlex.split(tool.args, posix=False) if tool.args else []
+    args = [arg.strip('"') for arg in args]
+
+    if program.is_dir():
+        ok, message, _pid = _open_with_shell(program)
+        return (True, f"已打开 {tool.name}", 0) if ok else (False, message, 0)
+
+    suffix = program.suffix.lower()
+    if suffix in {".lnk", ".url", ".msi"}:
+        ok, message, _pid = _open_with_shell(program)
+        return (True, f"已启动 {tool.name}", 0) if ok else (False, message, 0)
+
+    if suffix in {".bat", ".cmd"}:
+        ok, message, pid = _run_script(program, args)
+        return (True, f"已启动 {tool.name}", pid) if ok else (False, message, 0)
+
+    if suffix in {".ps1"}:
+        command = [
+            "powershell.exe",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(program),
+            *args,
+        ]
+        try:
+            proc = subprocess.Popen(
+                command,
+                cwd=str(program.parent),
+                creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+                close_fds=True,
+            )
+            return True, f"已启动 {tool.name}", int(proc.pid)
+        except OSError as exc:
+            return False, f"启动失败：{exc.strerror or exc}", 0
+
+    from PySide6.QtCore import QProcess
+
+    ok, pid = QProcess.startDetached(str(program), args, str(program.parent))
+    if not ok:
+        return False, f"启动失败：{program.name}", 0
+    return True, f"已启动 {tool.name}", int(pid or 0)
+
+
+def reveal_in_explorer(path: str | None) -> tuple[bool, str]:
+    """在文件管理器中定位文件。"""
+    if not path or not Path(path).exists():
+        return False, "文件不存在，无法定位"
+    try:
+        subprocess.Popen(["explorer", "/select,", str(Path(path).resolve())])
+        return True, "已在文件管理器中定位"
+    except OSError as exc:
+        return False, f"定位失败：{exc}"
+
+
+def find_replacement(tool: Tool) -> str | None:
+    """为失效路径找一个替代：只在 PATH 中按同名程序探查，找不到就返回 None。
+
+    这是「尽力而为」的自动修复——不递归搜索磁盘（太慢），只处理
+    python / ffmpeg 这类已加入 PATH 的命令行工具。
+    """
+    if not tool.path:
+        return None
+    name = Path(tool.path).name
+    stem = Path(tool.path).stem
+    for candidate in (name, stem):
+        found = shutil.which(candidate)
+        if found and Path(found).exists():
+            return str(Path(found))
+    return None
+
+
+def pretty_path(path: str | None) -> str:
+    """把路径压缩成适合卡片显示的简短形式。"""
+    if not path:
+        return "未绑定程序"
+    name = Path(path).name
+    return name if len(name) <= 28 else name[:25] + "..."
