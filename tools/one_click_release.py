@@ -65,24 +65,32 @@ def resolve_remote(existing: str | None, default: str = DEFAULT_REMOTE) -> str:
     return (existing or "").strip() or default
 
 
-def _run(args: list[str], *, cwd: Path = PROJECT_DIR, check: bool = True) -> subprocess.CompletedProcess:
-    print("> " + " ".join(args), flush=True)
+def _run(
+    args: list[str],
+    *,
+    cwd: Path = PROJECT_DIR,
+    check: bool = True,
+    quiet: bool = False,
+) -> subprocess.CompletedProcess:
+    if not quiet:
+        print("> " + " ".join(args), flush=True)
     completed = subprocess.run(args, cwd=str(cwd), text=True, capture_output=True, encoding="utf-8", errors="replace")
-    if completed.stdout.strip():
-        print(completed.stdout.rstrip(), flush=True)
-    if completed.stderr.strip():
-        print(completed.stderr.rstrip(), file=sys.stderr, flush=True)
+    if not quiet:
+        if completed.stdout.strip():
+            print(completed.stdout.rstrip(), flush=True)
+        if completed.stderr.strip():
+            print(completed.stderr.rstrip(), file=sys.stderr, flush=True)
     if check and completed.returncode != 0:
         raise RuntimeError(f"命令失败（退出码 {completed.returncode}）：{' '.join(args)}")
     return completed
 
 
-def _git(*args: str, check: bool = True) -> subprocess.CompletedProcess:
-    return _run(["git", *args], check=check)
+def _git(*args: str, check: bool = True, quiet: bool = False) -> subprocess.CompletedProcess:
+    return _run(["git", *args], check=check, quiet=quiet)
 
 
 def ensure_remote(project_dir: Path = PROJECT_DIR) -> str:
-    current = _git("remote", "get-url", "origin", check=False)
+    current = _git("remote", "get-url", "origin", check=False, quiet=True)
     if current.returncode != 0:
         url = resolve_remote(None)
         _git("remote", "add", "origin", url)
@@ -112,9 +120,20 @@ def next_available_version(current: str) -> str:
     return version
 
 
+def find_python(project_dir: Path = PROJECT_DIR, fallback: str | None = None) -> str:
+    """优先用项目自己的 .venv；工作区在上级目录放 .venv 时也兼容。"""
+    candidates = (
+        project_dir / ".venv" / "Scripts" / "python.exe",
+        project_dir.parent / ".venv" / "Scripts" / "python.exe",
+    )
+    for candidate in candidates:
+        if candidate.exists():
+            return str(candidate)
+    return fallback or sys.executable
+
+
 def preflight_python() -> list[str]:
-    python = PROJECT_DIR / ".venv" / "Scripts" / "python.exe"
-    return [str(python)] if python.exists() else [sys.executable]
+    return [find_python()]
 
 
 def run_preflight() -> None:

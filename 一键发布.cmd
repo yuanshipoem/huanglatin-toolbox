@@ -4,10 +4,13 @@ setlocal
 cd /d "%~dp0"
 set "PYTHONIOENCODING=utf-8"
 if exist ".venv\Scripts\python.exe" (
-  ".venv\Scripts\python.exe" -u "tools\one_click_release.py" %*
+  set "PY=.venv\Scripts\python.exe"
+) else if exist "..\.venv\Scripts\python.exe" (
+  set "PY=..\.venv\Scripts\python.exe"
 ) else (
-  python -u "tools\one_click_release.py" %*
+  set "PY=python"
 )
+"%PY%" -u "tools\one_click_release.py" %*
 if errorlevel 1 (
   echo.
   echo Release failed - see the messages above.

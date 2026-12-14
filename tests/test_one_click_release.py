@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from tools.one_click_release import (
     bump_patch,
+    find_python,
     read_version,
     render_version,
     resolve_remote,
@@ -38,3 +41,23 @@ def test_resolve_remote_uses_existing_or_default():
     assert resolve_remote("https://example.com/a/b.git") == "https://example.com/a/b.git"
     assert resolve_remote("") == "https://github.com/yuanshipoem/huanglatin-toolbox.git"
     assert resolve_remote(None) == "https://github.com/yuanshipoem/huanglatin-toolbox.git"
+
+
+def test_find_python_prefers_project_then_parent_venv(tmp_path):
+    project = tmp_path / "huanglatin_toolbox"
+    project.mkdir()
+    (project / ".venv" / "Scripts").mkdir(parents=True)
+    own = project / ".venv" / "Scripts" / "python.exe"
+    own.write_text("", encoding="utf-8")
+    assert find_python(project, "fallback") == str(own)
+
+    other = tmp_path / "other"
+    other.mkdir()
+    (tmp_path / ".venv" / "Scripts").mkdir(parents=True)
+    parent_python = tmp_path / ".venv" / "Scripts" / "python.exe"
+    parent_python.write_text("", encoding="utf-8")
+    assert find_python(other, "fallback") == str(parent_python)
+
+    lonely = tmp_path / "lonely" / "deep" / "project"
+    lonely.mkdir(parents=True)
+    assert find_python(lonely, "fallback") == "fallback"
