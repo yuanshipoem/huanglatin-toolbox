@@ -24,7 +24,8 @@ from typing import Any, Callable, Mapping, Optional
 
 ENV_UPDATE_URL = "HUANGLATIN_UPDATE_URL"
 # 正式发布时改这里，或让安装脚本/环境设置 HUANGLATIN_UPDATE_URL。
-UPDATE_MANIFEST_URL = ""
+# 仓库公开后直接读取 GitHub Releases 的最新版本接口（清单格式已兼容）。
+UPDATE_MANIFEST_URL = "https://api.github.com/repos/yuanshipoem/huanglatin-toolbox/releases/latest"
 MAX_MANIFEST_BYTES = 128 * 1024
 DEFAULT_TIMEOUT = 6.0
 MAX_NOTES_CHARS = 2000

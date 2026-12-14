@@ -29,6 +29,8 @@ def test_version_parsing_and_compare():
 def test_resolve_update_url_priority(monkeypatch):
     assert resolve_update_url(" https://a.example/manifest.json ", env={}) == "https://a.example/manifest.json"
     assert resolve_update_url(env={"HUANGLATIN_UPDATE_URL": " https://env.example/update.json "}) == "https://env.example/update.json"
+    # 正式版在 core/update.py 里配置了默认更新源；没有默认源时仍应返回空串。
+    monkeypatch.setattr("core.update.UPDATE_MANIFEST_URL", "")
     assert resolve_update_url(env={}) == ""
 
 
@@ -81,7 +83,7 @@ class _FakeResponse:
         pass
 
 
-def test_check_for_update_success_and_errors():
+def test_check_for_update_success_and_errors(monkeypatch):
     seen = {}
 
     def opener(request, timeout):
@@ -100,6 +102,7 @@ def test_check_for_update_success_and_errors():
     assert failed.status == "error"
     assert "网络不可用" in failed.message
 
+    monkeypatch.setattr("core.update.UPDATE_MANIFEST_URL", "")
     no_source = check_for_update("1.4.1", env={})
     assert no_source.status == "no-source"
 
