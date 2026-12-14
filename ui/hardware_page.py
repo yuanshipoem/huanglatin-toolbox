@@ -94,10 +94,11 @@ class ScanWorker(QThread):
     def stop(self) -> None:
         """退出/换页时调用：置标志并有限等待，别让 QThread 在运行中被析构。
 
-        WMI 采集本身不可中断，只能等它这一轮回来；本机实测 1–3s，给 5s 余量。
+        WMI 采集本身不可中断，只能等它这一轮回来；_query_cim 的子进程
+        timeout=8s，再留出启动与快速扫描的余量，不能只等 5s。
         """
         self._running = False
-        self.wait(5000)
+        self.wait(12000)
 
 
 class TempWorker(QThread):
@@ -130,9 +131,13 @@ class TempWorker(QThread):
         self._running = False
 
     def stop(self) -> None:
-        """退出应用时使用：置标志并有限等待，避免 QThread 运行中被析构。"""
+        """退出应用时使用：置标志并有限等待，避免 QThread 运行中被析构。
+
+        温度探测最坏情况是 nvidia-smi(3s) + PowerShell 热区(4s)，加上
+        子进程拉起开销，等 2s 根本不够——CI 上就是这样在进程退出时崩溃的。
+        """
         self._running = False
-        self.wait(2000)
+        self.wait(10000)
 
 
 # ---------------------------------------------------------------------------

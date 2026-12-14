@@ -50,7 +50,9 @@ class AgentWatchThread(QThread):
 
     def stop(self) -> None:
         self._running = False
-        self.wait(1200)
+        # snapshot() 里会读会话文件 / 进程表，不能假定 1.2s 内一定回来；
+        # 退出时若线程还在跑，解释器销毁 QThread 会直接 abort。
+        self.wait(5000)
 
 
 class NullWatch:
