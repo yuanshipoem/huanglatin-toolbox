@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import List, Optional
 
 from PySide6.QtCore import (
+    QEvent,
     QPoint,
     QRectF,
     Qt,
@@ -32,15 +33,17 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QApplication,
+    QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QScrollArea,
     QVBoxLayout,
     QWidget,
 )
 
-from core.clipboard import ClipboardStore
+from core.clipboard import ClipboardStore, is_image_item
 from core.storage import atomic_write_json, read_json_object
 
 from .theme import Theme, glyph_icon
@@ -48,10 +51,13 @@ from .theme import Theme, glyph_icon
 PANEL_WIDTH = 420
 PANEL_MAX_HEIGHT = 460
 ROW_HEIGHT = 64
+GROUP_HEIGHT = 22
 SHADOW = 26  # 投影画布余量（给柔和阴影留够扩散空间）
 # 摘要可用像素宽：面板宽 - 外壳左右内边距 - 行左右边距 - 徽标 - 时间 - 间距 - 竖滚动条
 # 用固定值而非 self.width()：行宽会被未省略文本的 sizeHint 撑大，形成"越量越宽"的反馈环。
 TEXT_AVAIL = PANEL_WIDTH - 16 - 12 - 14 - 14 - 26 - 52 - 20 - 12
+# 图片行左侧是 44px 缩略图而不是 26px 序号徽标，摘要可用宽度少 18px。
+IMAGE_TEXT_AVAIL = TEXT_AVAIL - 18
 
 # 面板位置单独存一个小 JSON，和剪贴板历史放在同一个 data 目录。
 # 不塞进设置（ui_settings）里：位置是高频拖动写入，独立文件避免每次拖动都
@@ -235,10 +241,11 @@ class _DragHandle(QFrame):
 
 
 class _ClipRow(QFrame):
-    """一条粘贴历史：来源 + 摘要 + 时间 + 置顶，悬停高亮，点击写回。"""
+    """一条粘贴历史：来源 + 摘要 + 时间 + 置顶/删除，悬停高亮，点击写回。"""
 
     clicked = Signal(int)
     pinned = Signal(int)
+    deleted = Signal(int)
 
     def __init__(
         self,
@@ -248,28 +255,61 @@ class _ClipRow(QFrame):
         ts: float,
         pinned: bool = False,
         parent: Optional[QWidget] = None,
+        kind: str = "text",
+        image_path: Optional[Path] = None,
+        width: int = 0,
+        height: int = 0,
+        size_bytes: int = 0,
     ):
         super().__init__(parent)
         self.index = index
+        self.item_sig = ""
         self._hovered = False
         self._pinned = bool(pinned)
+        self._kind = "image" if kind == "image" else "text"
         self._raw_text = text
         self._raw_source = source or "未知来源"
+        self._image_path = image_path
+        self._width = int(width or 0)
+        self._height = int(height or 0)
+        self._size_bytes = int(size_bytes or 0)
         self.setObjectName("clipRow")
         self.setFixedHeight(ROW_HEIGHT)
         self.setCursor(Qt.PointingHandCursor)
         self.setAttribute(Qt.WA_StyledBackground, True)
-        self.setAccessibleName(f"第 {index + 1} 条剪贴内容")
+        self.setAccessibleName(
+            f"第 {index + 1} 条{'图片' if self._kind == 'image' else ''}剪贴内容"
+        )
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(14, 9, 14, 9)
         layout.setSpacing(10)
 
-        # 序号徽标（辉光色小方块，怀表气质）
-        self.badge = QLabel(f"{index + 1}")
-        self.badge.setObjectName("clipBadge")
+        # 左侧：文本是序号徽标（辉光色小方块），图片是 44px 缩略图。
+        self.badge = QLabel()
         self.badge.setAlignment(Qt.AlignCenter)
-        self.badge.setFixedSize(26, 26)
+        if self._kind == "image":
+            self.badge.setObjectName("clipThumb")
+            self.badge.setFixedSize(44, 44)
+            thumb = QPixmap(str(image_path)) if image_path is not None else QPixmap()
+            if not thumb.isNull():
+                self.badge.setPixmap(
+                    thumb.scaled(42, 42, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                )
+            else:
+                self.badge.setText("图")
+                f = QFont(); f.setPixelSize(12); f.setBold(True)
+                self.badge.setFont(f)
+            if self._size_bytes:
+                self.setToolTip(
+                    f"图片 {self._width}×{self._height} · {self._size_bytes / 1024:.0f} KB"
+                )
+            else:
+                self.setToolTip(f"图片 {self._width}×{self._height}")
+        else:
+            self.badge.setObjectName("clipBadge")
+            self.badge.setText(f"{index + 1}")
+            self.badge.setFixedSize(26, 26)
         layout.addWidget(self.badge, 0, Qt.AlignTop)
 
         # 中间：来源（小字）+ 摘要（大字）；都按像素宽度省略，绝不让长文本顶掉时间
@@ -288,10 +328,10 @@ class _ClipRow(QFrame):
         column.addWidget(self.text_label)
         layout.addLayout(column, 1)
 
-        # 右侧：时间在上，置顶图钉在下；固定宽度，永不被长文本挤掉
+        # 右侧：时间在上，置顶图钉 + 删除按钮在下；固定宽度，永不被长文本挤掉
         right = QVBoxLayout()
         right.setContentsMargins(0, 0, 0, 0)
-        right.setSpacing(3)
+        right.setSpacing(2)
         self.time_label = QLabel(_fmt_time(ts))
         self.time_label.setObjectName("clipTime")
         self.time_label.setFixedWidth(52)
@@ -306,7 +346,20 @@ class _ClipRow(QFrame):
         self.pin_button.setToolTip("取消置顶" if self._pinned else "置顶这条")
         self.pin_button.setAccessibleName("取消置顶" if self._pinned else "置顶这条")
         self.pin_button.mousePressEvent = self._on_pin_press
-        right.addWidget(self.pin_button, 0, Qt.AlignRight | Qt.AlignBottom)
+        self.delete_button = QLabel()
+        self.delete_button.setObjectName("clipDelete")
+        self.delete_button.setFixedSize(24, 24)
+        self.delete_button.setAlignment(Qt.AlignCenter)
+        self.delete_button.setCursor(Qt.PointingHandCursor)
+        self.delete_button.setToolTip("删除这条（Del）")
+        self.delete_button.setAccessibleName("删除这条")
+        self.delete_button.mousePressEvent = self._on_delete_press
+        buttons = QHBoxLayout()
+        buttons.setContentsMargins(0, 0, 0, 0)
+        buttons.setSpacing(4)
+        buttons.addWidget(self.pin_button)
+        buttons.addWidget(self.delete_button)
+        right.addLayout(buttons)
         layout.addLayout(right, 0)
 
         # 字体必须在 Python 侧显式设置：QSS 的 font-size 只影响渲染、不改 widget.font()，
@@ -327,7 +380,7 @@ class _ClipRow(QFrame):
 
     def _elide(self) -> None:
         """按固定可用像素宽给来源/摘要加省略号（中文按字宽算，不用字数猜）。"""
-        avail = max(60, TEXT_AVAIL)
+        avail = max(60, IMAGE_TEXT_AVAIL if self._kind == "image" else TEXT_AVAIL)
         self.text_label.setText(
             QFontMetricsF(self.text_label.font()).elidedText(
                 " ".join(self._raw_text.split()), Qt.ElideRight, avail
@@ -348,17 +401,21 @@ class _ClipRow(QFrame):
         hover = p.accent_soft
         pin_color = p.accent if self._pinned else p.text_secondary
         self.pin_button.setPixmap(glyph_icon("pin", 16, pin_color).pixmap(16, 16))
+        self.delete_button.setPixmap(glyph_icon("trash", 15, p.text_secondary).pixmap(15, 15))
         self.setStyleSheet(
             f"QFrame#clipRow {{ background:{p.surface}; border-radius:10px; border:1px solid transparent; }}"
             f"QFrame#clipRow:hover {{ background:{hover}; }}"
             f"QFrame#clipRow[selected=\"true\"] {{ background:{hover}; border:1px solid {p.accent}; }}"
             f"QLabel#clipBadge {{ background:{p.accent_soft}; color:{p.accent}; "
             f"border-radius:13px; font-size:11px; font-weight:700; }}"
+            f"QLabel#clipThumb {{ background:{p.accent_soft}; border-radius:8px; color:{p.accent}; }}"
             f"QLabel#clipSource {{ color:{p.text_tertiary}; font-size:10px; }}"
             f"QLabel#clipText {{ color:{p.text}; font-size:13px; }}"
             f"QLabel#clipTime {{ color:{p.text_tertiary}; font-size:10px; }}"
             f"QLabel#clipPin {{ background:transparent; border-radius:9px; }}"
             f"QLabel#clipPin:hover {{ background:{p.accent_soft}; }}"
+            f"QLabel#clipDelete {{ background:transparent; border-radius:9px; }}"
+            f"QLabel#clipDelete:hover {{ background:{p.accent_soft}; }}"
         )
 
     def refresh_theme(self) -> None:
@@ -376,6 +433,13 @@ class _ClipRow(QFrame):
         # 置顶会重排列表并重建行，和点击条目一样挪到下一轮事件循环再处理。
         if event.button() == Qt.LeftButton:
             QTimer.singleShot(0, lambda idx=self.index: self.pinned.emit(idx))
+            event.accept()
+            return
+
+    def _on_delete_press(self, event) -> None:  # noqa: N802
+        # 删除会重建列表，同样延后一拍再处理，避免在按钮事件链里销毁自己。
+        if event.button() == Qt.LeftButton:
+            QTimer.singleShot(0, lambda idx=self.index: self.deleted.emit(idx))
             event.accept()
             return
 
@@ -399,6 +463,8 @@ class ClipboardPanel(QWidget):
         self._rows: List[_ClipRow] = []
         self._visible = False
         self._selected = 0
+        self._pending_select_sig: Optional[str] = None
+        self._group_count = 0
         self._shadow_pm = QPixmap()
         self._shown_at = 0.0  # 最近一次显示的时间，用于失焦关闭的宽限
         self._paste_target = 0  # 唤出面板前的前台窗口，点击历史项时把内容粘回这里
@@ -453,6 +519,28 @@ class ClipboardPanel(QWidget):
         head.addWidget(self.clear_button)
         shell_layout.addWidget(self.drag_bar)
 
+        # 第二行：历史搜索 + 来源应用筛选
+        self.toolbar = QWidget()
+        tool_layout = QHBoxLayout(self.toolbar)
+        tool_layout.setContentsMargins(0, 0, 0, 0)
+        tool_layout.setSpacing(8)
+        self.search_edit = QLineEdit()
+        self.search_edit.setObjectName("clipSearch")
+        self.search_edit.setPlaceholderText("搜索历史…（Ctrl+F）")
+        self.search_edit.setClearButtonEnabled(True)
+        self.search_edit.setFixedHeight(30)
+        self.search_edit.textChanged.connect(self._on_filter_changed)
+        self.search_edit.installEventFilter(self)
+        tool_layout.addWidget(self.search_edit, 1)
+        self.source_combo = QComboBox()
+        self.source_combo.setObjectName("clipSource")
+        self.source_combo.setFixedWidth(126)
+        self.source_combo.setFixedHeight(30)
+        self.source_combo.setToolTip("按来源应用筛选")
+        self.source_combo.currentIndexChanged.connect(self._on_filter_changed)
+        tool_layout.addWidget(self.source_combo, 0)
+        shell_layout.addWidget(self.toolbar)
+
         # 列表
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
@@ -467,7 +555,7 @@ class ClipboardPanel(QWidget):
         shell_layout.addWidget(self.scroll, 1)
 
         # 底部提示
-        self.hint_label = QLabel("↑↓ 选择 · Enter 粘贴 · P 置顶 · 拖动移动 · Esc 关闭")
+        self.hint_label = QLabel("↑↓ 选择 · Enter 粘贴 · P 置顶 · Del 删除 · Ctrl+F 搜索 · Esc 关闭")
         self.hint_label.setObjectName("clipHint")
         shell_layout.addWidget(self.hint_label)
 
@@ -488,6 +576,14 @@ class ClipboardPanel(QWidget):
             f"QLabel#clipCount {{ color:{p.text_tertiary}; font-size:11px; }}"
             f"QLabel#clipClear {{ color:{p.accent}; font-size:11px; font-weight:600; }}"
             f"QLabel#clipHint {{ color:{p.text_tertiary}; font-size:10px; }}"
+            f"QLineEdit#clipSearch {{ background:{p.surface}; color:{p.text}; "
+            f"border:1px solid {p.border}; border-radius:8px; padding:0 10px; font-size:12px; }}"
+            f"QComboBox#clipSource {{ background:{p.surface}; color:{p.text}; "
+            f"border:1px solid {p.border}; border-radius:8px; padding:0 8px; font-size:11px; }}"
+            f"QComboBox#clipSource::drop-down {{ border:none; width:18px; }}"
+            f"QLabel#clipGroup {{ color:{p.text_tertiary}; font-size:10px; font-weight:700; }}"
+            f"QLabel#clipGroupPinned {{ color:{p.accent}; font-size:10px; font-weight:700; }}"
+            f"QLabel#clipEmpty {{ color:{p.text_tertiary}; font-size:12px; padding:18px 4px; }}"
             f"QScrollArea {{ background:transparent; border:none; }}"
             f"QScrollArea > QWidget > QWidget {{ background:transparent; }}"
             f"QScrollBar:vertical {{ width:8px; background:transparent; }}"
@@ -505,35 +601,145 @@ class ClipboardPanel(QWidget):
 
     # ---------- 列表构建 ----------
 
+    def _populate_sources(self) -> None:
+        """刷新来源筛选下拉：保留当前筛选值，新增/消失的来源自动跟上。"""
+        current = self.source_combo.currentData()
+        sources = sorted({str(it.get("source") or "") for it in self.store.items})
+        self.source_combo.blockSignals(True)
+        self.source_combo.clear()
+        self.source_combo.addItem("全部来源", None)
+        for src in sources:
+            self.source_combo.addItem(src or "未知来源", src)
+        idx = self.source_combo.findData(current)
+        self.source_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self.source_combo.blockSignals(False)
+
+    def _filtered_entries(self) -> List[tuple[int, dict]]:
+        """返回 (store 下标, 条目)：先按来源筛选，再按搜索词匹配文本/来源/图片。"""
+        query = self.search_edit.text().strip().casefold()
+        source_filter = self.source_combo.currentData()
+        out: List[tuple[int, dict]] = []
+        for i, it in enumerate(self.store.items):
+            if source_filter is not None and str(it.get("source") or "") != source_filter:
+                continue
+            if query:
+                parts = [str(it.get("text") or ""), str(it.get("source") or "")]
+                if is_image_item(it):
+                    parts.append("图片 image")
+                if query not in " ".join(parts).casefold():
+                    continue
+            out.append((i, it))
+        return out
+
+    @staticmethod
+    def _row_display_text(it: dict) -> str:
+        if is_image_item(it):
+            width, height = int(it.get("width") or 0), int(it.get("height") or 0)
+            return f"图片 · {width}×{height}" if width and height else "图片"
+        return str(it.get("text") or "")
+
+    def _add_group(self, title: str, count: int, pinned: bool) -> None:
+        box = QWidget()
+        box.setFixedHeight(GROUP_HEIGHT)
+        layout = QHBoxLayout(box)
+        layout.setContentsMargins(4, 0, 4, 0)
+        layout.setSpacing(6)
+        p = Theme.palette()
+        icon = QLabel()
+        icon.setPixmap(
+            glyph_icon(
+                "pin" if pinned else "clock",
+                12,
+                p.accent if pinned else p.text_tertiary,
+            ).pixmap(12, 12)
+        )
+        label = QLabel(f"{title} · {count}")
+        label.setObjectName("clipGroupPinned" if pinned else "clipGroup")
+        layout.addWidget(icon)
+        layout.addWidget(label)
+        layout.addStretch(1)
+        self.list_layout.insertWidget(self.list_layout.count() - 1, box)
+        self._group_count += 1
+
+    def _add_row(self, index: int, it: dict) -> None:
+        image_path = self.store.image_path(it) if is_image_item(it) else None
+        row = _ClipRow(
+            index,
+            it.get("source", ""),
+            self._row_display_text(it),
+            it.get("ts", 0.0),
+            bool(it.get("pinned")),
+            kind="image" if is_image_item(it) else "text",
+            image_path=image_path,
+            width=int(it.get("width") or 0),
+            height=int(it.get("height") or 0),
+            size_bytes=int(it.get("bytes") or 0),
+        )
+        row.item_sig = str(it.get("sig") or "")
+        row.clicked.connect(self._on_pick)
+        row.pinned.connect(self._on_pin)
+        row.deleted.connect(self._on_delete)
+        self.list_layout.insertWidget(self.list_layout.count() - 1, row)
+        self._rows.append(row)
+
     def _build_rows(self) -> None:
         # 清掉旧行（保留末尾的 stretch）
         while self.list_layout.count() > 1:
             item = self.list_layout.takeAt(0)
             w = item.widget()
             if w is not None:
+                # 先摘离父级再延后 delete：deleteLater 要等主事件循环才执行，
+                # 中间若马上重建并重绘，旧行会画在新分组/新行上面形成重影。
+                w.hide()
+                w.setParent(None)
                 w.deleteLater()
         self._rows = []
-        for i, it in enumerate(self.store.items):
-            row = _ClipRow(
-                i,
-                it.get("source", ""),
-                it.get("text", ""),
-                it.get("ts", 0.0),
-                bool(it.get("pinned")),
-            )
-            row.clicked.connect(self._on_pick)
-            row.pinned.connect(self._on_pin)
-            self.list_layout.insertWidget(self.list_layout.count() - 1, row)
-            self._rows.append(row)
+        self._group_count = 0
+        self._populate_sources()
+        entries = self._filtered_entries()
+        pinned_entries = [(i, it) for i, it in entries if it.get("pinned")]
+        normal_entries = [(i, it) for i, it in entries if not it.get("pinned")]
+
+        if pinned_entries:
+            self._add_group("置顶", len(pinned_entries), True)
+            for i, it in pinned_entries:
+                self._add_row(i, it)
+        if normal_entries:
+            if pinned_entries:
+                self._add_group("历史", len(normal_entries), False)
+            for i, it in normal_entries:
+                self._add_row(i, it)
+        if not entries:
+            filtered = bool(self.search_edit.text().strip()) or self.source_combo.currentData() is not None
+            empty = QLabel("没有匹配的剪贴内容" if filtered else "还没有剪贴内容")
+            empty.setObjectName("clipEmpty")
+            empty.setAlignment(Qt.AlignCenter)
+            self.list_layout.insertWidget(self.list_layout.count() - 1, empty)
+
         if not self._rows:
             self._selected = -1
+        elif self._pending_select_sig is not None:
+            target = next(
+                (pos for pos, row in enumerate(self._rows) if row.item_sig == self._pending_select_sig),
+                None,
+            )
+            self._pending_select_sig = None
+            self._selected = target if target is not None else 0
         else:
             self._selected = max(0, min(self._selected, len(self._rows) - 1))
         self._apply_selection(scroll=False)
-        pinned = self.store.pinned_count()
-        self.count_label.setText(
-            f"{len(self._rows)} 条 · {pinned} 置顶" if pinned else f"{len(self._rows)} 条"
-        )
+        pinned = len(pinned_entries)
+        total = len(self.store.items)
+        shown = len(self._rows)
+        if shown == total:
+            self.count_label.setText(
+                f"{shown} 条 · {pinned} 置顶" if pinned else f"{shown} 条"
+            )
+        else:
+            self.count_label.setText(
+                f"匹配 {shown}/{total} 条"
+                + (f" · {pinned} 置顶" if pinned else "")
+            )
         self._fit_height()
 
     def _apply_selection(self, scroll: bool = True) -> None:
@@ -551,8 +757,9 @@ class ClipboardPanel(QWidget):
 
     def _fit_height(self) -> None:
         rows = len(self._rows)
-        content = min(rows, 6) * (ROW_HEIGHT + 6)
-        target = min(PANEL_MAX_HEIGHT, 120 + content)
+        content = min(rows, 6) * (ROW_HEIGHT + 6) + self._group_count * GROUP_HEIGHT
+        extra = 60 if rows == 0 else 0
+        target = min(PANEL_MAX_HEIGHT, 160 + content + extra)
         self.setFixedSize(PANEL_WIDTH + SHADOW * 2, target + SHADOW * 2)
         self._make_shadow()
 
@@ -567,16 +774,44 @@ class ClipboardPanel(QWidget):
         if target:
             QTimer.singleShot(90, lambda h=target: _paste_into(h))
 
+    def _reset_filters(self) -> None:
+        self.search_edit.blockSignals(True)
+        self.search_edit.clear()
+        self.search_edit.blockSignals(False)
+        self.source_combo.blockSignals(True)
+        if self.source_combo.count():
+            self.source_combo.setCurrentIndex(0)
+        self.source_combo.blockSignals(False)
+
     def _on_clear_press(self, event) -> None:
         self.store.clear()
+        self._reset_filters()
         self._build_rows()
         event.accept()
 
     def _on_pin(self, index: int) -> None:
-        """图钉切换置顶；store 立即落盘，列表按新顺序重建。"""
-        pinned = self.store.toggle_pin(index)
-        # 置顶后条目排到最前；取消置顶后排到普通区最前，保持选中它。
-        self._selected = 0 if pinned else self.store.pinned_count()
+        """图钉切换置顶；store 立即落盘，列表按新顺序重建并保持选中同一条。"""
+        if index < 0 or index >= len(self.store.items):
+            return
+        sig = str(self.store.items[index].get("sig") or "")
+        self.store.toggle_pin(index)
+        self._pending_select_sig = sig or None
+        self._build_rows()
+
+    def _on_delete(self, index: int) -> None:
+        """快捷删除一条；图片文件与明文备份由 store 一起清掉。"""
+        current = self._rows[self._selected] if 0 <= self._selected < len(self._rows) else None
+        old_sig = current.item_sig if current is not None and current.index != index else None
+        if not self.store.remove(index):
+            return
+        if old_sig:
+            self._pending_select_sig = old_sig
+        self._build_rows()
+
+    def _on_filter_changed(self, *_args) -> None:
+        """搜索词或来源筛选变化：保持当前选中项（若仍可见），否则回到第一条。"""
+        current = self._rows[self._selected] if 0 <= self._selected < len(self._rows) else None
+        self._pending_select_sig = current.item_sig if current is not None else None
         self._build_rows()
 
     # ---------- 显示 / 隐藏 ----------
@@ -599,6 +834,7 @@ class ClipboardPanel(QWidget):
         # 唤出时主动补读一次：跨进程复制的 dataChanged 可能漏发，
         # 这一步保证「刚复制的东西」立刻出现在列表顶部。
         self.store.poll_current()
+        self._reset_filters()
         self._build_rows()
         self._place_panel()
         self._visible = True
@@ -608,7 +844,7 @@ class ClipboardPanel(QWidget):
         self.show()
         self.raise_()
         self.activateWindow()
-        # 焦点给到面板，方向键 / 回车 / P 才可用
+        # 焦点给到面板，方向键 / 回车 / P 才可用；Ctrl+F 再切到搜索框
         self.setFocus()
         self._sync_timer.start()
 
@@ -671,6 +907,12 @@ class ClipboardPanel(QWidget):
 
     # ---------- 键盘 ----------
 
+    def _move_selection(self, delta: int) -> None:
+        if not self._rows:
+            return
+        self._selected = max(0, min(len(self._rows) - 1, self._selected + delta))
+        self._apply_selection()
+
     def keyPressEvent(self, event) -> None:  # noqa: N802
         key = event.key()
         if key == Qt.Key_Escape:
@@ -698,11 +940,46 @@ class ClipboardPanel(QWidget):
             if idx is not None:
                 self._on_pin(idx)
             return
+        if key == Qt.Key_Delete:
+            idx = self._current_index()
+            if idx is not None:
+                self._on_delete(idx)
+            return
+        if key == Qt.Key_F and event.modifiers() & Qt.ControlModifier:
+            self.search_edit.setFocus()
+            self.search_edit.selectAll()
+            return
         super().keyPressEvent(event)
 
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        """搜索框里也能用方向键/回车/删除，Esc 先清空搜索再关面板。"""
+        if obj is self.search_edit and event.type() == QEvent.KeyPress:
+            key = event.key()
+            if key == Qt.Key_Escape:
+                if self.search_edit.text():
+                    self.search_edit.clear()
+                else:
+                    self.hide_panel()
+                return True
+            if key in (Qt.Key_Down, Qt.Key_Up):
+                self._move_selection(1 if key == Qt.Key_Down else -1)
+                return True
+            if key in (Qt.Key_Return, Qt.Key_Enter):
+                idx = self._current_index()
+                if idx is not None:
+                    self._on_pick(idx)
+                return True
+            if key == Qt.Key_Delete:
+                idx = self._current_index()
+                if idx is not None:
+                    self._on_delete(idx)
+                    return True
+        return super().eventFilter(obj, event)
+
     def _current_index(self) -> Optional[int]:
+        """当前选中行对应的 store 下标；筛选/分组后行序不再等于 store 序。"""
         if 0 <= self._selected < len(self._rows):
-            return self._selected
+            return self._rows[self._selected].index
         return None
 
     # ---------- 失焦即关 ----------

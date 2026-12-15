@@ -63,7 +63,13 @@ from core.backup import (
     inspect_backup,
     list_backups,
 )
-from core.clipboard import DEFAULT_EXCLUDE_TEXT, ClipboardStore, ClipboardWatcher
+from core.clipboard import (
+    DEFAULT_EXCLUDE_TEXT,
+    DEFAULT_IMAGE_MAX_KB,
+    ClipboardStore,
+    ClipboardWatcher,
+    clamp_image_max_kb,
+)
 from core.launcher import (
     FILE_DIALOG_FILTER,
     find_replacement,
@@ -1641,6 +1647,11 @@ class MainWindow(QWidget):
             "clip_hotkey": str(values.get("clip_hotkey") or "alt+`").strip(),
             "clip_max_items": int(values.get("clip_max_items", 100)),
             "clip_exclude_apps": str(values.get("clip_exclude_apps") or "").strip(),
+            "clip_clear_on_exit": bool(values.get("clip_clear_on_exit", False)),
+            "clip_images": bool(values.get("clip_images", False)),
+            "clip_image_max_kb": clamp_image_max_kb(
+                values.get("clip_image_max_kb", DEFAULT_IMAGE_MAX_KB)
+            ),
         }
         # 先把全局主题状态对齐，再刷样式表：否则设置里选深色要等下次启动才生效
         Theme.set_pair(
@@ -2650,6 +2661,10 @@ class MainWindow(QWidget):
             data_dir / "clipboard_history.json",
             max_items=int(self._ui_setting("clip_max_items", 100)),
             exclude_apps=self._clip_exclude_apps(),
+            images_enabled=bool(self._ui_setting("clip_images", False)),
+            image_max_kb=clamp_image_max_kb(
+                self._ui_setting("clip_image_max_kb", DEFAULT_IMAGE_MAX_KB)
+            ),
         )
         self._clip_store = store
         for w in store.warnings:
@@ -2768,6 +2783,11 @@ class MainWindow(QWidget):
             self._clip_store.set_max_items(int(values["clip_max_items"]))
         if "clip_exclude_apps" in values:
             self._clip_store.set_exclude_apps(self._clip_exclude_apps())
+        if "clip_images" in values or "clip_image_max_kb" in values:
+            self._clip_store.set_images(
+                bool(values.get("clip_images", self._clip_store.images_enabled)),
+                values.get("clip_image_max_kb", self._clip_store.image_max_kb),
+            )
         if "clip_hotkey" in values and bool(self._ui_setting("clip_enabled", True)):
             self._register_clip_hotkey()
         if self._clip_panel is not None:

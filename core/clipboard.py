@@ -16,6 +16,9 @@
 - 按来源应用排除（默认已排除密码管理器 / 银行等敏感窗口的关键词）；
 - 30 天自动过期（置顶条目不受过期与自动淘汰影响）；
 - 任意条目可置顶，置顶区始终排在列表最前，置顶状态随历史持久化；
+- 图片剪贴板默认关闭；开启后单张图片受大小上限限制，超过上限直接跳过，
+  图片本体单独存到 `data/clipboard_images/`，历史 JSON 只记文件名和尺寸；
+- 单条可快捷删除，删除时连图片文件和 .bak/.tmp 一起清掉；
 - 写盘延迟 2 秒合并，退出时 flush，不再每复制一次就同步重写整个文件；
 - 一键清空，可选「退出时清空」。
 """
@@ -42,6 +45,13 @@ MAX_TEXT_BYTES = 64 * 1024
 MAX_HTML_BYTES = 256 * 1024
 MAX_TOTAL_BYTES = 24 * 1024 * 1024
 
+# 图片剪贴板默认关闭；开启后单张默认 2MB，可选档位见 IMAGE_MAX_CHOICES_KB。
+IMAGE_SUBDIR = "clipboard_images"
+DEFAULT_IMAGE_MAX_KB = 2048
+MIN_IMAGE_MAX_KB = 512
+MAX_IMAGE_MAX_KB = 16384
+IMAGE_MAX_CHOICES_KB = (512, 1024, 2048, 4096)
+
 # 历史保留天数；超期条目在载入和每次记录时清掉。
 HISTORY_TTL_DAYS = 30
 
@@ -66,10 +76,24 @@ def _truncate_bytes(text: str, limit: int) -> tuple[str, bool]:
     return raw[:limit].decode("utf-8", "ignore"), True
 
 
+def clamp_image_max_kb(value: Any) -> int:
+    """把图片上限夹到允许区间，避免设置里写入离谱的值。"""
+    try:
+        kb = int(value)
+    except (TypeError, ValueError):
+        kb = DEFAULT_IMAGE_MAX_KB
+    return max(MIN_IMAGE_MAX_KB, min(MAX_IMAGE_MAX_KB, kb))
+
+
+def is_image_item(item: Dict[str, Any]) -> bool:
+    return item.get("kind") == "image" or bool(item.get("image"))
+
+
 def _item_bytes(item: Dict[str, Any]) -> int:
     text = str(item.get("text") or "").encode("utf-8", "ignore")
     html = str(item.get("html") or "").encode("utf-8", "ignore")
-    return len(text) + len(html)
+    image_bytes = int(item.get("bytes") or 0) if is_image_item(item) else 0
+    return len(text) + len(html) + max(0, image_bytes)
 
 
 
@@ -113,6 +137,8 @@ class ClipboardStore(QObject):
         path: str | Path,
         max_items: int = MAX_ITEMS,
         exclude_apps: Optional[List[str]] = None,
+        images_enabled: bool = False,
+        image_max_kb: int = DEFAULT_IMAGE_MAX_KB,
     ):
         super().__init__()
         self.path = Path(path)
@@ -120,8 +146,12 @@ class ClipboardStore(QObject):
         self.exclude_apps: List[str] = [
             s.lower() for s in (exclude_apps if exclude_apps is not None else DEFAULT_EXCLUDE_APPS)
         ]
+        self.images_enabled = bool(images_enabled)
+        self.image_max_kb = clamp_image_max_kb(image_max_kb)
+        self._image_dir = self.path.parent / IMAGE_SUBDIR
         self.items: List[Dict[str, Any]] = []
         self.warnings: List[str] = []
+        self.last_skip_reason: Optional[str] = None
         self._last_sig: Optional[str] = None
         self._dirty = False
         self._bytes = 0
@@ -133,6 +163,69 @@ class ClipboardStore(QObject):
         # 载入时如果裁掉了过期/超限条目，尽快落盘一次，别让旧内容继续躺在文件里。
         if self._dirty and QApplication.instance() is not None:
             self._save_timer.start(0)
+
+    # ---------- 图片路径 ----------
+
+    def _image_path(self, filename: str) -> Optional[Path]:
+        """把历史里记录的文件名解析成本机图片路径，并挡住目录穿越。"""
+        name = str(filename or "").strip()
+        if not name or Path(name).name != name:
+            return None
+        return self._image_dir / name
+
+    def image_path(self, item: Dict[str, Any]) -> Optional[Path]:
+        """面板取缩略图用：只认本机 clipboard_images 下的文件。"""
+        if not is_image_item(item):
+            return None
+        path = self._image_path(str(item.get("image") or ""))
+        if path is None or not path.is_file():
+            return None
+        return path
+
+    def _delete_image(self, item: Dict[str, Any]) -> None:
+        if not is_image_item(item):
+            return
+        path = self._image_path(str(item.get("image") or ""))
+        if path is None:
+            return
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def _clear_image_files(self) -> None:
+        try:
+            if not self._image_dir.is_dir():
+                return
+            for child in self._image_dir.iterdir():
+                if child.is_file():
+                    child.unlink(missing_ok=True)
+            self._image_dir.rmdir()
+        except OSError:
+            pass
+
+    @staticmethod
+    def _image_to_png(image: Any) -> Optional[tuple[bytes, int, int]]:
+        """QImage / QPixmap 转成 PNG 字节，顺便给出宽高。失败返回 None。"""
+        try:
+            from PySide6.QtCore import QBuffer, QIODevice
+            from PySide6.QtGui import QImage, QPixmap
+
+            if isinstance(image, QPixmap):
+                image = image.toImage()
+            if not isinstance(image, QImage) or image.isNull():
+                return None
+            buf = QBuffer()
+            if not buf.open(QIODevice.WriteOnly):
+                return None
+            if not image.save(buf, "PNG"):
+                return None
+            data = bytes(buf.data())
+            if not data:
+                return None
+            return data, image.width(), image.height()
+        except Exception:
+            return None
 
     # ---------- 读写 ----------
 
@@ -153,14 +246,51 @@ class ClipboardStore(QObject):
             if not isinstance(entry, dict):
                 changed = True
                 continue
-            text = str(entry.get("text") or "").strip()
-            if not text:
-                changed = True
-                continue
             pinned = bool(entry.get("pinned"))
             stamp = entry.get("ts")
             # 置顶条目是用户明确留下的，不随 30 天过期流掉。
             if not pinned and isinstance(stamp, (int, float)) and stamp < cutoff:
+                changed = True
+                continue
+
+            if is_image_item(entry):
+                filename = str(entry.get("image") or "").strip()
+                image_path = self._image_path(filename)
+                if image_path is None or not image_path.is_file():
+                    changed = True
+                    continue
+                try:
+                    size_bytes = image_path.stat().st_size
+                except OSError:
+                    changed = True
+                    continue
+                sig = str(entry.get("sig") or "")
+                if not sig:
+                    try:
+                        sig = hashlib.sha1(image_path.read_bytes()).hexdigest()
+                    except OSError:
+                        changed = True
+                        continue
+                items.append(
+                    {
+                        "sig": sig,
+                        "kind": "image",
+                        "text": "",
+                        "html": "",
+                        "image": filename,
+                        "width": int(entry.get("width") or 0),
+                        "height": int(entry.get("height") or 0),
+                        "bytes": size_bytes,
+                        "source": str(entry.get("source") or "")[:60],
+                        "ts": float(stamp) if isinstance(stamp, (int, float)) else time.time(),
+                        "truncated": False,
+                        "pinned": pinned,
+                    }
+                )
+                continue
+
+            text = str(entry.get("text") or "").strip()
+            if not text:
                 changed = True
                 continue
 
@@ -255,13 +385,21 @@ class ClipboardStore(QObject):
         mime = app.clipboard().mimeData()
         if mime is None:
             return False
+        source = _current_foreground_app()
         text = mime.text() if mime.hasText() else ""
-        if not (text or "").strip():
-            return False
-        html = mime.html() if mime.hasHtml() else ""
-        before = len(self.items)
-        self.record(text, html, _current_foreground_app())
-        return len(self.items) != before
+        if (text or "").strip():
+            html = mime.html() if mime.hasHtml() else ""
+            before = len(self.items)
+            self.record(text, html, source)
+            return len(self.items) != before
+        # 没有文本时才看图片：图片剪贴板默认关闭，开启后才处理。
+        if self.images_enabled and mime.hasImage():
+            converted = self._image_to_png(mime.imageData())
+            if converted is None:
+                return False
+            data, width, height = converted
+            return self.record_image(data, width, height, source)
+        return False
 
     def record(self, text: str, html: Optional[str], source: str) -> None:
         """把一次剪贴板变化记进历史；空文本、被排除的来源直接忽略。"""
@@ -307,6 +445,85 @@ class ClipboardStore(QObject):
         # 2 秒合并写盘，别每次复制都同步重写整个 9MB 文件。
         self._schedule_save()
 
+    def record_image(self, data: bytes, width: int, height: int, source: str) -> bool:
+        """记录一张剪贴板图片。图片剪贴板关闭、超大或被排除来源时直接跳过。"""
+        self.last_skip_reason = None
+        if not self.images_enabled:
+            self.last_skip_reason = "图片剪贴板未开启"
+            return False
+        raw = bytes(data or b"")
+        if not raw:
+            return False
+        if len(raw) > self.image_max_kb * 1024:
+            self.last_skip_reason = f"图片超过 {self.image_max_kb} KB 上限"
+            return False
+        source = (source or "")[:60]
+        if source and any(k in source.lower() for k in self.exclude_apps):
+            self.last_skip_reason = "来源在排除列表"
+            return False
+        sig = hashlib.sha1(raw).hexdigest()
+        if sig == self._last_sig:
+            return False
+        self._last_sig = sig
+
+        filename = f"{sig}.png"
+        try:
+            self._image_dir.mkdir(parents=True, exist_ok=True)
+            tmp = self._image_dir / (filename + ".tmp")
+            tmp.write_bytes(raw)
+            tmp.replace(self._image_dir / filename)
+        except OSError:
+            self._warn("剪贴板图片写入失败，本次记录没有保存")
+            return False
+
+        now = time.time()
+        self._prune_expired(now)
+        item: Dict[str, Any] = {
+            "sig": sig,
+            "kind": "image",
+            "text": "",
+            "html": "",
+            "image": filename,
+            "width": int(width or 0),
+            "height": int(height or 0),
+            "bytes": len(raw),
+            "source": source,
+            "ts": now,
+            "truncated": False,
+            "pinned": False,
+        }
+        # 新内容排在置顶区之后、普通区最前；置顶项不会被后来的复制顶下去。
+        pos = 0
+        while pos < len(self.items) and self.items[pos].get("pinned"):
+            pos += 1
+        self.items.insert(pos, item)
+        self._bytes += _item_bytes(item)
+        self._apply_limits()
+        self._dirty = True
+        self._schedule_save()
+        return True
+
+    def remove(self, index: int) -> bool:
+        """删除第 index 条；置顶/普通都行，图片文件与旧明文备份一起清掉。"""
+        if index < 0 or index >= len(self.items):
+            return False
+        item = self.items.pop(index)
+        self._bytes = max(0, self._bytes - _item_bytes(item))
+        self._delete_image(item)
+        self._dirty = True
+        self.flush()
+        self._purge_plaintext_backups()
+        return True
+
+    def _purge_plaintext_backups(self) -> None:
+        """清掉 .bak/.tmp：它们是上一版历史明文，删除记录后不该继续留着。"""
+        for suffix in (".bak", ".tmp"):
+            sibling = self.path.with_name(self.path.name + suffix)
+            try:
+                sibling.unlink(missing_ok=True)
+            except OSError:
+                self._warn(f"未能删除 {sibling.name}")
+
     def _prune_expired(self, now: float) -> None:
         cutoff = now - HISTORY_TTL_DAYS * 86400
         kept: List[Dict[str, Any]] = []
@@ -318,6 +535,7 @@ class ClipboardStore(QObject):
             stamp = item.get("ts")
             if isinstance(stamp, (int, float)) and stamp < cutoff:
                 self._bytes -= _item_bytes(item)
+                self._delete_image(item)
                 removed += 1
                 continue
             kept.append(item)
@@ -341,6 +559,7 @@ class ClipboardStore(QObject):
                 break
             dropped = self.items.pop(idx)
             self._bytes -= _item_bytes(dropped)
+            self._delete_image(dropped)
             removed = True
         while self._bytes > MAX_TOTAL_BYTES and len(self.items) > 1:
             idx = self._evict_index()
@@ -348,6 +567,7 @@ class ClipboardStore(QObject):
                 break
             dropped = self.items.pop(idx)
             self._bytes -= _item_bytes(dropped)
+            self._delete_image(dropped)
             removed = True
         self._bytes = max(0, self._bytes)
         if removed:
@@ -386,7 +606,16 @@ class ClipboardStore(QObject):
     def set_exclude_apps(self, apps: List[str]) -> None:
         self.exclude_apps = [s.lower() for s in (apps or [])]
 
+    def set_images(self, enabled: bool, max_kb: Optional[int] = None) -> None:
+        """图片剪贴板总开关与单张上限；只影响之后的记录，已有图片保留。"""
+        self.images_enabled = bool(enabled)
+        if max_kb is not None:
+            self.image_max_kb = clamp_image_max_kb(max_kb)
+
     def clear(self) -> None:
+        for item in self.items:
+            self._delete_image(item)
+        self._clear_image_files()
         self.items = []
         self._last_sig = None
         self._bytes = 0
@@ -394,17 +623,12 @@ class ClipboardStore(QObject):
         self.flush()
         # 原子写会把清空前的历史备份到 .bak；对剪贴板来说那是第二份明文。
         # 清空必须连 .bak/.tmp 一起删掉，否则「退出时清空」只是藏起了主文件。
-        for suffix in (".bak", ".tmp"):
-            sibling = self.path.with_name(self.path.name + suffix)
-            try:
-                sibling.unlink(missing_ok=True)
-            except OSError:
-                self._warn(f"未能删除 {sibling.name}")
+        self._purge_plaintext_backups()
 
     # ---------- 写回 ----------
 
     def restore(self, index: int) -> bool:
-        """把第 index 条写回系统剪贴板（保持原格式）；失败返回 False。"""
+        """把第 index 条写回系统剪贴板（文本保持原格式，图片按 PNG 放回）。"""
         if index < 0 or index >= len(self.items):
             return False
         item = self.items[index]
@@ -412,6 +636,28 @@ class ClipboardStore(QObject):
         if app is None:
             return False
         clip = app.clipboard()
+        # 写回后 dataChanged 会触发轮询：先认下这条的指纹，避免立刻重复记录。
+        if item.get("sig"):
+            self._last_sig = str(item["sig"])
+
+        if is_image_item(item):
+            path = self.image_path(item)
+            if path is None:
+                return False
+            try:
+                from PySide6.QtCore import QMimeData
+                from PySide6.QtGui import QImage
+
+                image = QImage(str(path))
+                if image.isNull():
+                    return False
+                mime = QMimeData()
+                mime.setImageData(image)
+                clip.setMimeData(mime)
+                return True
+            except Exception:
+                return False
+
         text = item.get("text", "")
         html = item.get("html", "")
         if html:

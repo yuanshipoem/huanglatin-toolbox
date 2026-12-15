@@ -68,6 +68,16 @@ def cell_gap(cols: int) -> float:
     """三列以上把间隙收到 2px，否则 100% 缩放下塞不进 32px 的机器人。"""
     return 2.0 if cols >= 3 else 4.0
 
+
+def row_gap(rows: int, height: float) -> float:
+    """多行且屏幕很矮时收紧行距，给每行脚下的名牌留出位置。"""
+    return 2.0 if rows >= 2 and height < 64.0 else 4.0
+
+
+def tape_height(scale: float) -> float:
+    """名牌胶带高度：小缩放下也至少留 7px，不然 6px 的中文会被裁掉。"""
+    return max(7.0, 9.0 * max(0.6, min(2.0, float(scale))))
+
 BANNER_HOLD = 6.0  # 完成横幅停留时长
 
 AMBER = "#FFB454"
@@ -2475,21 +2485,25 @@ def draw_tape(
     p.save()
     p.setRenderHint(QPainter.Antialiasing, False)
     s = max(0.45, min(2.0, float(s or 1.0)))
-    height = min(rect.height(), 9.0 * s)
+    height = min(rect.height(), max(7.0, 9.0 * s))
     # 按格子宽度限一下字号：8 个会话时格子只有 34~50px，
     # 不能继续跟着整个球放大，否则名字会被截成「黄…」。
     font = _cjk(min(9.0 * s, max(6.0, height * 0.92), max(6.0, rect.width() / 4.4)))
     metrics = metrics_of(font)
-    label = ("✓ " if done else "") + text
-    label = fit_text(label, font, max(8.0, rect.width() - 4), metrics)
+    max_text = max(8.0, rect.width() - 4)
+    label = fit_text(text, font, max_text, metrics)
     if not label:
         p.restore()
         return
+    # 完成态的 ✓ 前缀不能挤掉名字：放得下才加，放不下就只靠磷光绿表示完成。
+    prefix = "✓ " if done else ""
+    if prefix and metrics.horizontalAdvance(prefix + label) <= max_text:
+        label = prefix + label
     width = min(rect.width() - 1, metrics.horizontalAdvance(label) + 5)
     # 坐标对齐到整数像素：小数位置会让 8px 的中文糊出彩边
     width = round(width)
     left = round(rect.center().x() - width / 2)
-    top = round(rect.bottom() - height - 1)
+    top = round(rect.bottom() - height)
     tape = QRectF(left, top, width, round(height))
     p.setPen(Qt.NoPen)
     p.setBrush(_alpha(PHOSPHOR if done else "#E8DCC0", (0.22 if done else 0.13) * opacity))
@@ -2553,64 +2567,66 @@ def plan_layout(
 ) -> Tuple[int, int, int, int, bool]:
     """选行/列与像素单元，返回 (rows, cols, unit, visible, show_tape)。
 
-    8 个会话用 2×4；像素单元取整是硬约束，放不下 2 倍像素时
-    宁可按 2×2 显示 4 个并在右下角标 +N，也不把机器人压成 16px 的色块。
+    名字是每个机器人的身份标签：名牌高度永远计入排版，优先保证可见。
+    8 个会话在支持缩放范围内尽量按 2×4 全部显示；极小尺寸退回
+    2×2 显示 4 个 + 溢出，仍然保留名牌，而不是用名字换更大的机器人。
     """
     if count <= 0:
         return 0, 0, 0, 0, False
     layouts = ((1, 1), (1, 2), (1, 3), (1, 4), (2, 2), (2, 3), (2, 4), (3, 3))
 
-    def unit_for(rows: int, cols: int, tape: float):
-        gap = cell_gap(cols)
-        cell_w = (width - (cols - 1) * gap) / cols
-        cell_h = (height - (rows - 1) * gap) / rows
-        unit = int(min(cell_w / 16.0, (cell_h - tape - 3) / 16.0))
+    def unit_for(rows: int, cols: int):
+        gap_x = cell_gap(cols)
+        gap_y = row_gap(rows, height)
+        cell_w = (width - (cols - 1) * gap_x) / cols
+        cell_h = (height - (rows - 1) * gap_y) / rows
+        unit = int(min(cell_w / 16.0, (cell_h - tape_h - 3.0) / 16.0))
+        if unit == 0:
+            # 只有极小的 60% 档会走到这里：允许名牌贴住机器人脚边约 3px，
+            # 保留 16px 的像素精灵，也保留名字。
+            unit = int(min(cell_w / 16.0, (cell_h - tape_h + 3.0) / 16.0))
         return max(0, min(4, unit)), cell_w, cell_h
 
     def score_of(rows: int, cols: int, unit: int) -> int:
         cells = rows * cols
         return (
             unit * 1000
-            - rows * 100
-            - cols
+            - (rows + cols) * 10
             - max(0, cells - count) * 500
             - max(0, count - cells) * 400
         )
 
-    def pick(require_all: bool, min_unit: int, layouts_wanted=None, require_tape=False):
+    def pick(require_all: bool, min_unit: int, layouts_wanted=None):
         best = None
         for rows, cols in (layouts_wanted or layouts):
             cells = rows * cols
             if require_all and cells < count:
                 continue
-            for tape in (True, False):
-                if require_tape and not tape:
-                    continue
-                unit, _, _ = unit_for(rows, cols, tape_h if tape else 0.0)
-                if unit < min_unit:
-                    continue
-                key = (score_of(rows, cols, unit), 1 if tape else 0)
-                if best is None or key > best[0]:
-                    best = (key, rows, cols, unit, tape)
+            unit, _, _ = unit_for(rows, cols)
+            if unit < min_unit:
+                continue
+            key = score_of(rows, cols, unit)
+            if best is None or key > best[0]:
+                best = (key, rows, cols, unit)
         return best
 
-    # 1) 全部装下且至少 2 倍像素：8 个从 131% 起走 2×4。
+    # 1) 优先全部装下且至少 2 倍像素。
     chosen = pick(True, 2)
     if chosen is None and count > 4:
-        # 2) 小尺寸放不下全部：回到 2×2 显示 4 个 + 溢出，保住 2 倍像素。
+        # 2) 放不下全部时，2×2 显示 4 个 + 溢出，仍尽量保住 2 倍像素。
         fallback = pick(False, 2, ((2, 2),))
         if fallback is not None:
-            _, rows, cols, unit, tape = fallback
-            return rows, cols, unit, min(count, rows * cols), tape
+            _, rows, cols, unit = fallback
+            return rows, cols, unit, min(count, rows * cols), True
     if chosen is None:
-        # 3) 极小尺寸才退让到 1 倍像素；先尽量全部装下。
+        # 3) 退让到 1 倍像素；先尽量全部装下。
         chosen = pick(True, 1)
     if chosen is None:
         fallback = pick(False, 1, ((2, 2),))
         if fallback is not None:
-            _, rows, cols, unit, tape = fallback
-            return rows, cols, unit, min(count, rows * cols), tape
+            _, rows, cols, unit = fallback
+            return rows, cols, unit, min(count, rows * cols), True
     if chosen is None:
-        return 1, 1, 1, 1, False
-    _, rows, cols, unit, tape = chosen
-    return rows, cols, unit, min(count, rows * cols), tape
+        return 1, 1, 1, 1, True
+    _, rows, cols, unit = chosen
+    return rows, cols, unit, min(count, rows * cols), True

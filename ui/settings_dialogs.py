@@ -31,7 +31,12 @@ from PySide6.QtWidgets import (
 )
 
 from core.agents.models import Provider
-from core.clipboard import DEFAULT_EXCLUDE_TEXT
+from core.clipboard import (
+    DEFAULT_EXCLUDE_TEXT,
+    DEFAULT_IMAGE_MAX_KB,
+    IMAGE_MAX_CHOICES_KB,
+    clamp_image_max_kb,
+)
 from core.models import APP_VERSION
 from core.paths import crash_log_path
 from core.update import MAX_MANIFEST_BYTES, parse_manifest, resolve_update_url
@@ -786,6 +791,31 @@ class AppSettingsDialog(_DialogBase):
         max_layout.addWidget(self.clip_max_slider)
         max_layout.addWidget(self.clip_max_value)
         body.addWidget(self._row("历史条数上限", "超过上限自动淘汰最旧的记录；单条文本 64KB、30 天后自动过期；置顶条目不自动淘汰", max_row))
+
+        self.clip_images_switch = ToggleSwitch(bool(ui.get("clip_images", False)))
+        self.clip_images_switch.toggled.connect(self._on_clip_images_toggled)
+        body.addWidget(
+            self._row(
+                "记录图片剪贴板",
+                "默认关闭。开启后复制图片也会进历史并显示缩略图；超过下方上限的图片直接跳过、不落盘",
+                self.clip_images_switch,
+            )
+        )
+        current_kb = clamp_image_max_kb(ui.get("clip_image_max_kb", DEFAULT_IMAGE_MAX_KB))
+        choice_kb = current_kb if current_kb in IMAGE_MAX_CHOICES_KB else DEFAULT_IMAGE_MAX_KB
+        labels = [f"{kb // 1024} MB" if kb >= 1024 else f"{kb} KB" for kb in IMAGE_MAX_CHOICES_KB]
+        self.clip_image_segment = SegmentBar(labels, IMAGE_MAX_CHOICES_KB.index(choice_kb))
+        self.clip_image_segment.setFixedWidth(228)
+        self.clip_image_segment.changed.connect(
+            lambda idx: self._emit_live({"clip_image_max_kb": int(IMAGE_MAX_CHOICES_KB[idx])})
+        )
+        self.clip_image_limit_row = self._row(
+            "单张图片上限",
+            "图片单独存到本机 data/clipboard_images；清空历史时连图片文件一起删掉",
+            self.clip_image_segment,
+        )
+        body.addWidget(self.clip_image_limit_row)
+        self._sync_clip_image_children(self.clip_images_switch.isChecked())
         layout.addWidget(card)
 
         card, body = self._section_card("隐私")
@@ -1300,6 +1330,22 @@ class AppSettingsDialog(_DialogBase):
         except Exception:
             pass
 
+    def _on_clip_images_toggled(self, checked: bool) -> None:
+        self._emit_live({"clip_images": bool(checked)})
+        self._sync_clip_image_children(bool(checked))
+
+    def _sync_clip_image_children(self, enabled: bool) -> None:
+        """图片剪贴板关着时，体积上限那一行一起压暗，避免"能点但没生效"的错觉。"""
+        row = getattr(self, "clip_image_limit_row", None)
+        segment = getattr(self, "clip_image_segment", None)
+        if segment is not None:
+            segment.setEnabled(bool(enabled))
+        if row is not None:
+            color = Theme.palette().text if enabled else Theme.palette().text_tertiary
+            row.title_label.setStyleSheet(
+                f"color:{color}; font-size:{Theme.px(12)}px; font-weight:600;"
+            )
+
     def _sync_sound_children(self, enabled: bool) -> None:
         """总开关关了就把下面几项一起按灭。
 
@@ -1408,6 +1454,8 @@ class AppSettingsDialog(_DialogBase):
             "clip_max_items": int(self.clip_max_slider.value()),
             "clip_exclude_apps": self.clip_exclude_edit.text().strip(),
             "clip_clear_on_exit": self.clip_clear_switch.isChecked(),
+            "clip_images": self.clip_images_switch.isChecked(),
+            "clip_image_max_kb": int(IMAGE_MAX_CHOICES_KB[self.clip_image_segment.current()]),
         }
 
 

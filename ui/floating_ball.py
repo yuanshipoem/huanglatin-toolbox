@@ -1868,24 +1868,20 @@ class FloatingBall(QWidget):
         def sn(value: float) -> float:
             return art.snap(value, dpr)
 
-        tape_h = 9.0 * max(0.6, min(2.0, self._scale))
+        tape_h = art.tape_height(self._scale)
         rows, cols, unit, visible, show_tape = art.plan_layout(
             len(sessions), content.width(), content.height(), tape_h
         )
-        gap = art.cell_gap(cols) if cols else 4.0
+        gap_x = art.cell_gap(cols) if cols else 4.0
+        gap_y = art.row_gap(rows, content.height()) if rows else 4.0
         if not show_tape:
             tape_h = 0.0
-        cell_w = (content.width() - (cols - 1) * gap) / max(1, cols)
-        cell_h = (content.height() - (rows - 1) * gap) / max(1, rows)
-        # 格子太窄时名字必然挤成两三个字，宁可让位给悬停名单。
-        # 32px 是 8px 中文还能容下 3 个字的下限；60% 缩放的 22px 格子会自动让位。
-        show_tape = bool(show_tape) and cell_w >= 32
-        if not show_tape:
-            tape_h = 0.0
+        cell_w = (content.width() - (cols - 1) * gap_x) / max(1, cols)
+        cell_h = (content.height() - (rows - 1) * gap_y) / max(1, rows)
         sprite = art.robot_size(unit)
 
-        # 地板跟着名牌走：有胶带时抬起来，没有就贴底；抬升量也随缩放
-        floor_offset = 11.0 * self._scale if show_tape else 3.0
+        # 地板跟着名牌走：有胶带时抬起来，没有就贴底。
+        floor_offset = tape_h + 2.0 if show_tape else 3.0
         painter.drawPixmap(
             int(sn(content.left())),
             int(sn(content.top())),
@@ -1920,14 +1916,14 @@ class FloatingBall(QWidget):
         for index, session in enumerate(sessions[:visible]):
             row, col = divmod(index, cols)
             cell = QRectF(
-                sn(content.left() + col * (cell_w + gap)),
-                sn(content.top() + row * (cell_h + gap)),
+                sn(content.left() + col * (cell_w + gap_x)),
+                sn(content.top() + row * (cell_h + gap_y)),
                 sn(cell_w),
                 sn(cell_h),
             )
             # 脚踩基线：机器人站在格子的下沿，脚不压名牌、头顶也留得出星星
             origin_x = sn(cell.center().x() - sprite / 2)
-            origin_y = sn(max(cell.top() + 1, cell.bottom() - tape_h - sprite - 3))
+            origin_y = sn(max(cell.top(), cell.bottom() - tape_h - sprite - 3))
             # 脚下的投影：有了它机器人才是"站在屋里"，不是贴在背景上
             painter.setPen(Qt.NoPen)
             painter.setBrush(QColor(0, 0, 0, 78))

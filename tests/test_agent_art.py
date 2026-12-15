@@ -48,15 +48,30 @@ def test_preferred_skin_is_weighted_in_pool():
     assert set(pool) == set(art.ROBOT_SKINS)
 
 
-def test_plan_layout_supports_eight_and_preserves_crisp_pixels():
-    # 默认 110%：8 个放不进 2 倍像素，退为 2×2 显示 4 个 + 溢出
-    assert art.plan_layout(8, 112.2, 81.4, 9.9) == (2, 2, 2, 4, False)
+def test_plan_layout_keeps_names_visible_across_supported_scales():
+    # 默认 110%：8 个会话用 2×4 全部显示；宁可让精灵小一档，也不拿名字换尺寸
+    assert art.plan_layout(8, 112.2, 81.4, 9.9) == (2, 4, 1, 8, True)
     # 140%：2×4 全部 8 个，32px 精灵，带名牌
     assert art.plan_layout(8, 142.8, 103.6, 12.6) == (2, 4, 2, 8, True)
     # 200%：48px 精灵
     assert art.plan_layout(8, 204.0, 148.0, 18.0) == (2, 4, 3, 8, True)
-    # 5/6 个在默认尺寸下可走 2×3 全部显示（没有名牌换取 2 倍像素）
-    assert art.plan_layout(6, 112.2, 81.4, 9.9)[:4] == (2, 3, 2, 6)
+    # 5/6 个在默认尺寸下走 2×3 全部显示，并保留名牌
+    assert art.plan_layout(6, 112.2, 81.4, 9.9) == (2, 3, 1, 6, True)
+    # 极小 60%：8 个退为 2×2 显示 4 个 + 溢出，但可见的 4 个仍保留名牌
+    assert art.plan_layout(8, 61.2, 44.4, art.tape_height(0.6)) == (2, 2, 1, 4, True)
+    # 1~8 个会话 × 支持的全部缩放档位，名牌都不能因格子太窄而被藏掉
+    for count in range(1, 9):
+        for scale in (0.6, 0.8, 1.0, 1.1, 1.4, 2.0):
+            width = art.SCREEN.width() * scale
+            height = art.SCREEN.height() * scale
+            tape_h = art.tape_height(scale)
+            rows, cols, unit, visible, show_tape = art.plan_layout(
+                count, width, height, tape_h
+            )
+            assert show_tape is True
+            assert visible >= 1
+            cell_h = (height - (rows - 1) * art.row_gap(rows, height)) / rows
+            assert cell_h >= 16 + tape_h - 3.01
 
 
 def test_agent_card_lists_up_to_eight_sessions(qapp):

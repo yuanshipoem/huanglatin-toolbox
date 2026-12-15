@@ -119,3 +119,49 @@ def test_empty_and_large_paste_sanity(qapp, tmp_path: Path, source: str):
     assert store.items == []
     store.record("hello", "", source)
     assert store.items[0]["source"] == source
+
+
+def _png_bytes(width: int = 4, height: int = 4) -> bytes:
+    from PySide6.QtCore import QBuffer, QIODevice
+    from PySide6.QtGui import QColor, QImage
+
+    image = QImage(width, height, QImage.Format_ARGB32)
+    image.fill(QColor("#f2b632"))
+    buf = QBuffer()
+    buf.open(QIODevice.WriteOnly)
+    assert image.save(buf, "PNG")
+    return bytes(buf.data())
+
+
+def test_image_clipboard_off_by_default_and_skips_when_disabled(qapp, tmp_path: Path):
+    store = _store(tmp_path)
+    data = _png_bytes()
+    assert store.images_enabled is False
+    assert store.record_image(data, 4, 4, "截图") is False
+    assert store.items == []
+    assert "未开启" in (store.last_skip_reason or "")
+
+
+def test_image_clipboard_limit_enabled_persist_and_remove(qapp, tmp_path: Path):
+    path = tmp_path / "clipboard_history.json"
+    store = ClipboardStore(path, images_enabled=True, image_max_kb=512)
+    data = _png_bytes()
+    # 超过 512KB 的图片直接跳过，不落盘。
+    assert store.record_image(b"x" * (512 * 1024 + 1), 1, 1, "截图") is False
+    assert "上限" in (store.last_skip_reason or "")
+
+    assert store.record_image(data, 4, 4, "截图工具") is True
+    assert store.items[0]["kind"] == "image"
+    assert store.items[0]["width"] == 4 and store.items[0]["height"] == 4
+    image_file = store.image_path(store.items[0])
+    assert image_file is not None and image_file.is_file()
+    store.flush()
+
+    reloaded = ClipboardStore(path, images_enabled=True)
+    assert reloaded.items and reloaded.items[0]["kind"] == "image"
+    assert reloaded.image_path(reloaded.items[0]) == image_file
+
+    assert reloaded.remove(0) is True
+    assert reloaded.items == []
+    assert not image_file.exists()
+    assert not path.with_name(path.name + ".bak").exists()
