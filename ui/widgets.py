@@ -10,6 +10,7 @@ from typing import List, Optional, Tuple
 from PySide6.QtCore import (
     QEasingCurve,
     QEvent,
+    QMimeData,
     QPoint,
     QPointF,
     Property,
@@ -26,6 +27,7 @@ from PySide6.QtCore import (
 from PySide6.QtGui import (
     QColor,
     QDesktopServices,
+    QDrag,
     QFont,
     QFontMetrics,
     QGuiApplication,
@@ -38,6 +40,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QAbstractButton,
+    QApplication,
     QComboBox,
     QDialog,
     QFileDialog,
@@ -95,6 +98,11 @@ from .theme import (
     looks_like_image_path,
     tint_for,
 )
+
+
+# 拖拽排序专用的 MIME 类型：只在本窗口内认，拒收外部文本/文件拖放
+CATEGORY_MIME = "application/x-huanglatin-category-id"
+TOOL_MIME = "application/x-huanglatin-tool-id"
 
 
 # 危险色：路径失效、删除等破坏性状态统一用它
@@ -210,19 +218,30 @@ class CategoryButton(_MotionMixin, QFrame):
 
     clicked = Signal(str)
     contextRequested = Signal(str, QPoint)
+    reorderRequested = Signal(str, str, bool)
 
-    def __init__(self, category: Category, parent: Optional[QWidget] = None):
+    def __init__(
+        self,
+        category: Category,
+        parent: Optional[QWidget] = None,
+        custom_mode: bool = False,
+    ):
         super().__init__(parent)
         self.category = category
+        self.custom_mode = custom_mode
         self.selected = False
         self.hovered = False
         self._focused = False
+        self._press_pos: Optional[QPoint] = None
+        self._drop_hover = False
+        self._drop_after = True
         self._setup_motion()
         self.setFixedHeight(42)
         self.setCursor(Qt.PointingHandCursor)
         self.setFocusPolicy(Qt.StrongFocus)
         self.setAccessibleName(f"分类：{category.name}")
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.setAcceptDrops(custom_mode)
         self.setContextMenuPolicy(Qt.CustomContextMenu)
         self.customContextMenuRequested.connect(
             lambda pos: self.contextRequested.emit(self.category.id, pos)
@@ -249,7 +268,95 @@ class CategoryButton(_MotionMixin, QFrame):
 
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.LeftButton:
-            self.clicked.emit(self.category.id)
+            if not self.custom_mode:
+                self.clicked.emit(self.category.id)
+                event.accept()
+                return
+            self._press_pos = event.position().toPoint()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if (
+            self.custom_mode
+            and self._press_pos is not None
+            and event.buttons() & Qt.LeftButton
+            and (event.position().toPoint() - self._press_pos).manhattanLength()
+            >= QApplication.startDragDistance()
+        ):
+            self._start_drag()
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.LeftButton and self._press_pos is not None:
+            pos = event.position().toPoint()
+            self._press_pos = None
+            if self.rect().contains(pos):
+                self.clicked.emit(self.category.id)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def _start_drag(self) -> None:
+        self._press_pos = None
+        mime = QMimeData()
+        mime.setData(CATEGORY_MIME, self.category.id.encode("utf-8"))
+        drag = QDrag(self)
+        drag.setMimeData(mime)
+        pixmap = self.grab()
+        drag.setPixmap(pixmap.scaledToWidth(160, Qt.SmoothTransformation))
+        drag.setHotSpot(QPoint(18, 18))
+        drag.exec(Qt.MoveAction)
+
+    def _drag_source(self, event) -> Optional[str]:
+        if not self.custom_mode:
+            return None
+        mime = event.mimeData()
+        if not mime.hasFormat(CATEGORY_MIME):
+            return None
+        try:
+            source = bytes(mime.data(CATEGORY_MIME)).decode("utf-8")
+        except (UnicodeDecodeError, TypeError):
+            return None
+        return None if source == self.category.id else source
+
+    def _set_drop_hint(self, after: Optional[bool]) -> None:
+        if after is None:
+            self._drop_hover = False
+        else:
+            self._drop_hover = True
+            self._drop_after = after
+        self.update()
+
+    def dragEnterEvent(self, event) -> None:  # noqa: N802
+        if self._drag_source(event) is not None:
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event) -> None:  # noqa: N802
+        if self._drag_source(event) is not None:
+            point = event.position().toPoint()
+            self._set_drop_hint(point.y() >= self.height() // 2)
+            event.acceptProposedAction()
+        else:
+            self._set_drop_hint(None)
+            event.ignore()
+
+    def dragLeaveEvent(self, event) -> None:  # noqa: N802
+        self._set_drop_hint(None)
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event) -> None:  # noqa: N802
+        source = self._drag_source(event)
+        after = self._drop_after
+        self._set_drop_hint(None)
+        if source is None:
+            event.ignore()
+            return
+        self.reorderRequested.emit(source, self.category.id, after)
+        event.acceptProposedAction()
 
     def focusInEvent(self, event) -> None:  # noqa: N802
         self._focused = True
@@ -325,6 +432,10 @@ class CategoryButton(_MotionMixin, QFrame):
             painter.setBrush(Qt.NoBrush)
             painter.setPen(QPen(focus, 2))
             painter.drawRoundedRect(rect.adjusted(1, 1, -1, -1), 7, 7)
+        if self._drop_hover:
+            painter.setPen(QPen(QColor(p.accent), 2))
+            y = self.height() - 1 if self._drop_after else 1
+            painter.drawLine(14, y, self.width() - 14, y)
         painter.end()
 
 
@@ -696,6 +807,8 @@ class ToolCard(QFrame):
     revealRequested = Signal(str)
     moveRequested = Signal(str, int)
     relocateRequested = Signal(str)
+    favoriteRequested = Signal(str)
+    reorderRequested = Signal(str, str, bool)
 
     CARD_WIDTH = 226
     CARD_HEIGHT = 158
@@ -715,12 +828,16 @@ class ToolCard(QFrame):
         self.kb_selected = False
         self._focused = False
         self._badge_hover = False
+        self._press_pos: Optional[QPoint] = None
+        self._drop_hover = False
+        self._drop_after = True
         self.extra_icon: Optional[QIcon] = None
         self.usage: Optional[dict] = None
         self.setFixedSize(self.CARD_WIDTH, self.CARD_HEIGHT)
         self.setCursor(Qt.PointingHandCursor)
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.StrongFocus)
+        self.setAcceptDrops(custom_mode)
         self.setAccessibleName(f"{tool.name}，{tool.description or '未填写描述'}")
         self.setContextMenuPolicy(Qt.CustomContextMenu)
         self.customContextMenuRequested.connect(self._show_context_menu)
@@ -814,6 +931,15 @@ class ToolCard(QFrame):
         if hover != self._badge_hover:
             self._badge_hover = hover
             self.update()
+        if (
+            self.custom_mode
+            and self._press_pos is not None
+            and event.buttons() & Qt.LeftButton
+            and (event.position().toPoint() - self._press_pos).manhattanLength()
+            >= QApplication.startDragDistance()
+        ):
+            self._start_drag()
+            return
         super().mouseMoveEvent(event)
 
     def mouseDoubleClickEvent(self, event) -> None:
@@ -833,7 +959,75 @@ class ToolCard(QFrame):
             self.editRequested.emit(self.tool.id)
             event.accept()
             return
+        if event.button() == Qt.LeftButton and self.custom_mode:
+            self._press_pos = event.position().toPoint()
         super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.LeftButton:
+            self._press_pos = None
+        super().mouseReleaseEvent(event)
+
+    def _start_drag(self) -> None:
+        self._press_pos = None
+        _hide_card_tip()
+        mime = QMimeData()
+        mime.setData(TOOL_MIME, self.tool.id.encode("utf-8"))
+        drag = QDrag(self)
+        drag.setMimeData(mime)
+        pixmap = self.grab()
+        drag.setPixmap(pixmap.scaledToWidth(180, Qt.SmoothTransformation))
+        drag.setHotSpot(QPoint(20, 20))
+        drag.exec(Qt.MoveAction)
+
+    def _drag_source(self, event) -> Optional[str]:
+        if not self.custom_mode:
+            return None
+        mime = event.mimeData()
+        if not mime.hasFormat(TOOL_MIME):
+            return None
+        try:
+            source = bytes(mime.data(TOOL_MIME)).decode("utf-8")
+        except (UnicodeDecodeError, TypeError):
+            return None
+        return None if source == self.tool.id else source
+
+    def _set_drop_hint(self, after: Optional[bool]) -> None:
+        if after is None:
+            self._drop_hover = False
+        else:
+            self._drop_hover = True
+            self._drop_after = after
+        self.update()
+
+    def dragEnterEvent(self, event) -> None:  # noqa: N802
+        if self._drag_source(event) is not None:
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event) -> None:  # noqa: N802
+        if self._drag_source(event) is not None:
+            point = event.position().toPoint()
+            self._set_drop_hint(point.x() >= self.width() // 2)
+            event.acceptProposedAction()
+        else:
+            self._set_drop_hint(None)
+            event.ignore()
+
+    def dragLeaveEvent(self, event) -> None:  # noqa: N802
+        self._set_drop_hint(None)
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event) -> None:  # noqa: N802
+        source = self._drag_source(event)
+        after = self._drop_after
+        self._set_drop_hint(None)
+        if source is None:
+            event.ignore()
+            return
+        self.reorderRequested.emit(source, self.tool.id, after)
+        event.acceptProposedAction()
 
     def focusInEvent(self, event) -> None:  # noqa: N802
         self._focused = True
@@ -863,8 +1057,16 @@ class ToolCard(QFrame):
         p = Theme.palette()
         menu = QMenu(self)
         menu.setStyleSheet(menu_style())
+        fav_text = "取消收藏置顶" if self.tool.favorite else "收藏置顶"
+        fav_icon = glyph_icon("star", 15, p.accent if self.tool.favorite else p.text)
+
+        def add_favorite() -> None:
+            menu.addAction(fav_icon, fav_text, lambda: self.favoriteRequested.emit(self.tool.id))
+
         if not self.custom_mode and not self.tool.is_ready:
             # 普通模式下待绑定的卡片：不给任何修改入口
+            add_favorite()
+            menu.addSeparator()
             hint = menu.addAction(glyph_icon("lock", 15, p.text_tertiary), "待绑定 · 自定义模式中可设置")
             hint.setEnabled(False)
             menu.exec(self.mapToGlobal(position))
@@ -882,6 +1084,8 @@ class ToolCard(QFrame):
             menu.addAction(glyph_icon("launch", 15, p.text), "启动工具", lambda: self.launched.emit(self.tool.id))
             if self.tool.path:
                 menu.addAction(glyph_icon("folder", 15, p.text), "打开所在文件夹", lambda: self.revealRequested.emit(self.tool.id))
+        menu.addSeparator()
+        add_favorite()
         if self.custom_mode:
             menu.addSeparator()
             menu.addAction(glyph_icon("up", 15, p.text), "上移", lambda: self.moveRequested.emit(self.tool.id, -1))
@@ -930,7 +1134,12 @@ class ToolCard(QFrame):
         name_font.setBold(True)
         painter.setFont(name_font)
         painter.setPen(QColor(p.text))
-        painter.drawText(18, 94, self.tool.name)
+        name_x = 18
+        if self.tool.favorite:
+            star = glyph_icon("star", 14, p.accent)
+            painter.drawPixmap(18, 81, 14, 14, icon_pixmap(star, 14))
+            name_x = 36
+        painter.drawText(name_x, 94, self.tool.name)
 
         # 描述
         desc_font = QFont()
@@ -985,6 +1194,10 @@ class ToolCard(QFrame):
             painter.drawPixmap(
                 badge.center().x() - 7, badge.center().y() - 7, 14, 14, icon_pixmap(edit, 14)
             )
+        if self._drop_hover:
+            painter.setPen(QPen(QColor(p.accent), 3))
+            x = 3 if not self._drop_after else self.width() - 4
+            painter.drawLine(x, 12, x, self.height() - 12)
         painter.end()
 
 

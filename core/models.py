@@ -56,6 +56,7 @@ class Tool:
     category_id: str = ""
     version: str = ""      # 版本号，卡片悬浮框展示
     detail: str = ""       # 详细介绍，卡片悬浮框展示（可多行）
+    favorite: bool = False  # 收藏置顶：显示时排在同分类其它工具之前
 
     @property
     def is_ready(self) -> bool:
@@ -81,6 +82,7 @@ class Tool:
             category_id=category_id,
             version=str(data.get("version") or ""),
             detail=str(data.get("detail") or ""),
+            favorite=bool(data.get("favorite", False)),
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -94,6 +96,7 @@ class Tool:
             "placeholder": self.placeholder,
             "version": self.version,
             "detail": self.detail,
+            "favorite": self.favorite,
         }
 
 
@@ -442,6 +445,20 @@ class Catalog:
             return True
         return False
 
+    def move_category_to(self, category_id: str, target_id: str, after: bool = False) -> bool:
+        """拖拽排序：把分类插到目标分类前 / 后。"""
+        if category_id == target_id:
+            return False
+        source = self.category(category_id)
+        target = self.category(target_id)
+        if source is None or target is None:
+            return False
+        self.categories.remove(source)
+        target_index = self.categories.index(target)
+        self.categories.insert(target_index + (1 if after else 0), source)
+        self.save()
+        return True
+
     # ---------- 工具增删改 ----------
 
     def add_tool(self, category_id: str, tool: Tool) -> None:
@@ -482,5 +499,22 @@ class Catalog:
         if target < 0 or target >= len(category.tools):
             return False
         category.tools[index], category.tools[target] = category.tools[target], category.tools[index]
+        self.save()
+        return True
+
+    def move_tool_to(self, tool_id: str, target_id: str, after: bool = False) -> bool:
+        """拖拽排序：把工具插到同分类目标工具前 / 后。"""
+        if tool_id == target_id:
+            return False
+        found = self.find_tool(tool_id)
+        if found is None:
+            return False
+        category, tool = found
+        target = next((item for item in category.tools if item.id == target_id), None)
+        if target is None:
+            return False
+        category.tools.remove(tool)
+        target_index = category.tools.index(target)
+        category.tools.insert(target_index + (1 if after else 0), tool)
         self.save()
         return True

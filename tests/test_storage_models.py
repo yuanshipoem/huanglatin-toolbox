@@ -86,6 +86,46 @@ def test_catalog_uses_user_manifest_and_keeps_ui_in_state(tmp_path: Path):
     assert Catalog(default, user, tmp_path / "state.json").ui["theme_mode"] == "dark"
 
 
+def test_tool_favorite_roundtrip_and_reorder_persistence(tmp_path: Path):
+    default = tmp_path / "tools.json"
+    atomic_write_json(default, {"version": 1, "categories": [{"id": "d", "name": "默认", "tools": []}]})
+    user = tmp_path / "user_tools.json"
+    atomic_write_json(
+        user,
+        {
+            "version": 1,
+            "categories": [
+                {"id": "c1", "name": "分类一", "tools": [
+                    {"id": "t1", "name": "A"},
+                    {"id": "t2", "name": "B"},
+                    {"id": "t3", "name": "C"},
+                ]},
+                {"id": "c2", "name": "分类二", "tools": [
+                    {"id": "t4", "name": "D"},
+                ]},
+            ],
+        },
+    )
+    catalog = Catalog(default, user, tmp_path / "state.json")
+
+    catalog.update_tool("t2", favorite=True)
+    reloaded = Catalog(default, user, tmp_path / "state.json")
+    assert reloaded.find_tool("t2")[1].favorite is True
+    assert reloaded.find_tool("t1")[1].favorite is False
+
+    assert reloaded.move_tool_to("t3", "t1", False) is True
+    assert [t.id for t in reloaded.category("c1").tools] == ["t3", "t1", "t2"]
+    assert reloaded.move_tool_to("t3", "t2", True) is True
+    assert [t.id for t in reloaded.category("c1").tools] == ["t1", "t2", "t3"]
+    assert reloaded.move_tool_to("t1", "t4", False) is False
+    assert reloaded.move_tool_to("t1", "t1", True) is False
+
+    assert reloaded.move_category_to("c2", "c1", False) is True
+    assert [c.id for c in reloaded.categories] == ["c2", "c1"]
+    assert reloaded.move_category_to("c1", "c2", True) is True
+    assert [c.id for c in reloaded.categories] == ["c2", "c1"]
+
+
 def test_tool_path_state_and_state_store_bad_file(tmp_path: Path):
     existing = tmp_path / "a.exe"
     existing.write_text("x", encoding="utf-8")

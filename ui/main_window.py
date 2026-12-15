@@ -134,6 +134,13 @@ def _interval_setting(value) -> int:
     return minutes if minutes in (15, 30, 60) else 30
 
 
+def favorite_first(entries: list) -> list:
+    """普通模式下收藏的工具排在同分类其它工具之前；收藏项之间保持原相对顺序。"""
+    favorites = [pair for pair in entries if pair[1].favorite]
+    rest = [pair for pair in entries if not pair[1].favorite]
+    return favorites + rest
+
+
 def fit_window_geometry(rect: QRect, available: QRect, min_w: int, min_h: int) -> QRect:
     """把窗口矩形夹进某块屏幕；完全在屏外时回到屏幕中央。
 
@@ -1670,9 +1677,10 @@ class MainWindow(QWidget):
         self.category_buttons.clear()
 
         for category in self.catalog.categories:
-            button = CategoryButton(category)
+            button = CategoryButton(category, custom_mode=self._custom_mode)
             button.clicked.connect(self._show_category)
             button.contextRequested.connect(self._show_category_menu)
+            button.reorderRequested.connect(self._on_reorder_category)
             self.category_layout.insertWidget(self.category_layout.count() - 1, button)
             self.category_buttons[category.id] = button
 
@@ -1707,8 +1715,11 @@ class MainWindow(QWidget):
         self.header_subtitle.setText(category.description)
         self.count_label.setText(f"{len(category.tools)} 个工具")
         self.empty_label.setText("这里还没有工具。把 .exe、快捷方式或文件夹拖进窗口，或按 Ctrl+Shift+E 添加。")
+        entries = [(category, tool) for tool in category.tools]
+        if not self._custom_mode:
+            entries = favorite_first(entries)
         self._render_cards(
-            [(category, tool) for tool in category.tools],
+            entries,
             show_add_card=self._custom_mode,
             animate=changed,
         )
@@ -1827,6 +1838,8 @@ class MainWindow(QWidget):
         self.hardware_nav.set_selected(False)
         self._update_selection_styles()
         results = self.catalog.search(text)
+        if not self._custom_mode:
+            results = favorite_first(results)
         self._search_results = list(results)
         self._search_index = 0
         self._sync_window_title()
@@ -1920,6 +1933,8 @@ class MainWindow(QWidget):
         card.revealRequested.connect(self._on_reveal)
         card.relocateRequested.connect(self._relocate_tool)
         card.moveRequested.connect(self._on_move_tool)
+        card.favoriteRequested.connect(self._on_toggle_favorite)
+        card.reorderRequested.connect(self._on_reorder_tool)
         return card
 
     @staticmethod
@@ -2071,6 +2086,12 @@ class MainWindow(QWidget):
             self._rebuild_sidebar()
             self._render_current_view()
 
+    def _on_reorder_category(self, category_id: str, target_id: str, after: bool) -> None:
+        if self.catalog.move_category_to(category_id, target_id, after):
+            self._rebuild_sidebar()
+            self._render_current_view()
+            self.toast.show_message("分类顺序已更新", True)
+
     def _on_remove_category(self, category_id: str) -> None:
         category = self.catalog.category(category_id)
         if category is None:
@@ -2205,6 +2226,21 @@ class MainWindow(QWidget):
     def _on_move_tool(self, tool_id: str, delta: int) -> None:
         if self.catalog.move_tool(tool_id, delta):
             self._render_current_view()
+
+    def _on_reorder_tool(self, tool_id: str, target_id: str, after: bool) -> None:
+        if self.catalog.move_tool_to(tool_id, target_id, after):
+            self._render_current_view()
+            self.toast.show_message("工具顺序已更新", True)
+
+    def _on_toggle_favorite(self, tool_id: str) -> None:
+        found = self.catalog.find_tool(tool_id)
+        if found is None:
+            return
+        _category, tool = found
+        tool.favorite = not tool.favorite
+        self.catalog.save()
+        self._render_current_view()
+        self.toast.show_message("已收藏置顶" if tool.favorite else "已取消收藏置顶", True)
 
     def _on_remove(self, tool_id: str) -> None:
         if not self._custom_mode:
