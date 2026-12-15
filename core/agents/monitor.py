@@ -58,7 +58,8 @@ class AgentMonitor:
                 workbuddy_root / "projects" if workbuddy_root else None,
                 db_path=workbuddy_root / "workbuddy.db" if workbuddy_root else None,
             ),
-            HarnessSource(harness_root),
+            # 源级上限与聚合上限保持一致：旧默认值 3 会把第 4 个有效会话直接截掉
+            HarnessSource(harness_root, limit=limit),
         ]
         self._done_until: Dict[str, float] = {}
         self._done_at: Dict[str, float] = {}

@@ -327,7 +327,7 @@ def _stale(gap: float, at: float, finished: bool = False) -> Tuple[AgentState, s
 class HarnessSource:
     provider = Provider.HARNESS
 
-    def __init__(self, dsh_dir: Optional[Path] = None, limit: int = 3):
+    def __init__(self, dsh_dir: Optional[Path] = None, limit: int = 8):
         self.root = Path(dsh_dir or (Path.home() / ".dsh"))
         self.sessions_dir = self.root / "sessions"
         self.proj_dir = self.root / "storages" / "session_projcache" / "sessions"

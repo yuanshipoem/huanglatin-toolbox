@@ -87,7 +87,7 @@ jobs:
         run: |
           $version = python -c "import sys; sys.path.insert(0, '.'); from core.models import APP_VERSION; print(APP_VERSION)"
           $url = "https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/HuangLatinToolbox-Setup-$version.exe"
-          python tools/make_update_manifest.py --version $version --url $url --notes "黄拉丁工具箱 $version" --output dist/update.json
+          python tools/make_update_manifest.py --version $version --url $url --notes-file docs/release-notes.md --output dist/update.json
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
@@ -104,8 +104,8 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
+          body_path: docs/release-notes.md
           files: |
             dist/HuangLatinToolbox-Setup-*.exe
             dist/SHA256SUMS.txt
             dist/update.json
-          generate_release_notes: true

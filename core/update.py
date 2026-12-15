@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Optional
@@ -41,6 +42,13 @@ class UpdateInfo:
     url: str = ""
     notes: str = ""
     message: str = ""
+    download_url: str = ""
+    download_name: str = ""
+
+    @property
+    def has_installer(self) -> bool:
+        """是否拿到了可自动下载的安装包直链。"""
+        return bool(self.status == "available" and self.download_url)
 
     @property
     def has_update(self) -> bool:
@@ -105,6 +113,76 @@ def _validate_https(value: str, label: str) -> str:
     return value
 
 
+def _safe_installer_name(value: str, fallback: str) -> str:
+    name = urllib.parse.unquote(str(value or "")).replace("\\", "/").split("/")[-1]
+    name = re.sub(r"[^A-Za-z0-9._ -]+", "_", name).strip(" ._")
+    if not name.lower().endswith((".exe", ".msi")):
+        return fallback
+    return name
+
+
+def _name_from_url(url: str, fallback: str) -> str:
+    try:
+        path = urllib.parse.urlparse(url).path
+    except ValueError:
+        return fallback
+    return _safe_installer_name(path, fallback)
+
+
+def _installer_asset(payload: Mapping[str, Any]) -> Optional[tuple[str, str]]:
+    """从 GitHub Release 的 assets 里挑 Windows 安装包直链。"""
+    for key in ("assets", "release_assets"):
+        assets = payload.get(key)
+        if not isinstance(assets, list):
+            continue
+        candidates: list[tuple[str, str]] = []
+        for asset in assets:
+            if not isinstance(asset, dict):
+                continue
+            raw_url = asset.get("browser_download_url") or asset.get("download_url")
+            name = str(asset.get("name") or "")
+            try:
+                url = _validate_https(str(raw_url or ""), "下载地址")
+            except ValueError:
+                continue
+            if not name.lower().endswith((".exe", ".msi")):
+                continue
+            candidates.append((name, url))
+        if candidates:
+            preferred = [
+                item
+                for item in candidates
+                if "setup" in item[0].lower() or "installer" in item[0].lower()
+            ]
+            return (preferred or candidates)[0]
+    return None
+
+
+def _installer_link(payload: Mapping[str, Any], page_url: str, latest: str) -> tuple[str, str]:
+    """返回 (安装包直链, 文件名)；没有直链时返回空字符串，界面再回退到发布页。"""
+    fallback_name = f"HuangLatinToolbox-Setup-{latest}.exe"
+    explicit = payload.get("download_url")
+    if explicit is None:
+        explicit = payload.get("installer_url")
+    if explicit:
+        url = _validate_https(str(explicit), "下载地址")
+        raw_name = payload.get("download_name") or payload.get("installer_name") or ""
+        return url, _safe_installer_name(str(raw_name), _name_from_url(url, fallback_name))
+
+    asset = _installer_asset(payload)
+    if asset is not None:
+        name, url = asset
+        return url, _safe_installer_name(name, _name_from_url(url, fallback_name))
+
+    # 简单清单把 url 直接写成安装包地址；GitHub 响应没有直链时回退到发布页。
+    if "tag_name" not in payload and payload.get("assets") is None:
+        return page_url, _name_from_url(page_url, fallback_name)
+    path = urllib.parse.urlparse(page_url).path.lower()
+    if path.endswith((".exe", ".msi")):
+        return page_url, _name_from_url(page_url, fallback_name)
+    return "", fallback_name
+
+
 def parse_manifest(payload: Any, current_version: str) -> UpdateInfo:
     """解析简单清单或 GitHub Releases latest，返回与当前版本比较的结果。"""
     if not isinstance(payload, dict):
@@ -123,10 +201,15 @@ def parse_manifest(payload: Any, current_version: str) -> UpdateInfo:
     current = str(current_version).strip()
     parse_version(current)
 
-    raw_url = payload.get("url")
+    raw_url = None
+    if payload.get("tag_name") is not None:
+        raw_url = payload.get("html_url")
+    if raw_url is None:
+        raw_url = payload.get("url")
     if raw_url is None:
         raw_url = payload.get("html_url")
-    download_url = _validate_https(str(raw_url or ""), "下载地址")
+    page_url = _validate_https(str(raw_url or ""), "下载地址")
+    download_url, download_name = _installer_link(payload, page_url, latest)
 
     raw_notes = payload.get("notes")
     if raw_notes is None:
@@ -138,17 +221,21 @@ def parse_manifest(payload: Any, current_version: str) -> UpdateInfo:
             status="available",
             current=current,
             latest=latest,
-            url=download_url,
+            url=page_url,
             notes=notes,
             message=f"发现新版本 {latest}",
+            download_url=download_url,
+            download_name=download_name,
         )
     return UpdateInfo(
         status="latest",
         current=current,
         latest=latest,
-        url=download_url,
+        url=page_url,
         notes=notes,
         message="已是最新版本",
+        download_url=download_url,
+        download_name=download_name,
     )
 
 

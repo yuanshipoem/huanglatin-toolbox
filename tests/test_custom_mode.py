@@ -15,6 +15,19 @@ def test_tool_card_edit_badge_is_inside_card(qapp):
     assert card.rect().contains(card._edit_badge_rect())
 
 
+def test_tool_card_hover_animation_keeps_shadow_static(qapp):
+    """悬停只重绘自绘部分；逐帧改阴影会迫使整个网格重绘，曾导致明显掉帧。"""
+    category = Category(id="c1", name="测试分类")
+    tool = Tool(id="t1", name="测试工具", path="C:/x.exe")
+    card = ToolCard(tool, category)
+    effect = card.graphicsEffect()
+    before = (effect.blurRadius(), effect.offset(), effect.color().getRgb())
+    card._apply_lift(1.0)
+    after = (effect.blurRadius(), effect.offset(), effect.color().getRgb())
+    assert before == after
+    assert card._hover_p == 1.0
+
+
 def test_tool_and_category_dialogs_require_names(qapp, monkeypatch):
     warnings = []
     monkeypatch.setattr(

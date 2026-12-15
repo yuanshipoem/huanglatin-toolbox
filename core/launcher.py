@@ -13,8 +13,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QFileInfo
-from PySide6.QtGui import QIcon
+from PySide6.QtCore import QFileInfo, QRect
+from PySide6.QtGui import QIcon, QImage, QPixmap
 from PySide6.QtWidgets import QFileIconProvider
 
 from .models import Tool
@@ -41,23 +41,80 @@ def is_launchable(path: str | Path) -> bool:
     return target.is_dir() or target.suffix.lower() in LAUNCHABLE_SUFFIXES
 
 
+def resolve_launch_path(path: str | Path | None) -> str:
+    """把快捷方式解析成它指向的真实程序；解析失败时原样返回。
+
+    只处理 .lnk：导入/编辑工具时调用它，卡片和启动器就能直接绑定到
+    真实的 exe，而不是停在快捷方式外壳上。
+    """
+    if not path:
+        return ""
+    source = Path(path)
+    if source.suffix.lower() == ".lnk" and source.exists():
+        resolved = QFileInfo(str(source)).symLinkTarget()
+        if resolved and Path(resolved).exists():
+            return str(Path(resolved))
+    return str(source)
+
+
+def _trimmed_icon(icon: QIcon) -> QIcon:
+    """裁掉图标四周的透明留白，避免小图标在 52px 卡片里显得过小。"""
+    if icon.isNull():
+        return QIcon()
+    pixmap = icon.pixmap(256, 256)
+    if pixmap.isNull():
+        return icon
+    image = pixmap.toImage().convertToFormat(QImage.Format_ARGB32)
+    width, height = image.width(), image.height()
+    if width <= 0 or height <= 0:
+        return icon
+    left, top, right, bottom = width, height, -1, -1
+    # ARGB32 每像素 4 字节，alpha 在最高字节；直接扫字节比逐像素构造 QColor 快很多。
+    bits = image.constBits()
+    stride = image.bytesPerLine()
+    for y in range(height):
+        row = y * stride
+        for x in range(width):
+            if bits[row + x * 4 + 3] > 16:
+                if x < left:
+                    left = x
+                if x > right:
+                    right = x
+                if y < top:
+                    top = y
+                if y > bottom:
+                    bottom = y
+    if right < left or bottom < top:
+        return icon
+    if left == 0 and top == 0 and right == width - 1 and bottom == height - 1:
+        return icon
+    pad = max(1, int(max(width, height) * 0.02))
+    rect = QRect(
+        max(0, left - pad),
+        max(0, top - pad),
+        min(width, right + 1 + pad) - max(0, left - pad),
+        min(height, bottom + 1 + pad) - max(0, top - pad),
+    )
+    cropped = image.copy(rect)
+    if cropped.isNull():
+        return icon
+    return QIcon(QPixmap.fromImage(cropped))
+
+
 def icon_for_path(path: str | None) -> QIcon:
     """提取文件在系统资源管理器中的图标。
 
     Windows 快捷方式（.lnk）交给 QFileIconProvider 时，Qt 往往只拿到
     32px 级的小图，放到 52px 卡片上会明显发糊；先解析快捷方式目标，
     再从真实 exe/文件取图标，就能拿到 256px 的高清图标。
+    部分程序（如 CZUR）导出的图标带大块透明留白，这里顺便裁掉。
     """
     if not path or not Path(path).exists():
         return QIcon()
-    source = Path(path)
-    if source.suffix.lower() == ".lnk":
-        resolved = QFileInfo(str(source)).symLinkTarget()
-        if resolved and Path(resolved).exists():
-            source = Path(resolved)
+    source = Path(resolve_launch_path(path))
     provider = QFileIconProvider()
     icon = provider.icon(QFileInfo(str(source)))
-    return icon if not icon.isNull() else QIcon()
+    return _trimmed_icon(icon) if not icon.isNull() else QIcon()
 
 
 def _open_with_shell(program: Path) -> tuple[bool, str, int]:
@@ -94,7 +151,7 @@ def launch_tool(tool: Tool) -> tuple[bool, str, int]:
     """
     if not tool.path:
         return False, "该工具尚未绑定程序，双击卡片即可选择可执行文件", 0
-    program = Path(tool.path)
+    program = Path(resolve_launch_path(tool.path))
     if not program.exists():
         return False, f"找不到程序：{program}", 0
 

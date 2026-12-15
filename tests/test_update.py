@@ -165,6 +165,40 @@ def test_build_release_dry_run(capsys):
     assert "dry-run 通过" in output
 
 
+def test_parse_manifest_exposes_installer_download():
+    info = parse_manifest(
+        {
+            "version": "1.5.0",
+            "url": "https://example.com/Setup-1.5.0.exe",
+            "notes": "修复",
+        },
+        "1.4.1",
+    )
+    assert info.download_url == "https://example.com/Setup-1.5.0.exe"
+    assert info.download_name == "Setup-1.5.0.exe"
+    assert info.has_installer
+
+    github = parse_manifest(
+        {
+            "tag_name": "v1.5.0",
+            "url": "https://api.github.com/repos/a/b/releases/1",
+            "html_url": "https://github.com/a/b/releases/tag/v1.5.0",
+            "assets": [
+                {"name": "notes.zip", "browser_download_url": "https://example.com/notes.zip"},
+                {
+                    "name": "HuangLatinToolbox-Setup-1.5.0.exe",
+                    "browser_download_url": "https://example.com/HuangLatinToolbox-Setup-1.5.0.exe",
+                },
+            ],
+        },
+        "1.4.1",
+    )
+    assert github.status == "available"
+    assert github.url == "https://github.com/a/b/releases/tag/v1.5.0"
+    assert github.download_url == "https://example.com/HuangLatinToolbox-Setup-1.5.0.exe"
+    assert github.download_name == "HuangLatinToolbox-Setup-1.5.0.exe"
+
+
 def test_about_dialog_shows_update_available(qapp):
     from ui.settings_dialogs import AboutDialog
     from ui.theme import Theme
@@ -183,6 +217,53 @@ def test_about_dialog_shows_update_available(qapp):
     )
     assert dialog.update_button.text() == "打开发布页"
     assert dialog._update_download_url == "https://example.com/releases/1.5.0"
+    assert "1.5.0" in dialog.update_status.toolTip()
+    dialog.done(0)
+
+
+def test_update_service_timeout_reports_once(qapp):
+    from ui.update_service import UpdateService
+
+    service = UpdateService()
+    seen = []
+    service.checked.connect(seen.append)
+
+    class FakeReply:
+        def abort(self):
+            service._on_finished()
+
+        def deleteLater(self):
+            pass
+
+    service._reply = FakeReply()
+    service._on_timeout()
+    assert len(seen) == 1
+    assert seen[0].status == "error"
+    assert "超时" in seen[0].message
+    assert service.busy is False
+
+
+def test_about_dialog_offers_installer_download(qapp):
+    from ui.settings_dialogs import AboutDialog
+    from ui.theme import Theme
+
+    Theme.apply_settings({})
+    dialog = AboutDialog("黄拉丁工具箱", "TOOLS & RESEARCH", 6, 14)
+    dialog._apply_update_info(
+        UpdateInfo(
+            status="available",
+            current="1.4.1",
+            latest="1.5.0",
+            url="https://github.com/a/b/releases/tag/v1.5.0",
+            notes="新版本说明",
+            message="发现新版本 1.5.0",
+            download_url="https://example.com/HuangLatinToolbox-Setup-1.5.0.exe",
+            download_name="HuangLatinToolbox-Setup-1.5.0.exe",
+        )
+    )
+    assert dialog.update_button.text() == "下载并安装"
+    assert dialog._update_installer_url == "https://example.com/HuangLatinToolbox-Setup-1.5.0.exe"
+    assert dialog._update_download_url == "https://github.com/a/b/releases/tag/v1.5.0"
     assert "1.5.0" in dialog.update_status.toolTip()
     dialog.done(0)
 

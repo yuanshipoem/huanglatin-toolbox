@@ -7,10 +7,13 @@ widgets 里的基础控件，而基础控件不依赖它们，因此放在独立
 
 from __future__ import annotations
 
-import json
+import os
+import sys
+import tempfile
+from pathlib import Path
 from typing import Optional, Tuple
 
-from PySide6.QtCore import Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QIODevice, QSaveFile, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QFont
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 from PySide6.QtWidgets import (
@@ -39,11 +42,11 @@ from core.clipboard import (
 )
 from core.models import APP_VERSION
 from core.paths import crash_log_path
-from core.update import MAX_MANIFEST_BYTES, parse_manifest, resolve_update_url
 
 from . import agent_art as art
 from .agent_art import DEFAULT_SCALE, DEFAULT_SKIN
 from .theme import Theme, app_icon, glyph_icon, icon_pixmap
+from .update_service import UpdateService
 from .widgets import (
     SegmentBar,
     ToggleSwitch,
@@ -1551,15 +1554,38 @@ class AboutDialog(_DialogBase):
     Windows 会把子对话框原生标题栏的 × 画成灰色不可点状态，正是「X 按不动」的根因。
     """
 
-    def __init__(self, app_name: str, subtitle: str, category_count: int, tool_count: int, parent=None):
+    update_started = Signal()
+
+    def __init__(
+        self,
+        app_name: str,
+        subtitle: str,
+        category_count: int,
+        tool_count: int,
+        parent=None,
+        update_service: Optional[UpdateService] = None,
+        initial_update=None,
+    ):
         super().__init__(f"关于 {app_name}", f"本地运行 · 数据全程留在本机", parent, width=560)
         p = Theme.palette()
-        self._update_manager = QNetworkAccessManager(self)
-        self._update_reply = None
+        self._update_service = update_service or UpdateService(self)
+        self._update_service.checked.connect(self._on_update_service_checked)
+        self._update_connected = True
+        self._manual_update_check = False
+        self._update_info = None
         self._update_download_url = ""
-        self._update_timer = QTimer(self)
-        self._update_timer.setSingleShot(True)
-        self._update_timer.timeout.connect(self._on_update_timeout)
+        self._update_installer_url = ""
+        self._download_name = ""
+        self._downloaded_path = ""
+        self._update_manager = QNetworkAccessManager(self)
+        self._download_reply = None
+        self._download_file = None
+        self._download_path = None
+        self._download_failed = False
+        self._download_timer = QTimer(self)
+        self._download_timer.setSingleShot(True)
+        self._download_timer.setInterval(120000)
+        self._download_timer.timeout.connect(self._on_download_timeout)
         self.update_status = QLabel("")
         self.update_button = QPushButton("检查更新")
 
@@ -1726,6 +1752,10 @@ class AboutDialog(_DialogBase):
         close_button.clicked.connect(self.accept)
         self.footer.addWidget(close_button)
 
+        cached = initial_update if initial_update is not None else self._update_service.info
+        if cached is not None:
+            self._apply_update_info(cached)
+
     # ---------- 更新检查（异步、手动触发） ----------
 
     def _set_update_status(self, text: str, *, accent: bool = False, tip: str = "") -> None:
@@ -1739,108 +1769,231 @@ class AboutDialog(_DialogBase):
         self.update_status.setAccessibleDescription(tip or text)
 
     def _on_update_clicked(self) -> None:
-        if self._update_download_url:
-            QDesktopServices.openUrl(QUrl(self._update_download_url))
+        if self._download_reply is not None:
             return
+        if self._downloaded_path and Path(self._downloaded_path).exists():
+            self._open_installer(self._downloaded_path)
+            return
+        if self._update_info is not None and self._update_info.status == "available":
+            if self._update_installer_url:
+                self._start_update_download()
+                return
+            if self._update_download_url:
+                QDesktopServices.openUrl(QUrl(self._update_download_url))
+                return
+        self._manual_update_check = True
         self._check_update()
 
     def _check_update(self) -> None:
-        if self._update_reply is not None:
-            return
-        target = resolve_update_url()
-        if not target:
-            self.update_button.setEnabled(True)
+        if self._update_service.busy:
+            self.update_button.setEnabled(False)
             self.update_button.setText("检查更新")
-            self._set_update_status(
-                "未配置更新源",
-                tip="设置环境变量 HUANGLATIN_UPDATE_URL 后重试",
-            )
+            self._set_update_status("检查中…")
             return
-        if not target.lower().startswith("https://"):
-            self._set_update_status("更新源需使用 HTTPS")
-            return
+        self._update_installer_url = ""
         self._update_download_url = ""
         self.update_button.setText("检查更新")
         self.update_button.setEnabled(False)
         self._set_update_status("检查中…")
-        request = QNetworkRequest(QUrl(target))
-        request.setRawHeader(b"User-Agent", f"HuangLatinToolbox/{APP_VERSION}".encode("ascii"))
-        request.setRawHeader(b"Accept", b"application/json")
-        reply = self._update_manager.get(request)
-        self._update_reply = reply
-        reply.finished.connect(self._on_update_finished)
-        self._update_timer.start(8000)
+        self._update_service.check()
 
-    def _on_update_timeout(self) -> None:
-        reply = self._update_reply
-        if reply is None:
-            return
-        self._update_reply = None
-        reply.abort()
-        reply.deleteLater()
-        self._finish_update_error("检查超时")
+    def _on_update_service_checked(self, info) -> None:
+        auto_download = (
+            self._manual_update_check and info.status == "available" and bool(info.download_url)
+        )
+        self._manual_update_check = False
+        self._apply_update_info(info, auto_download=auto_download)
 
-    def _on_update_finished(self) -> None:
-        reply = self._update_reply
-        if reply is None:
-            return
-        self._update_reply = None
-        self._update_timer.stop()
-        try:
-            error = reply.error()
-            error_text = reply.errorString()
-            raw = bytes(reply.readAll())
-        finally:
-            reply.deleteLater()
-        if error != QNetworkReply.NetworkError.NoError:
-            self._finish_update_error(f"检查失败：{error_text}")
-            return
-        if len(raw) > MAX_MANIFEST_BYTES:
-            self._finish_update_error("更新清单过大")
-            return
-        try:
-            payload = json.loads(raw.decode("utf-8"))
-            info = parse_manifest(payload, APP_VERSION)
-        except Exception as exc:  # noqa: BLE001 - 展示给用户而不是抛到事件循环
-            self._finish_update_error(f"检查失败：{exc}")
-            return
-        self._apply_update_info(info)
-
-    def _finish_update_error(self, message: str) -> None:
-        self.update_button.setEnabled(True)
-        self.update_button.setText("检查更新")
-        self._set_update_status("检查失败", tip=message)
-        self.update_button.setToolTip(message)
-
-    def _apply_update_info(self, info) -> None:
+    def _apply_update_info(self, info, auto_download: bool = False) -> None:
+        self._update_info = info
         self.update_button.setEnabled(True)
         if info.status == "available":
+            download_url = getattr(info, "download_url", "") or ""
             self._update_download_url = info.url
-            self.update_button.setText("打开发布页")
-            self.update_button.setToolTip("打开更新清单提供的 HTTPS 发布页")
+            self._update_installer_url = download_url
+            self._download_name = getattr(info, "download_name", "") or ""
             notes = info.notes.strip()
             tip = f"{info.message}\n{notes}" if notes else info.message
-            self._set_update_status(f"发现 v{info.latest}", accent=True, tip=tip)
+            if download_url:
+                self.update_button.setText("下载并安装")
+                self.update_button.setToolTip("自动下载安装包，下载完成后打开安装程序")
+                self._set_update_status(f"发现 v{info.latest}", accent=True, tip=tip)
+                if auto_download:
+                    QTimer.singleShot(0, self._start_update_download)
+            else:
+                self.update_button.setText("打开发布页")
+                self.update_button.setToolTip("打开更新清单提供的 HTTPS 发布页")
+                self._set_update_status(f"发现 v{info.latest}", accent=True, tip=tip)
         elif info.status == "latest":
+            self._update_installer_url = ""
+            self._update_download_url = ""
             self.update_button.setText("检查更新")
             self.update_button.setToolTip("只在点击时访问更新清单，不上报使用数据")
             self._set_update_status("已是最新版本", tip=info.message)
         elif info.status == "no-source":
+            self._update_installer_url = ""
+            self._update_download_url = ""
             self.update_button.setText("检查更新")
             self._set_update_status(
                 "未配置更新源",
                 tip="设置环境变量 HUANGLATIN_UPDATE_URL 后重试",
             )
         else:
+            self._update_installer_url = ""
+            self._update_download_url = ""
             self._finish_update_error(info.message or "检查失败")
 
-    def done(self, result: int) -> None:  # noqa: N802 - Qt 命名
-        self._update_timer.stop()
-        reply = self._update_reply
-        self._update_reply = None
+    def _start_update_download(self) -> None:
+        if self._download_reply is not None:
+            return
+        url = self._update_installer_url
+        if not url or not url.lower().startswith("https://"):
+            self._finish_update_error("下载地址无效")
+            return
+        name = self._download_name or "HuangLatinToolbox-Setup.exe"
+        dest_dir = Path(tempfile.gettempdir()) / "HuangLatinToolbox" / "updates"
+        try:
+            dest_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            self._finish_update_error(f"无法创建下载目录：{exc}")
+            return
+        dest = dest_dir / name
+        save = QSaveFile(str(dest))
+        if not save.open(QIODevice.OpenModeFlag.WriteOnly):
+            self._finish_update_error("无法写入安装包文件")
+            return
+        self._download_file = save
+        self._download_path = dest
+        self._download_failed = False
+        self._downloaded_path = ""
+        self._download_timer.start()
+        self.update_started.emit()
+        self.update_button.setEnabled(False)
+        self.update_button.setText("下载中…")
+        self._set_update_status("下载安装包…")
+
+        request = QNetworkRequest(QUrl(url))
+        request.setAttribute(
+            QNetworkRequest.Attribute.RedirectPolicyAttribute,
+            QNetworkRequest.RedirectPolicy.NoLessSafeRedirectPolicy,
+        )
+        request.setRawHeader(b"User-Agent", f"HuangLatinToolbox/{APP_VERSION}".encode("ascii"))
+        request.setRawHeader(b"Accept", b"application/octet-stream")
+        reply = self._update_manager.get(request)
+        self._download_reply = reply
+        reply.readyRead.connect(self._on_download_ready)
+        reply.downloadProgress.connect(self._on_download_progress)
+        reply.finished.connect(self._on_download_finished)
+
+    def _on_download_ready(self) -> None:
+        reply = self._download_reply
+        save = self._download_file
+        if reply is None or save is None:
+            return
+        data = bytes(reply.readAll())
+        if data and save.write(data) != len(data):
+            self._download_failed = True
+
+    def _on_download_progress(self, received: int, total: int) -> None:
+        if self._download_reply is None:
+            return
+        if total > 0:
+            percent = max(0, min(100, int(received * 100 / total)))
+            self._set_update_status(f"下载中 {percent}%", tip=f"已下载 {received // 1024} KB")
+        else:
+            self._set_update_status(f"下载中 {received // 1024} KB")
+
+    def _on_download_timeout(self) -> None:
+        if self._download_reply is None:
+            return
+        self._abort_download()
+        self._finish_update_error("下载超时，请重试")
+
+    def _abort_download(self) -> None:
+        self._download_timer.stop()
+        reply = self._download_reply
+        self._download_reply = None
         if reply is not None:
             reply.abort()
             reply.deleteLater()
+        save = self._download_file
+        self._download_file = None
+        if save is not None:
+            save.cancelWriting()
+
+    def _on_download_finished(self) -> None:
+        reply = self._download_reply
+        if reply is None:
+            return
+        self._download_reply = None
+        self._download_timer.stop()
+        save = self._download_file
+        self._download_file = None
+        path = self._download_path
+        failed = self._download_failed
+        error = reply.error()
+        error_text = reply.errorString()
+        try:
+            remaining = bytes(reply.readAll())
+            if save is not None and remaining and save.write(remaining) != len(remaining):
+                failed = True
+        finally:
+            reply.deleteLater()
+        if error != QNetworkReply.NetworkError.NoError:
+            if save is not None:
+                save.cancelWriting()
+            self._finish_update_error(f"下载失败：{error_text}")
+            return
+        if failed or save is None or path is None or not save.commit():
+            self._finish_update_error("安装包写入失败，请重试")
+            return
+        self._downloaded_path = str(path)
+        self.update_button.setEnabled(True)
+        self.update_button.setText("打开安装包")
+        self.update_button.setToolTip(f"安装包已下载到 {path}")
+        self._set_update_status("下载完成", tip=f"正在打开安装包：{path}")
+        self._open_installer(self._downloaded_path)
+
+    def _open_installer(self, path: str) -> bool:
+        target = Path(path)
+        if not target.exists():
+            self._finish_update_error("安装包不存在，请重试下载")
+            return False
+        opened = False
+        if sys.platform == "win32":
+            try:
+                os.startfile(str(target))  # type: ignore[attr-defined]
+                opened = True
+            except OSError:
+                opened = False
+        if not opened:
+            opened = QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+        if not opened:
+            self.update_button.setEnabled(True)
+            self.update_button.setText("打开安装包")
+            self._set_update_status("无法自动打开", tip=f"请手动运行：{target}")
+        return opened
+
+    def _finish_update_error(self, message: str) -> None:
+        self.update_button.setEnabled(True)
+        if self._update_installer_url and self._update_info and self._update_info.status == "available":
+            self.update_button.setText("重试下载")
+        elif self._update_download_url and self._update_info and self._update_info.status == "available":
+            self.update_button.setText("打开发布页")
+        else:
+            self.update_button.setText("检查更新")
+        self._set_update_status("下载失败" if self._update_installer_url else "检查失败", tip=message)
+        self.update_button.setToolTip(message)
+
+    def done(self, result: int) -> None:  # noqa: N802 - Qt 命名
+        self._manual_update_check = False
+        if self._update_connected:
+            self._update_connected = False
+            try:
+                self._update_service.checked.disconnect(self._on_update_service_checked)
+            except (TypeError, RuntimeError):
+                pass
+        self._abort_download()
         super().done(result)
 
     # ---------- 小部件 ----------

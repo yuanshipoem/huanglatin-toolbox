@@ -76,9 +76,11 @@ from core.launcher import (
     icon_for_path,
     is_launchable,
     launch_tool,
+    resolve_launch_path,
     reveal_in_explorer,
 )
 from core.models import Catalog, Category, Tool
+from core.update import UpdateInfo
 from core.weather import WeatherService
 
 from .activity_page import ActivityPage
@@ -103,6 +105,7 @@ from .theme import (
     stylesheet,
 )
 from .settings_dialogs import AboutDialog, AppSettingsDialog, BackupImportDialog
+from .update_service import UpdateService
 from .widgets import (
     AddToolCard,
     CategoryButton,
@@ -264,6 +267,10 @@ class MainWindow(QWidget):
         self._clip_store: Optional[ClipboardStore] = None
         self._clip_watcher: Optional[ClipboardWatcher] = None
         self._clip_panel: Optional[ClipboardPanel] = None
+        # 更新检查：启动后后台查一次，关于按钮上点红点提醒；关于面板共用同一服务
+        self._update_service = UpdateService(self)
+        self._update_info: Optional[UpdateInfo] = self._update_service.info
+        self._update_service.checked.connect(self._on_update_checked)
 
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.Window)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
@@ -1745,8 +1752,27 @@ class MainWindow(QWidget):
             len(self.catalog.categories),
             self.catalog.tool_count,
             self,
+            update_service=self._update_service,
+            initial_update=self._update_info,
         )
+        dialog.update_started.connect(self._clear_update_badge)
         dialog.exec()
+
+    def _check_update_background(self) -> None:
+        if not self._update_service.busy:
+            self._update_service.check()
+
+    def _on_update_checked(self, info: UpdateInfo) -> None:
+        self._update_info = info
+        self._set_update_badge(info.has_update)
+
+    def _set_update_badge(self, visible: bool) -> None:
+        button = self.title_bar.about_button
+        button.set_badge(visible)
+        button.setToolTip(f"关于 · 发现新版本 v{self._update_info.latest}" if visible and self._update_info else "关于")
+
+    def _clear_update_badge(self) -> None:
+        self._set_update_badge(False)
 
     # ------------------------------------------------------------------
     # 设置存取
@@ -2278,6 +2304,7 @@ class MainWindow(QWidget):
             if not path:
                 self.toast.show_message("已取消绑定", False)
                 return
+            path = resolve_launch_path(path) or path
             self.catalog.update_tool(tool_id, path=path, placeholder=False)
             tool.path = path
             self._render_current_view()
@@ -2322,6 +2349,7 @@ class MainWindow(QWidget):
         )
         if not path:
             return
+        path = resolve_launch_path(path) or path
         self.catalog.update_tool(tool_id, path=path, placeholder=False)
         self._render_current_view()
         self.toast.show_message(f"已重新定位 {tool.name}", True)
@@ -2407,6 +2435,8 @@ class MainWindow(QWidget):
             return
 
         new_tool = dialog.result_tool()
+        if new_tool.path:
+            new_tool.path = resolve_launch_path(new_tool.path) or new_tool.path
         target_category = dialog.selected_category_id
         if tool is None:
             self.catalog.add_tool(target_category, new_tool)
@@ -2483,16 +2513,17 @@ class MainWindow(QWidget):
         added = 0
         skipped = 0
         for path in paths:
-            key = os.path.normcase(os.path.abspath(path))
+            bound = resolve_launch_path(path) or path
+            key = os.path.normcase(os.path.abspath(bound))
             if key in existing:
                 skipped += 1
                 continue
             existing.add(key)
             tool = Tool(
                 id=uuid.uuid4().hex[:10],
-                name=Path(path).stem or Path(path).name or "未命名工具",
+                name=Path(bound).stem or Path(bound).name or Path(path).stem or "未命名工具",
                 description="",
-                path=path,
+                path=bound,
                 args="",
                 icon=None,  # 自动：卡片显示程序自身图标
                 placeholder=False,
@@ -2613,6 +2644,7 @@ class MainWindow(QWidget):
         if kind != "window" and self._weather_city:
             # 窗口没露脸时没人会去点天气页，但球上的角标得先有数据
             self.weather_page.set_city(self._weather_city)
+        QTimer.singleShot(2500, self._check_update_background)
 
     def _collapse_to_ball(self) -> None:
         """把界面收进悬浮球（未启用悬浮球时退化为最小化到托盘）。"""

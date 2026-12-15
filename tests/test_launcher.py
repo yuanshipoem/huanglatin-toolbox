@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from core.launcher import is_launchable, launch_tool, pretty_path
+from core.launcher import is_launchable, launch_tool, pretty_path, resolve_launch_path
 from core.models import Tool
 
 
@@ -68,6 +68,25 @@ def test_batch_uses_cmd_and_returns_pid(tmp_path: Path, monkeypatch):
     assert command[3:] == ["--flag", "two words"]
     assert kwargs["cwd"] == str(target.parent)
     assert kwargs["creationflags"] & 0x00000008
+
+
+def test_resolve_launch_path_follows_shortcut_target(tmp_path: Path, monkeypatch):
+    target = tmp_path / "real.exe"
+    target.write_bytes(b"")
+    shortcut = tmp_path / "shortcut.lnk"
+    shortcut.write_bytes(b"")
+
+    class FakeFileInfo:
+        def __init__(self, path):
+            self.path = path
+
+        def symLinkTarget(self):
+            return str(target)
+
+    monkeypatch.setattr("core.launcher.QFileInfo", FakeFileInfo)
+    assert resolve_launch_path(shortcut) == str(target)
+    assert resolve_launch_path(target) == str(target)
+    assert resolve_launch_path("") == ""
 
 
 def test_pretty_path_is_short_and_readable():

@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import math
+from functools import lru_cache
 
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QPixmap
@@ -381,8 +382,13 @@ def draw_symbol(p: QPainter, name: str, color: str, stroke: float = STROKE) -> N
         _rect(p, 4, 4, 16, 16, 3)
 
 
+@lru_cache(maxsize=512)
 def render_icon_pixmap(name: str, size: int, color: str, dpr: float) -> QPixmap:
-    """按目标 DPR 直接绘制线性图标。"""
+    """按目标 DPR 直接绘制线性图标。
+
+    结果按（名称、尺寸、颜色、DPR）缓存；QColor 与 DPR 都参与 key，切主题或
+    换屏幕后会自然拿到新位图。调用方只读这份 pixmap，不要原地修改它。
+    """
     px = max(1, int(round(size * dpr)))
     pixmap = QPixmap(px, px)
     pixmap.fill(Qt.transparent)
@@ -395,6 +401,7 @@ def render_icon_pixmap(name: str, size: int, color: str, dpr: float) -> QPixmap:
     return pixmap
 
 
+@lru_cache(maxsize=256)
 def render_tile_pixmap(
     name: str,
     size: int,
@@ -403,7 +410,10 @@ def render_tile_pixmap(
     ink: str,
     dpr: float,
 ) -> QPixmap:
-    """卡片图标：纸色圆角小片 + 细发丝边框 + 墨线图形，无彩色渐变。"""
+    """卡片图标：纸色圆角小片 + 细发丝边框 + 墨线图形，无彩色渐变。
+
+    同样按全部绘制参数缓存，卡片悬停重绘时不会每帧重画图标。
+    """
     px = max(1, int(round(size * dpr)))
     pixmap = QPixmap(px, px)
     pixmap.fill(Qt.transparent)

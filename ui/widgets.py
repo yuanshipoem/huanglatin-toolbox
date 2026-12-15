@@ -66,7 +66,7 @@ from PySide6.QtWidgets import (
 
 from core.agents.models import AgentState, Provider
 from core.clipboard import DEFAULT_EXCLUDE_TEXT
-from core.launcher import FILE_DIALOG_FILTER, pretty_path
+from core.launcher import FILE_DIALOG_FILTER, pretty_path, resolve_launch_path
 
 
 def _device_has_battery() -> bool:
@@ -137,16 +137,39 @@ class WindowButton(QPushButton):
         self.setCursor(Qt.ArrowCursor)
         if symbol == "close":
             self.setProperty("close", True)
+        self._badge = False
         self._refresh_icon()
 
     def _refresh_icon(self) -> None:
         p = Theme.palette()
         self.setIcon(glyph_icon(self.symbol, 15, p.window_btn))
 
+    def set_badge(self, visible: bool) -> None:
+        """在按钮角上显示更新提醒小红点。"""
+        visible = bool(visible)
+        if self._badge != visible:
+            self._badge = visible
+            self.update()
+
+    def has_badge(self) -> bool:
+        return self._badge
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        super().paintEvent(event)
+        if not self._badge:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(QPen(QColor("#FFFFFF"), 1.4))
+        painter.setBrush(QColor("#E8605A"))
+        painter.drawEllipse(QRectF(self.width() - 11.0, 4.0, 8.0, 8.0))
+        painter.end()
+
     def refresh(self) -> None:
         self._refresh_icon()
         self.style().unpolish(self)
         self.style().polish(self)
+        self.update()
 
     def enterEvent(self, event) -> None:  # noqa: N802
         if self.symbol == "close":
@@ -832,6 +855,7 @@ class ToolCard(QFrame):
         self._drop_hover = False
         self._drop_after = True
         self.extra_icon: Optional[QIcon] = None
+        self._extra_pixmap: Optional[QPixmap] = None
         self.usage: Optional[dict] = None
         self.setFixedSize(self.CARD_WIDTH, self.CARD_HEIGHT)
         self.setCursor(Qt.PointingHandCursor)
@@ -854,7 +878,8 @@ class ToolCard(QFrame):
         shadow.setColor(QColor(0, 0, 0, 12))
         self.setGraphicsEffect(shadow)
 
-        # 悬停时阴影"抬起"：用动画推 blur/offset/alpha，卡片才有被托起的手感
+        # 悬停只动画自绘的底色/描边/按钮，不逐帧改 QGraphicsDropShadowEffect：
+        # 改模糊半径会让 Qt 每帧重算阴影并连带重绘整片网格，滑过卡片时明显掉帧。
         self._hover_p = 0.0
         self._lift = QVariantAnimation(self)
         self._lift.setDuration(180)
@@ -863,12 +888,6 @@ class ToolCard(QFrame):
 
     def _apply_lift(self, value) -> None:
         self._hover_p = float(value)
-        effect = self.graphicsEffect()
-        if isinstance(effect, QGraphicsDropShadowEffect):
-            t = self._hover_p
-            effect.setBlurRadius(18 + 9 * t)
-            effect.setOffset(0, 2 + 3.2 * t)
-            effect.setColor(QColor(0, 0, 0, int(12 + 14 * t)))
         self.update()
 
     def _animate_lift(self, target: float) -> None:
@@ -893,6 +912,9 @@ class ToolCard(QFrame):
 
     def set_extra_icon(self, icon: Optional[QIcon]) -> None:
         self.extra_icon = icon
+        self._extra_pixmap = (
+            icon_pixmap(icon, 52) if icon is not None and not icon.isNull() else None
+        )
         self.update()
 
     def set_usage(self, usage: Optional[dict]) -> None:
@@ -1117,8 +1139,8 @@ class ToolCard(QFrame):
         # 分类图标（高 DPI 渲染）；路径失效时降透明度，让"坏"这件事第一眼可见
         state = self.tool.path_state
         painter.setOpacity(0.48 if state == "missing" else 1.0)
-        if self.extra_icon and not self.extra_icon.isNull():
-            painter.drawPixmap(18, 18, 52, 52, icon_pixmap(self.extra_icon, 52))
+        if self._extra_pixmap is not None:
+            painter.drawPixmap(18, 18, 52, 52, self._extra_pixmap)
         else:
             pixmap = category_tile_pixmap(self.category.icon, self.category.color, 52)
             painter.drawPixmap(18, 18, 52, 52, pixmap)
@@ -2595,6 +2617,7 @@ class ToolDialog(_DialogBase):
     def _browse(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "选择程序", "", FILE_DIALOG_FILTER)
         if path:
+            path = resolve_launch_path(path) or path
             self.path_edit.setText(path)
             if not self.name_edit.text().strip():
                 self.name_edit.setText(Path(path).stem)
@@ -2624,7 +2647,8 @@ class ToolDialog(_DialogBase):
         tool.description = self.desc_edit.text().strip()
         tool.version = self.version_edit.text().strip()
         tool.detail = self.detail_edit.toPlainText().strip()
-        tool.path = self.path_edit.text().strip() or None
+        raw_path = self.path_edit.text().strip()
+        tool.path = (resolve_launch_path(raw_path) or raw_path) if raw_path else None
         tool.args = self.args_edit.text().strip()
         tool.icon = self.icon_picker.value() or None
         tool.placeholder = not bool(tool.path)

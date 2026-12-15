@@ -4,6 +4,7 @@ from pathlib import Path
 
 from core.agents.models import AgentSession, AgentState
 from core.agents.monitor import AgentMonitor
+from core.agents.sources.harness import HarnessSource
 
 
 class FakeSource:
@@ -71,6 +72,12 @@ def test_stale_finish_is_not_celebrated(tmp_path: Path):
     snap = monitor.snapshot(now=200.0)[0]
     assert snap.state is AgentState.WAITING
     assert snap.done_at == 0.0
+
+
+def test_harness_source_limit_matches_monitor_limit(tmp_path: Path):
+    monitor = AgentMonitor(tmp_path, projects_dir=tmp_path, dsh_dir=tmp_path)
+    harness = next(source for source in monitor.sources if isinstance(source, HarnessSource))
+    assert harness.limit == monitor.limit == 8
 
 
 def test_default_limit_is_eight_sessions(tmp_path: Path):
