@@ -25,7 +25,7 @@ python tools/selfcheck.py        # 真实离屏 UI 与持久化冒烟
 - `tests/conftest.py` 提供一次性的离屏 `QApplication`；测试不会读写真实用户数据。
 - `.github/workflows/ci.yml` 在 Windows runner 上跑 `pytest` 与 `selfcheck.py`（`QT_QPA_PLATFORM=offscreen`）。
 - `requirements-dev.txt` 只比运行时多一个 `pytest`（含 pytest-qt）。
-- 单元测试覆盖：数据模型与旧数据迁移、剪贴板与置顶、喝水记录与跨天、启动器格式、Agent 状态机、启动页阶段推进与淡出、剪贴板面板键盘操作。
+- 单元测试覆盖：数据模型与旧数据迁移、剪贴板与置顶、喝水记录与跨天、启动器格式、Agent 状态机、启动页阶段推进与淡出、剪贴板面板键盘操作、自定义模式卡片徽标与对话框名称校验。
 
 应用 logo：`assets/logo.png`（卡通黄鼹鼠），同时用作窗口图标；缺失时自动回退到内置矢量图标。
 

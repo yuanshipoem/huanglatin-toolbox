@@ -12,10 +12,10 @@ from ui.floating_ball import STATE_COLOR, FloatingBall, _DanmakuItem, _describe_
 
 
 def test_look_for_session_is_stable_and_within_family():
-    a = art.look_for_session("session-a", Provider.HARNESS, "classic", rank=2)
-    b = art.look_for_session("session-a", Provider.HARNESS, "classic", rank=2)
+    a = art.look_for_session("session-a", Provider.HARNESS, "classic")
+    b = art.look_for_session("session-a", Provider.HARNESS, "classic")
     assert a == b
-    assert a.skin == "classic"
+    assert a.skin in art.ROBOT_SKINS
     body, dark, light = art._BODY[Provider.HARNESS]
     # 偏色只是小振幅移动：每个通道与平台基础色相差不超过约 20
     for produced, base in ((a.body, body), (a.dark, dark), (a.light, light)):
@@ -26,21 +26,31 @@ def test_look_for_session_is_stable_and_within_family():
             assert delta <= 24
 
 
-def test_rank_assigns_distinct_accessories():
-    variants = [
-        art.look_for_session(f"same-platform-{i}", Provider.HARNESS, "classic", rank=i).variant
-        for i in range(art.LOOK_VARIANTS)
+def test_one_platform_mixes_skins_and_is_stable():
+    looks = [
+        art.look_for_session(f"same-platform-{i:02d}", Provider.HARNESS, "classic")
+        for i in range(24)
     ]
-    assert variants == list(range(art.LOOK_VARIANTS))
-    # 不给 rank 时同一 id 也稳定，并落在有效范围内
+    # 同一平台的多个会话应该混用多种剪影与小配饰，而不是同一个造型只换配饰
+    assert len({look.skin for look in looks}) >= 3
+    assert len({look.variant for look in looks}) >= 4
+    assert all(look.skin in art.ROBOT_SKINS for look in looks)
+    # 同一会话每次算出来都一样，也不受其它会话顺序影响
+    assert art.look_for_session("same-platform-03", Provider.HARNESS, "classic") == looks[3]
     auto = art.look_for_session("auto-session", Provider.WORKBUDDY, "classic")
     assert 0 <= auto.variant < art.LOOK_VARIANTS
     assert auto == art.look_for_session("auto-session", Provider.WORKBUDDY, "classic")
 
 
+def test_preferred_skin_is_weighted_in_pool():
+    pool = art._session_skin_pool("cat")
+    assert pool.count("cat") == 2
+    assert set(pool) == set(art.ROBOT_SKINS)
+
+
 def test_unknown_skin_and_tint_stay_valid():
-    look = art.look_for_session("x", Provider.WORKBUDDY, "not-a-skin", rank=5)
-    assert look.skin == art.DEFAULT_SKIN
+    look = art.look_for_session("x", Provider.WORKBUDDY, "not-a-skin")
+    assert look.skin in art.ROBOT_SKINS
     for value in (look.body, look.dark, look.light):
         assert QColor(value).isValid()
 
@@ -65,8 +75,8 @@ def test_rendered_robots_visibly_differ(qapp):
         painter.end()
         return image
 
-    first = art.look_for_session("a", Provider.HARNESS, "classic", rank=0)
-    second = art.look_for_session("b", Provider.HARNESS, "classic", rank=1)
+    first = art.look_for_session("a", Provider.HARNESS, "classic")
+    second = art.look_for_session("b", Provider.HARNESS, "classic")
     assert render(first) != render(second)
 
 
@@ -74,7 +84,7 @@ def _render_state(provider, skin, state, t_state):
     image = QImage(200, 200, QImage.Format_ARGB32)
     image.fill(QColor("#F4F1EA"))
     painter = QPainter(image)
-    look = art.look_for_session(f"test:{skin}:{state.value}", provider, skin, rank=1)
+    look = art.look_for_session(f"test:{skin}:{state.value}", provider, skin)
     art.draw_robot(
         painter, QPointF(20, 30), 8, provider, state, t_state, 0.7, 0.3, skin, look=look
     )

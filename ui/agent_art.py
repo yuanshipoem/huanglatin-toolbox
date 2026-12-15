@@ -1738,26 +1738,36 @@ def _tinted_color(hex_color: str, hue_shift: float, sat_shift: float, val_shift:
     return color.name()
 
 
+def _session_skin_pool(base_skin: str) -> tuple[str, ...]:
+    """一个平台可用的造型池：选中的作为首选给两个槽位，其余五种各一槽。
+
+    同平台不同会话从池里按会话 id 取，所以一家里可以同时冒出好几种剪影；
+    首选造型仍占约三成，不会让设置里的选择形同虚设。
+    """
+    base = robot_skin(base_skin)
+    return (base, base) + tuple(skin for skin in ROBOT_SKINS if skin != base)
+
+
 def look_for_session(
     session_id: str,
     provider: Provider,
     base_skin: str = DEFAULT_SKIN,
-    rank: int | None = None,
 ) -> RobotLook:
     """按会话 id 生成稳定外观；同一会话每次启动都长得一样。
 
-    rank 是调用方给同平台会话排好的 0..7 序号：给了它就按序号分配配饰，
-    保证 8 个以内不撞；不给时用 id 哈希，适合单独画一只的场合。
-    偏色始终来自 id 哈希，与排序无关。
+    剪影也从平台造型池里由 id 哈希选出：同平台多会话会混用不同剪影，
+    配饰与偏色同样只由 id 决定，不随其它会话增减而变化。
     """
     digest = hashlib.sha1(str(session_id or "").encode("utf-8", "surrogatepass")).digest()
-    variant = int(rank) % LOOK_VARIANTS if rank is not None else digest[0] % LOOK_VARIANTS
+    variant = digest[0] % LOOK_VARIANTS
+    pool = _session_skin_pool(base_skin)
+    skin = pool[digest[4] % len(pool)]
     hue_shift = ((digest[1] % 9) - 4) / 360.0
     sat_shift = ((digest[2] % 9) - 4) / 100.0
     val_shift = ((digest[3] % 9) - 4) / 100.0
     body, dark, light = _BODY.get(provider, _BODY[Provider.GENERIC])
     return RobotLook(
-        skin=robot_skin(base_skin),
+        skin=skin,
         variant=variant,
         body=_tinted_color(body, hue_shift, sat_shift, val_shift),
         dark=_tinted_color(dark, hue_shift, sat_shift, val_shift),

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import time
 import uuid
@@ -24,6 +25,7 @@ from PySide6.QtCore import (
     QPropertyAnimation,
     QRect,
     QRectF,
+    QSize,
     Qt,
     QTimer,
     Signal,
@@ -459,27 +461,42 @@ class MainWindow(QWidget):
         banner_icon = QLabel()
         banner_layout.addWidget(banner_icon)
         self.banner_icon = banner_icon
-        banner_text = QLabel("自定义模式 — 右键点击分类或工具，即可添加、编辑与排序")
+        banner_text = QLabel("自定义模式")
+        banner_text.setToolTip("添加、导入、编辑与排序你的工具与分类")
         banner_font = QFont()
         banner_font.setPixelSize(Theme.px(12))
         banner_text.setFont(banner_font)
         self.banner_text = banner_text
         banner_layout.addWidget(banner_text, 1)
+
+        def _banner_button(text: str, tooltip: str, handler) -> QPushButton:
+            button = QPushButton(text)
+            button.setObjectName("ghost")
+            button.setFixedHeight(30)
+            button.setCursor(Qt.PointingHandCursor)
+            button.setToolTip(tooltip)
+            button.clicked.connect(handler)
+            banner_layout.addWidget(button)
+            return button
+
+        self.add_tool_button = _banner_button(
+            "添加工具",
+            "在当前分类里新建一个工具",
+            lambda: self.open_tool_dialog(None, self.current_category_id),
+        )
+        self.new_category_button = _banner_button(
+            "新建分类", "新建一个分类", lambda: self.open_category_dialog(None)
+        )
+        self.import_button = _banner_button("导入", "从本地选择程序或文件导入到当前分类", self._on_import_tools)
         # 仅在存在失效路径时出现的维护入口（自定义模式内可见）
-        self.repair_button = QPushButton("修复失效路径")
-        self.repair_button.setObjectName("secondary")
-        self.repair_button.setFixedHeight(30)
-        self.repair_button.setCursor(Qt.PointingHandCursor)
-        self.repair_button.setToolTip("在系统 PATH 中按同名程序尝试自动修复")
-        self.repair_button.clicked.connect(self._repair_missing_paths)
+        self.repair_button = _banner_button(
+            "修复失效路径", "在系统 PATH 中按同名程序尝试自动修复", self._repair_missing_paths
+        )
         self.repair_button.hide()
-        banner_layout.addWidget(self.repair_button)
-        exit_button = QPushButton("完成")
-        exit_button.setObjectName("primary")
-        exit_button.setFixedHeight(30)
-        exit_button.setCursor(Qt.PointingHandCursor)
-        exit_button.clicked.connect(lambda: self.set_custom_mode(False))
-        banner_layout.addWidget(exit_button)
+        self.exit_custom_button = _banner_button(
+            "完成", "退出自定义模式", lambda: self.set_custom_mode(False)
+        )
+        self.exit_custom_button.setObjectName("primary")
         self.custom_banner.hide()
         layout.addWidget(self.custom_banner)
 
@@ -599,7 +616,8 @@ class MainWindow(QWidget):
     def set_custom_mode(self, enabled: bool) -> None:
         self._custom_mode = enabled
         self.add_category_button.setVisible(enabled)
-        self.title_bar.custom_badge.setVisible(enabled)
+        # 顶栏标题必须保持居中，徽标会与它重叠；页面里的工具栏已说明当前模式
+        self.title_bar.custom_badge.hide()
         self.custom_banner.setVisible(enabled)
         self.toast.show_message("自定义模式已开启" if enabled else "自定义模式已关闭", True)
         self._rebuild_sidebar()
@@ -1913,8 +1931,9 @@ class MainWindow(QWidget):
             self.grid.flow.addWidget(add_card)
             self.card_widgets.append(add_card)
 
-        self.empty_label.setVisible(len(entries) == 0)
-        self.scroll_area.setVisible(len(entries) > 0)
+        self.empty_label.setVisible(len(entries) == 0 and not show_add_card)
+        # 自定义模式下空分类也要露出网格，让「添加工具」虚线卡可点
+        self.scroll_area.setVisible(len(entries) > 0 or show_add_card)
         self.grid.flow.invalidate()
         self.grid.relayout()
         self._update_repair_button()
@@ -2245,6 +2264,59 @@ class MainWindow(QWidget):
                 event.acceptProposedAction()
                 return
 
+    def _import_tool_paths(self, paths: list[str]) -> int:
+        """把若干本地路径导入当前分类；已存在的同名路径跳过，返回新增数量。"""
+        target_id = (
+            self.current_category_id
+            if self.current_category_id
+            else (self.catalog.categories[0].id if self.catalog.categories else "")
+        )
+        if not target_id:
+            self.toast.show_message("请先创建一个分类再导入工具", False)
+            return 0
+        existing = {
+            os.path.normcase(os.path.abspath(tool.path))
+            for category in self.catalog.categories
+            for tool in category.tools
+            if tool.path
+        }
+        added = 0
+        skipped = 0
+        for path in paths:
+            key = os.path.normcase(os.path.abspath(path))
+            if key in existing:
+                skipped += 1
+                continue
+            existing.add(key)
+            tool = Tool(
+                id=uuid.uuid4().hex[:10],
+                name=Path(path).stem or Path(path).name or "未命名工具",
+                description="",
+                path=path,
+                args="",
+                icon=None,  # 自动：卡片显示程序自身图标
+                placeholder=False,
+            )
+            self.catalog.add_tool(target_id, tool)
+            added += 1
+        if added:
+            self._clear_smart_state()
+            self._rebuild_sidebar()
+            self._show_category(target_id)
+            suffix = f"，跳过 {skipped} 个重复项" if skipped else ""
+            self.toast.show_message(f"已导入 {added} 个工具到当前分类{suffix}", True)
+        elif skipped:
+            self.toast.show_message(f"这 {skipped} 个工具已经在清单里了", False)
+        return added
+
+    def _on_import_tools(self) -> None:
+        if self.catalog.customization_locked:
+            self.toast.show_message("发布模式下不能导入工具", False)
+            return
+        paths, _ = QFileDialog.getOpenFileNames(self, "导入工具", "", FILE_DIALOG_FILTER)
+        if paths:
+            self._import_tool_paths(paths)
+
     def dropEvent(self, event) -> None:  # noqa: N802
         if self.catalog.customization_locked:
             self.toast.show_message("发布模式下不能导入工具", False)
@@ -2256,32 +2328,7 @@ class MainWindow(QWidget):
                 paths.append(local)
         if not paths:
             return
-        target_id = (
-            self.current_category_id
-            if self.current_category_id
-            else (self.catalog.categories[0].id if self.catalog.categories else "")
-        )
-        if not target_id:
-            self.toast.show_message("请先创建一个分类再导入工具", False)
-            return
-        added = 0
-        for path in paths:
-            tool = Tool(
-                id=uuid.uuid4().hex[:10],
-                name=Path(path).stem or "未命名工具",
-                description="",
-                path=path,
-                args="",
-                icon=None,  # 自动：卡片直接显示程序自身图标
-                placeholder=False,
-            )
-            self.catalog.add_tool(target_id, tool)
-            added += 1
-        if added:
-            self._clear_smart_state()
-            self._rebuild_sidebar()
-            self._show_category(target_id)
-            self.toast.show_message(f"已导入 {added} 个工具到当前分类", True)
+        self._import_tool_paths(paths)
 
     # ------------------------------------------------------------------
     # 托盘与全局热键
@@ -2784,6 +2831,15 @@ class MainWindow(QWidget):
         self.banner_text.setStyleSheet(f"color:{p.accent}; background:transparent; font-weight:600;")
         self.banner_icon.setPixmap(icon_pixmap(glyph_icon("edit", 14, p.accent), 14))
         self.add_category_button.setIcon(glyph_icon("plus", 15, p.text_secondary))
+        for button, icon_name in (
+            (self.add_tool_button, "plus"),
+            (self.new_category_button, "folder"),
+            (self.import_button, "arrow"),
+            (self.repair_button, "wrench"),
+        ):
+            button.setIcon(glyph_icon(icon_name, 14, p.text_secondary))
+            button.setIconSize(QSize(14, 14))
+        self.exit_custom_button.setIconSize(QSize(14, 14))
 
         # 使用记录页的两段标题与占位提示
         for label in (self.frequent_title, self.recent_title):

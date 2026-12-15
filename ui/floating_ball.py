@@ -1908,18 +1908,13 @@ class FloatingBall(QWidget):
             self._paint_banner(painter, content, now)
             return
 
-        # 同平台会话按 id 排序排 rank，保证 8 个以内配饰必然错开；
-        # 每个会话的偏色则由 id 哈希决定，重启后仍然稳定。
-        by_provider: dict = {}
-        for item in sessions:
-            by_provider.setdefault(item.provider, []).append(item)
+        # 同平台每个会话的剪影、配饰与偏色都由 id 哈希决定：
+        # 同一平台内会混用多种造型，会话增减或重启都不会改变已生效的外观。
         looks: dict = {}
-        for provider_key, group in by_provider.items():
-            base_skin = self.skin_for(provider_key)
-            for rank, item in enumerate(sorted(group, key=lambda s: str(s.id))):
-                looks[id(item)] = art.look_for_session(
-                    item.id, item.provider, base_skin, rank=rank
-                )
+        for item in sessions:
+            looks[id(item)] = art.look_for_session(
+                item.id, item.provider, self.skin_for(item.provider)
+            )
 
         for index, session in enumerate(sessions[:visible]):
             row, col = divmod(index, cols)

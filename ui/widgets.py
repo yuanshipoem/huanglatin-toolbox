@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 import uuid
+from pathlib import Path
 from typing import List, Optional, Tuple
 
 from PySide6.QtCore import (
@@ -49,6 +50,7 @@ from PySide6.QtWidgets import (
     QLayout,
     QLineEdit,
     QMenu,
+    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
@@ -712,10 +714,12 @@ class ToolCard(QFrame):
         self.hovered = False
         self.kb_selected = False
         self._focused = False
+        self._badge_hover = False
         self.extra_icon: Optional[QIcon] = None
         self.usage: Optional[dict] = None
         self.setFixedSize(self.CARD_WIDTH, self.CARD_HEIGHT)
         self.setCursor(Qt.PointingHandCursor)
+        self.setMouseTracking(True)
         self.setFocusPolicy(Qt.StrongFocus)
         self.setAccessibleName(f"{tool.name}，{tool.description or '未填写描述'}")
         self.setContextMenuPolicy(Qt.CustomContextMenu)
@@ -795,18 +799,40 @@ class ToolCard(QFrame):
 
     def leaveEvent(self, event: QEvent) -> None:
         self.hovered = False
+        self._badge_hover = False
         self._tip_timer.stop()
         _hide_card_tip()
         self._animate_lift(0.0)
         super().leaveEvent(event)
 
+    def _edit_badge_rect(self) -> QRect:
+        """自定义模式下卡片右上角的铅笔编辑入口。"""
+        return QRect(self.width() - 44, 14, 26, 26)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        hover = self.custom_mode and self._edit_badge_rect().contains(event.position().toPoint())
+        if hover != self._badge_hover:
+            self._badge_hover = hover
+            self.update()
+        super().mouseMoveEvent(event)
+
     def mouseDoubleClickEvent(self, event) -> None:
         if event.button() == Qt.LeftButton:
             _hide_card_tip()
+            if self.custom_mode and self._edit_badge_rect().contains(event.position().toPoint()):
+                return
             self.launched.emit(self.tool.id)
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
         _hide_card_tip()
+        if (
+            event.button() == Qt.LeftButton
+            and self.custom_mode
+            and self._edit_badge_rect().contains(event.position().toPoint())
+        ):
+            self.editRequested.emit(self.tool.id)
+            event.accept()
+            return
         super().mousePressEvent(event)
 
     def focusInEvent(self, event) -> None:  # noqa: N802
@@ -948,6 +974,17 @@ class ToolCard(QFrame):
         painter.drawEllipse(button_rect)
         arrow = glyph_icon("arrow", 13, p.accent_text if active else p.accent)
         painter.drawPixmap(button_rect.center().x() - 6, button_rect.center().y() - 6, 12, 12, icon_pixmap(arrow, 12))
+
+        # 自定义模式的铅笔徽标：只在这个模式下出现，点它直接进编辑
+        if self.custom_mode:
+            badge = self._edit_badge_rect()
+            painter.setPen(QPen(QColor(p.accent if self._badge_hover else p.border), 1))
+            painter.setBrush(QColor(p.accent_soft if self._badge_hover else p.surface_alt))
+            painter.drawRoundedRect(badge, 8, 8)
+            edit = glyph_icon("edit", 14, p.accent)
+            painter.drawPixmap(
+                badge.center().x() - 7, badge.center().y() - 7, 14, 14, icon_pixmap(edit, 14)
+            )
         painter.end()
 
 
@@ -1019,6 +1056,15 @@ class AddToolCard(QFrame):
         painter.setFont(font)
         painter.setPen(QColor(p.accent if active else p.text_secondary))
         painter.drawText(self.rect().adjusted(0, 92, 0, 0), Qt.AlignHCenter | Qt.AlignTop, "添加工具")
+        hint_font = QFont()
+        hint_font.setPixelSize(Theme.px(11))
+        painter.setFont(hint_font)
+        painter.setPen(QColor(p.text_tertiary))
+        painter.drawText(
+            self.rect().adjusted(14, 116, -14, 0),
+            Qt.AlignHCenter | Qt.AlignTop,
+            "拖入程序或文件夹也可以",
+        )
         painter.end()
 
 
@@ -2174,7 +2220,7 @@ class ColorSwatch(QLabel):
 
     def _repaint(self) -> None:
         p = Theme.palette()
-        base, _ = tint_for(self.color_name)
+        base = tint_for(self.color_name)[0]
         pixmap = QPixmap(44, 44)
         pixmap.fill(Qt.transparent)
         painter = QPainter(pixmap)
@@ -2333,6 +2379,8 @@ class ToolDialog(_DialogBase):
         path, _ = QFileDialog.getOpenFileName(self, "选择程序", "", FILE_DIALOG_FILTER)
         if path:
             self.path_edit.setText(path)
+            if not self.name_edit.text().strip():
+                self.name_edit.setText(Path(path).stem)
             # 导入软件默认展示程序自身图标：自动态时切到程序图标
             if not self.icon_picker.value():
                 self.icon_picker.set_value(IconPicker.EXE_TOKEN)
@@ -2341,8 +2389,17 @@ class ToolDialog(_DialogBase):
         path = QFileDialog.getExistingDirectory(self, "选择文件夹")
         if path:
             self.path_edit.setText(path)
+            if not self.name_edit.text().strip():
+                self.name_edit.setText(Path(path).name or Path(path).stem)
             if not self.icon_picker.value():
                 self.icon_picker.set_value(IconPicker.EXE_TOKEN)
+
+    def accept(self) -> None:  # noqa: D401
+        if not self.name_edit.text().strip():
+            QMessageBox.warning(self, "还差一个名称", "请给工具起个名字，方便在卡片上认出来。")
+            self.name_edit.setFocus()
+            return
+        super().accept()
 
     def result_tool(self) -> Tool:
         tool = self.tool or Tool(id=uuid.uuid4().hex[:10], name="")
@@ -2398,6 +2455,13 @@ class CategoryDialog(_DialogBase):
         category.icon = self.icon_picker.value() or "grid"
         category.color = self.color_picker.value() or "blue"
         return category
+
+    def accept(self) -> None:  # noqa: D401
+        if not self.name_edit.text().strip():
+            QMessageBox.warning(self, "还差一个名称", "请给分类起个名字，侧栏里才能一眼找到它。")
+            self.name_edit.setFocus()
+            return
+        super().accept()
 
 
 class _SettingRow(QWidget):
