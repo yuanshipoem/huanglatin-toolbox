@@ -134,6 +134,24 @@ def _interval_setting(value) -> int:
     return minutes if minutes in (15, 30, 60) else 30
 
 
+def fit_window_geometry(rect: QRect, available: QRect, min_w: int, min_h: int) -> QRect:
+    """把窗口矩形夹进某块屏幕；完全在屏外时回到屏幕中央。
+
+    几何值只用于“下次打开还在这儿”。用户拔掉外接屏或改了分辨率后，
+    旧坐标可能整块落在屏幕外，因此先按交集挑屏，再夹进可用区域。
+    """
+    width = min(max(rect.width(), min_w), max(available.width(), 1))
+    height = min(max(rect.height(), min_h), max(available.height(), 1))
+    visible = rect.intersected(available)
+    if visible.width() >= 160 and visible.height() >= 80:
+        x = min(max(rect.x(), available.left()), available.right() - width + 1)
+        y = min(max(rect.y(), available.top()), available.bottom() - height + 1)
+    else:
+        x = available.x() + (available.width() - width) // 2
+        y = available.y() + (available.height() - height) // 2
+    return QRect(x, y, width, height)
+
+
 class MainWindow(QWidget):
     """黄拉丁工具箱主窗口。"""
 
@@ -205,6 +223,14 @@ class MainWindow(QWidget):
         self._grid_anim: Optional[QPropertyAnimation] = None
         self._opacity_anim: Optional[QPropertyAnimation] = None
         self._first_show = True
+        # 窗口几何记忆：恢复时按可用屏幕夹取，保存走防抖，避免拖动时频繁写盘
+        self._geometry_ready = False
+        self._restore_maximized = False
+        self._last_maximized = False
+        self._geometry_timer = QTimer(self)
+        self._geometry_timer.setSingleShot(True)
+        self._geometry_timer.setInterval(450)
+        self._geometry_timer.timeout.connect(self._save_window_geometry)
         self._hotkey_filter: Optional[GlobalHotkeyFilter] = None
         self.HOTKEY_ID = 0xB108
         # 剪贴板管理器：独立浮层，与悬浮球零耦合；默认 Alt+` 唤出
@@ -219,6 +245,7 @@ class MainWindow(QWidget):
         self.setWindowTitle("黄拉丁工具箱")
         self.resize(1220, 800)
         self.setMinimumSize(980, 640)
+        self._restore_window_geometry()
         self.setAcceptDrops(True)
 
         outer_layout = QVBoxLayout(self)
@@ -276,6 +303,7 @@ class MainWindow(QWidget):
         # 音效合成让出启动路径：等界面稳下来再算那 0.2 秒
         QTimer.singleShot(2500, self._sound.warm_up)
         self._boot_stage(1.0, "准备就绪")
+        self._geometry_ready = True
         # 硬件静态信息不在启动时预扫：首次进入硬件页才扫（WMI 要起 PowerShell，
         # 与启动速度无关的事不该抢开机那几百毫秒）
 
@@ -2363,7 +2391,7 @@ class MainWindow(QWidget):
         if self.windowState() & Qt.WindowMinimized:
             self.setWindowState(self.windowState() & ~Qt.WindowMinimized)
         if not self.isVisible():
-            self.show()
+            self._show_main_window()
         if self.windowOpacity() < 0.99:
             self._fade_window(0.0, 1.0, 200)
         self.raise_()
@@ -2397,7 +2425,7 @@ class MainWindow(QWidget):
             kind = "ball" if self._ball_enabled() else "window"
 
         if kind == "window":
-            self.show()
+            self._show_main_window()
             self.raise_()
             self.activateWindow()
         elif kind == "ball":
@@ -2416,6 +2444,7 @@ class MainWindow(QWidget):
 
     def _collapse_to_ball(self) -> None:
         """把界面收进悬浮球（未启用悬浮球时退化为最小化到托盘）。"""
+        self._save_window_geometry()
         self.hide()
         if self._ball_enabled():
             self.show_ball()
@@ -2632,6 +2661,7 @@ class MainWindow(QWidget):
             self._quit_app()
 
     def _quit_app(self) -> None:
+        self._save_window_geometry()
         self._force_quit = True
         if sys.platform == "win32":
             try:
@@ -2660,6 +2690,7 @@ class MainWindow(QWidget):
         QApplication.instance().quit()
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        self._save_window_geometry()
         if self._force_quit:
             # 自检/强制退出不经过 _quit_app，线程得在这里收掉：否则窗口析构后
             # QThread 仍在 run()，Qt 在进程收尾时会直接 abort（0xC0000409）
@@ -2695,6 +2726,85 @@ class MainWindow(QWidget):
     # 窗口与主题
     # ------------------------------------------------------------------
 
+    def _screen_for_rect(self, rect: QRect):
+        """挑与这个矩形交集面积最大的屏幕；都不相交时视为在主屏。"""
+        best = None
+        best_area = 0
+        for screen in QApplication.screens():
+            area = rect.intersected(screen.availableGeometry())
+            hit = max(0, area.width()) * max(0, area.height())
+            if hit > best_area:
+                best, best_area = screen, hit
+        if best is None:
+            best = QApplication.primaryScreen()
+        return best
+
+    def _restore_window_geometry(self) -> None:
+        """恢复上次关闭时的窗口大小、位置与最大化状态。"""
+        raw = self.catalog.ui.get("window_geometry")
+        if isinstance(raw, (list, tuple)) and len(raw) == 4:
+            try:
+                x, y, width, height = (int(value) for value in raw)
+            except (TypeError, ValueError):
+                x = y = width = height = 0
+            if width >= 200 and height >= 150:
+                rect = QRect(x, y, width, height)
+                screen = self._screen_for_rect(rect)
+                if screen is not None:
+                    available = screen.availableGeometry()
+                    self.setGeometry(
+                        fit_window_geometry(
+                            rect,
+                            available,
+                            self.minimumWidth(),
+                            self.minimumHeight(),
+                        )
+                    )
+        self._restore_maximized = bool(self.catalog.ui.get("window_maximized", False))
+        self._last_maximized = self._restore_maximized
+
+    def _save_window_geometry(self) -> None:
+        """把窗口几何写进 state.json；值没变就不碰磁盘。"""
+        if not self._geometry_ready:
+            return
+        if not (self.isVisible() or self.isMinimized()):
+            return
+        minimized = self.isMinimized()
+        maximized = self._last_maximized if minimized else self.isMaximized()
+        rect = self.normalGeometry() if (maximized or minimized) else self.geometry()
+        if rect.width() < 200 or rect.height() < 150:
+            return
+        values = {
+            "window_geometry": [rect.x(), rect.y(), rect.width(), rect.height()],
+            "window_maximized": bool(maximized),
+        }
+        if (
+            self.catalog.ui.get("window_geometry") != values["window_geometry"]
+            or bool(self.catalog.ui.get("window_maximized", False)) != values["window_maximized"]
+        ):
+            self._store_ui_settings(values)
+
+    def _schedule_window_geometry_save(self) -> None:
+        if self._geometry_ready and self.isVisible() and not self.isMinimized():
+            self._geometry_timer.start()
+
+    def _show_main_window(self) -> None:
+        """显示主窗；若是上次最大化退出，则在第一次露出时还原。"""
+        restore_maximized = self._restore_maximized
+        self._restore_maximized = False
+        if restore_maximized:
+            self.showMaximized()
+        else:
+            self.show()
+
+    def moveEvent(self, event) -> None:  # noqa: N802
+        super().moveEvent(event)
+        self._schedule_window_geometry_save()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._schedule_window_geometry_save()
+
     def toggle_maximized(self) -> None:
         if self.isMaximized():
             self.showNormal()
@@ -2708,6 +2818,9 @@ class MainWindow(QWidget):
             self.layout().setContentsMargins(*margins)
             self._shadow_cache = None
             self.title_bar.update_maximize_icon()
+            if not self.isMinimized():
+                self._last_maximized = self.isMaximized()
+            self._schedule_window_geometry_save()
             if self.isMinimized():
                 # 最小化时不发送 hideEvent，硬件页的时钟得在这个时机手动停掉
                 self.hardware_page.set_live(False)
@@ -2724,6 +2837,7 @@ class MainWindow(QWidget):
         """
         if not self.isMinimized() or not self._ball_enabled():
             return
+        self._save_window_geometry()
         self.hide()
         self.show_ball()
 
