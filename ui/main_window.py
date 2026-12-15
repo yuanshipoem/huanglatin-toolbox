@@ -28,11 +28,13 @@ from PySide6.QtCore import (
     QSize,
     Qt,
     QTimer,
+    QUrl,
     Signal,
 )
-from PySide6.QtGui import QColor, QFont, QIcon, QKeySequence, QPainter, QPixmap, QShortcut
+from PySide6.QtGui import QColor, QDesktopServices, QFont, QIcon, QKeySequence, QPainter, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
+    QDialog,
     QFileDialog,
     QFrame,
     QGraphicsOpacityEffect,
@@ -53,6 +55,14 @@ from PySide6.QtWidgets import (
 
 from core import autostart
 from core.agents.activity import AgentActivityLog
+from core.backup import (
+    BackupError,
+    backup_dir,
+    export_backup,
+    import_backup,
+    inspect_backup,
+    list_backups,
+)
 from core.clipboard import DEFAULT_EXCLUDE_TEXT, ClipboardStore, ClipboardWatcher
 from core.launcher import (
     FILE_DIALOG_FILTER,
@@ -86,7 +96,7 @@ from .theme import (
     icon_pixmap,
     stylesheet,
 )
-from .settings_dialogs import AboutDialog, AppSettingsDialog
+from .settings_dialogs import AboutDialog, AppSettingsDialog, BackupImportDialog
 from .widgets import (
     AddToolCard,
     CategoryButton,
@@ -185,6 +195,8 @@ class MainWindow(QWidget):
         self._tray: Optional[QSystemTrayIcon] = None
         self._tray_hint_shown = False
         self._force_quit = False
+        self._skip_save_on_quit = False
+        self._restart_requested = False
         self._ball: Optional[FloatingBall] = None
         self._ball_screen_mode: Optional[str] = None
         self._weather_timer: Optional[QTimer] = None
@@ -290,10 +302,10 @@ class MainWindow(QWidget):
         self.tracker = SessionTracker(catalog, self)
         app = QApplication.instance()
         if app is not None:
-            app.aboutToQuit.connect(self.tracker.flush)
+            app.aboutToQuit.connect(self._about_to_quit_tracker)
             app.aboutToQuit.connect(self._stop_agent_watch)
-            app.aboutToQuit.connect(self._agent_log.flush)
-            app.aboutToQuit.connect(self._shutdown_clipboard)
+            app.aboutToQuit.connect(self._about_to_quit_agent_log)
+            app.aboutToQuit.connect(self._about_to_quit_clipboard)
         self.hardware_page.reportSaved.connect(self._on_report_saved)
         self._install_shortcuts()
         self._rebuild_sidebar()
@@ -1388,6 +1400,109 @@ class MainWindow(QWidget):
     def _remember_ball_pos(self, pos: QPoint) -> None:
         self._store_ui_settings({"ball_pos": [pos.x(), pos.y()]})
 
+    def _about_to_quit_tracker(self) -> None:
+        if not self._skip_save_on_quit:
+            self.tracker.flush()
+
+    def _about_to_quit_agent_log(self) -> None:
+        if not self._skip_save_on_quit:
+            self._agent_log.flush()
+
+    def _about_to_quit_clipboard(self) -> None:
+        if not self._skip_save_on_quit:
+            self._shutdown_clipboard()
+
+    def _backup_status_text(self) -> str:
+        data_dir = self.catalog.user_path.parent
+        backups = list_backups(data_dir)
+        if not backups:
+            return "还没有备份。建议先做一份备份，再继续折腾。"
+        latest = backups[0]
+        try:
+            size_kb = latest.stat().st_size / 1024.0
+            stamp = datetime.fromtimestamp(latest.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
+        except OSError:
+            size_kb, stamp = 0.0, ""
+        kind = "自动备份" if latest.name.startswith("auto-") else "备份"
+        return f"最近{kind}：{latest.name} · {stamp} · {size_kb:.1f} KB（共 {len(backups)} 份）"
+
+    def _backup_data(self, include_clipboard: bool = False):
+        data_dir = self.catalog.user_path.parent
+        suggested_dir = backup_dir(data_dir)
+        try:
+            suggested_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        stamp = datetime.now().strftime("%Y%m%d-%H%M")
+        suggested = suggested_dir / f"黄拉丁工具箱-{stamp}.hlbackup"
+        path, _selected = QFileDialog.getSaveFileName(
+            self,
+            "导出备份",
+            str(suggested),
+            "黄拉丁工具箱备份 (*.hlbackup)",
+        )
+        if not path:
+            return None
+        try:
+            info = export_backup(data_dir, Path(path), include_clipboard=bool(include_clipboard))
+        except BackupError as exc:
+            return False, f"备份失败：{exc}"
+        except Exception as exc:
+            return False, f"备份失败：{exc}"
+        size_kb = info.total_bytes / 1024.0
+        return True, f"已备份到 {info.path.name}（{size_kb:.1f} KB，{len(info.files)} 个文件）"
+
+    def _import_backup(self):
+        data_dir = self.catalog.user_path.parent
+        folder = backup_dir(data_dir)
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        path, _selected = QFileDialog.getOpenFileName(
+            self,
+            "选择备份文件",
+            str(folder),
+            "黄拉丁工具箱备份 (*.hlbackup)",
+        )
+        if not path:
+            return None
+        try:
+            info = inspect_backup(Path(path))
+        except BackupError as exc:
+            return False, f"无法读取备份：{exc}", False
+        confirm = BackupImportDialog(info, self)
+        if confirm.exec() != QDialog.Accepted:
+            return None
+        try:
+            result = import_backup(
+                data_dir,
+                Path(path),
+                mode=confirm.mode,
+                restore_clipboard=confirm.restore_clipboard,
+            )
+        except BackupError as exc:
+            return False, f"导入失败：{exc}", False
+        except Exception as exc:
+            return False, f"导入失败：{exc}", False
+        self._skip_save_on_quit = True
+        self._restart_requested = True
+        mode_text = "覆盖导入" if result.mode == "overwrite" else "合并导入"
+        return (
+            True,
+            f"已{mode_text} {len(result.restored)} 个文件，正在重新打开工具箱…",
+            True,
+        )
+
+    def _open_backups_dir(self) -> None:
+        data_dir = self.catalog.user_path.parent
+        folder = backup_dir(data_dir)
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+
     def open_app_settings(self) -> None:
         """设置面板：外观、交互、活动记录与清单，改动即时生效。"""
         report = self.catalog.activity_report("all")
@@ -1414,6 +1529,10 @@ class MainWindow(QWidget):
             on_preview_sound=self.preview_sound,
             hydration=self._hydration_for_settings(),
             on_water_record=self._record_drink,
+            on_backup=self._backup_data,
+            on_import_backup=self._import_backup,
+            on_open_backups=self._open_backups_dir,
+            backup_status=self._backup_status_text(),
         )
         dialog.set_clip_clear_callback(self._clear_clipboard_history)
         # 面板里每改一项就地预览：桌面上的小电脑当场上色/换壳/改大小
@@ -1421,6 +1540,12 @@ class MainWindow(QWidget):
         dialog.liveChanged.connect(self._on_settings_preview)
         outcome = dialog.exec()
         self._settings_dialog = None
+        if dialog.import_restart_requested:
+            # 导入回调已经写好数据，这里直接退出；旧内存状态绝不会在退出时覆盖它
+            self._skip_save_on_quit = True
+            self._restart_requested = True
+            self._quit_app()
+            return
         if dialog.reset_requested:
             answer = QMessageBox.question(
                 self,
@@ -2801,7 +2926,7 @@ class MainWindow(QWidget):
 
     def _save_window_geometry(self) -> None:
         """把窗口几何写进 state.json；值没变就不碰磁盘。"""
-        if not self._geometry_ready:
+        if self._skip_save_on_quit or not self._geometry_ready:
             return
         if not (self.isVisible() or self.isMinimized()):
             return

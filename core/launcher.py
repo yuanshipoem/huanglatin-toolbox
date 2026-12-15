@@ -42,11 +42,21 @@ def is_launchable(path: str | Path) -> bool:
 
 
 def icon_for_path(path: str | None) -> QIcon:
-    """提取文件在系统资源管理器中的图标。"""
+    """提取文件在系统资源管理器中的图标。
+
+    Windows 快捷方式（.lnk）交给 QFileIconProvider 时，Qt 往往只拿到
+    32px 级的小图，放到 52px 卡片上会明显发糊；先解析快捷方式目标，
+    再从真实 exe/文件取图标，就能拿到 256px 的高清图标。
+    """
     if not path or not Path(path).exists():
         return QIcon()
+    source = Path(path)
+    if source.suffix.lower() == ".lnk":
+        resolved = QFileInfo(str(source)).symLinkTarget()
+        if resolved and Path(resolved).exists():
+            source = Path(resolved)
     provider = QFileIconProvider()
-    icon = provider.icon(QFileInfo(path))
+    icon = provider.icon(QFileInfo(str(source)))
     return icon if not icon.isNull() else QIcon()
 
 

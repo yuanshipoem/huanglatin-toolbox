@@ -78,6 +78,7 @@ from PySide6.QtCore import QEventLoop, Qt, QTimer
 from PySide6.QtGui import QFont, QGuiApplication, QIcon
 from PySide6.QtWidgets import QApplication, QMessageBox
 
+from core.backup import auto_backup
 from core.models import Catalog
 from ui.main_window import MainWindow
 from ui.single_instance import SingleInstance
@@ -141,6 +142,9 @@ def main() -> None:
                 "它可能正卡在某个对话框里——请在任务管理器里结束 python.exe 后重试。",
             )
         sys.exit(0)
+
+    # 自动备份是纯文件操作，放在创建主窗口前；失败不影响启动
+    auto_backup(DATA_DIR)
 
     catalog = Catalog(
         default_path=ROOT / "data" / "tools.json",
@@ -235,7 +239,30 @@ def main() -> None:
     else:
         do_start()
 
-    sys.exit(app.exec())
+    exit_code = app.exec()
+    window = state.get("window")
+    if window is not None and bool(getattr(window, "_restart_requested", False)):
+        # 导入备份后重新拉起一份干净的进程，避免旧内存状态覆盖刚写入的数据。
+        # 同一份数据目录的 --data-dir 等参数原样带过去。
+        import subprocess
+
+        frozen = bool(getattr(sys, "frozen", False))
+        if frozen:
+            command = [sys.executable] + list(sys.argv[1:])
+            workdir = str(Path(sys.executable).resolve().parent)
+        else:
+            command = [sys.executable, str(ROOT / "main.py")] + list(sys.argv[1:])
+            workdir = str(ROOT)
+        try:
+            subprocess.Popen(
+                command,
+                cwd=workdir,
+                env=os.environ.copy(),
+                close_fds=True,
+            )
+        except OSError as exc:
+            print(f"无法重新启动工具箱：{exc}", file=sys.stderr)
+    sys.exit(exit_code)
 
 
 if __name__ == "__main__":

@@ -38,6 +38,7 @@ huanglatin_toolbox/
 │   ├── models.py           # Tool / Category / Catalog 数据模型与 CRUD
 │   ├── state.py            # 本机状态（统计 / 界面偏好）读写与旧数据迁移
 │   ├── clipboard.py        # 剪贴板历史：监听、去重、持久化、写回（与悬浮球解耦）
+│   ├── backup.py           # 数据备份/迁移：.hlbackup 导出校验、合并/覆盖导入、自动备份
 │   ├── storage.py          # 原子写入、上一版备份、坏文件隔离
 │   ├── paths.py            # 数据目录定位：APPDATA / --data-dir / 旧数据迁移
 │   ├── update.py           # 轻量更新检查：版本比较、清单解析、HTTPS 抓取
@@ -106,6 +107,7 @@ clipboard_panel.json         # 粘贴面板上次拖放的位置（自动生成�
 agent_activity.json          # Agent 忙碌区段与完成事件（自动生成）
 hydration.json               # 喝水记录与提醒设置（自动生成，只留最近 7 天）
 weather_cache.json           # 天气缓存（自动生成）
+backups/                     # .hlbackup 备份；auto-* 为自动备份，pre-import-* 为导入前安全备份
 crash.log                    # 崩溃堆栈（自动生成）
 agents/                      # 自报心跳目录（可选，任何 agent 可写）
 ```
@@ -128,9 +130,12 @@ agents/                      # 自报心跳目录（可选，任何 agent 可写
   （两个进程写同一份状态文件，才是真正的数据风险）。
 - **空闲不耗电**：硬件页只在可见时跑 60fps 时钟与采样，离开页面即停表；
   温度探测（每次都要起 `nvidia-smi` 与 PowerShell）同样只在页面打开时进行。
+- **备份与迁移**：`.hlbackup` 是带 `manifest.json` 与逐文件 SHA-256 的 ZIP，仅允许白名单数据文件；
+  读取时检查清单、版本、文件集合、单文件/总解压大小与校验值，写入目标为原子 JSON。
+  导入前自动生成 `pre-import-*.hlbackup`；剪贴板历史默认不导出、不恢复，只有显式勾选才处理。
+  自动备份在启动时按 7 天节流、最多保留 5 份，失败静默不阻塞启动。
 
 ## 后续可扩展
 
-- 拖拽排序分类与工具、收藏置顶已完成；后续可做标签分组- 多语言
 - 打包为单文件 exe、自动扫描 `tools/` 目录
 - Codex / Cursor 等来源的原生读取

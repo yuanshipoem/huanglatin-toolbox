@@ -437,11 +437,19 @@ def themed_tint(color_name: str) -> tuple[str, str, str]:
 
 
 def device_pixel_ratio() -> float:
-    """返回当前屏幕的设备像素比（100% 缩放时为 1）。"""
+    """返回当前窗口所在屏幕的设备像素比（100% 缩放时为 1）。
+
+    注意：QApplication.devicePixelRatio() 在部分多屏/高缩放环境下会返回
+    异常的全局值（实测 1.25 缩放的屏幕上返回 3.0），会让位图请求尺寸与
+    实际绘制尺寸对不上，所以这里以焦点窗口/主屏的屏幕 DPR 为准。
+    """
     app = QGuiApplication.instance()
-    if app is not None:
-        return max(1.0, float(app.devicePixelRatio()))
-    screen = QGuiApplication.primaryScreen()
+    if app is None:
+        return 1.0
+    window = app.focusWindow()
+    screen = window.screen() if window is not None else None
+    if screen is None:
+        screen = app.primaryScreen()
     return max(1.0, float(screen.devicePixelRatio())) if screen else 1.0
 
 

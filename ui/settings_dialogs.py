@@ -14,6 +14,7 @@ from PySide6.QtCore import Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QFont
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 from PySide6.QtWidgets import (
+    QCheckBox,
     QFileDialog,
     QFrame,
     QGridLayout,
@@ -79,10 +80,21 @@ class AppSettingsDialog(_DialogBase):
         on_preview_sound=None,
         hydration: Optional[dict] = None,
         on_water_record=None,
+        on_backup=None,
+        on_import_backup=None,
+        on_open_backups=None,
+        backup_status: str = "",
     ):
         super().__init__("设置", "改动会保存在本机数据目录（state.json / user_tools.json），不联网、不上传。", parent, width=560)
         self.reset_requested = False
+        self.import_restart_requested = False
+        self.import_restart_message = ""
         self._on_clear_activity = on_clear_activity
+        self._on_backup = on_backup
+        self._on_import_backup = on_import_backup
+        self._on_open_backups = on_open_backups
+        self._backup_status = str(backup_status or "")
+        self._backup_include_clipboard = False
         self._hydration = dict(hydration or {})
         self._on_water_record = on_water_record
         self._ui = dict(ui or {})
@@ -969,6 +981,55 @@ class AppSettingsDialog(_DialogBase):
         body.addWidget(log_row)
         layout.addWidget(card)
 
+        card, body = self._section_card("备份与迁移")
+        p = Theme.palette()
+        self.backup_status_label = QLabel(
+            self._backup_status or "还没有备份。建议先做一份备份，再继续折腾。"
+        )
+        self.backup_status_label.setWordWrap(True)
+        self.backup_status_label.setStyleSheet(
+            f"color:{p.text_secondary}; font-size:11px;"
+        )
+        body.addWidget(self.backup_status_label)
+        backup_note = QLabel(
+            "备份是一个 .hlbackup 文件（清单、主题、使用记录、喝水、天气、Agent 活动），"
+            "不含程序本体；导入前会自动保存当前数据，导入后工具箱会自动重新打开。"
+        )
+        backup_note.setWordWrap(True)
+        backup_note.setStyleSheet(
+            f"color:{p.text_tertiary}; font-size:11px;"
+        )
+        body.addWidget(backup_note)
+        self.backup_clip_check = QCheckBox("同时备份剪贴板历史（敏感）")
+        self.backup_clip_check.setChecked(self._backup_include_clipboard)
+        self.backup_clip_check.toggled.connect(self._on_backup_clip_toggled)
+        body.addWidget(self.backup_clip_check)
+        backup_row = QWidget()
+        backup_layout = QHBoxLayout(backup_row)
+        backup_layout.setContentsMargins(0, 4, 0, 0)
+        backup_layout.setSpacing(8)
+        self.backup_button = QPushButton("立即备份")
+        self.backup_button.setObjectName("small")
+        self.backup_button.setCursor(Qt.PointingHandCursor)
+        self.backup_button.clicked.connect(self._do_backup)
+        self.backup_button.setEnabled(self._on_backup is not None)
+        self.import_backup_button = QPushButton("导入备份…")
+        self.import_backup_button.setObjectName("small")
+        self.import_backup_button.setCursor(Qt.PointingHandCursor)
+        self.import_backup_button.clicked.connect(self._do_import_backup)
+        self.import_backup_button.setEnabled(self._on_import_backup is not None)
+        open_backups_button = QPushButton("打开备份目录")
+        open_backups_button.setObjectName("small")
+        open_backups_button.setCursor(Qt.PointingHandCursor)
+        open_backups_button.clicked.connect(self._open_backups)
+        open_backups_button.setEnabled(self._on_open_backups is not None)
+        backup_layout.addWidget(self.backup_button)
+        backup_layout.addWidget(self.import_backup_button)
+        backup_layout.addWidget(open_backups_button)
+        backup_layout.addStretch(1)
+        body.addWidget(backup_row)
+        layout.addWidget(card)
+
         card, body = self._section_card("清单")
         name_label = QLabel("应用名称")
         name_label.setObjectName("fieldLabel")
@@ -1172,6 +1233,64 @@ class AppSettingsDialog(_DialogBase):
         if self._on_clear_activity is not None:
             self._on_clear_activity()
 
+    def _on_backup_clip_toggled(self, checked: bool) -> None:
+        self._backup_include_clipboard = bool(checked)
+
+    def set_backup_status(self, text: str, ok: bool = True) -> None:
+        self._backup_status = str(text or "")
+        label = getattr(self, "backup_status_label", None)
+        if label is not None:
+            p = Theme.palette()
+            label.setText(self._backup_status or "还没有备份。")
+            label.setStyleSheet(
+                f"color:{p.text_secondary if ok else '#C0403F'}; font-size:11px;"
+            )
+
+    def _do_backup(self) -> None:
+        if self._on_backup is None:
+            return
+        try:
+            outcome = self._on_backup(bool(self._backup_include_clipboard))
+        except Exception as exc:  # 界面回调失败不该让设置面板崩掉
+            outcome = (False, f"备份失败：{exc}")
+        ok, message = True, ""
+        if isinstance(outcome, tuple) and outcome:
+            ok = bool(outcome[0])
+            if len(outcome) > 1:
+                message = str(outcome[1] or "")
+        elif isinstance(outcome, str):
+            message = outcome
+        if message:
+            self.set_backup_status(message, ok)
+
+    def _do_import_backup(self) -> None:
+        if self._on_import_backup is None:
+            return
+        try:
+            outcome = self._on_import_backup()
+        except Exception as exc:
+            outcome = (False, f"导入失败：{exc}", False)
+        ok, message, restart = True, "", False
+        if isinstance(outcome, tuple):
+            if outcome:
+                ok = bool(outcome[0])
+            if len(outcome) > 1:
+                message = str(outcome[1] or "")
+            if len(outcome) > 2:
+                restart = bool(outcome[2])
+        elif isinstance(outcome, str):
+            message = outcome
+        if message:
+            self.set_backup_status(message, ok)
+        if ok and restart:
+            self.import_restart_requested = True
+            self.import_restart_message = message
+            self.reject()
+
+    def _open_backups(self) -> None:
+        if self._on_open_backups is not None:
+            self._on_open_backups()
+
     def _open_log_dir(self) -> None:
         """把崩溃日志所在的目录交给资源管理器；打不开也不弹错误。"""
         try:
@@ -1290,6 +1409,90 @@ class AppSettingsDialog(_DialogBase):
             "clip_exclude_apps": self.clip_exclude_edit.text().strip(),
             "clip_clear_on_exit": self.clip_clear_switch.isChecked(),
         }
+
+
+class BackupImportDialog(_DialogBase):
+    """导入前确认：展示备份内容，选择合并/覆盖，以及是否恢复剪贴板历史。"""
+
+    def __init__(self, info, parent: Optional[QWidget] = None):
+        super().__init__(
+            "导入备份",
+            "先确认备份里有什么，再选择合并或覆盖；导入前会自动保存当前数据。",
+            parent,
+            width=520,
+        )
+        self.info = info
+        self.mode = "merge"
+        self.restore_clipboard = False
+        p = Theme.palette()
+
+        def row(title: str, value: str) -> None:
+            label = QLabel(f"<b>{title}</b>　{value}")
+            label.setWordWrap(True)
+            label.setTextFormat(Qt.RichText)
+            label.setStyleSheet(f"color:{p.text_secondary}; font-size:12px;")
+            self.root.addWidget(label)
+
+        app_name = str(getattr(info, "app_name", "") or "未知应用")
+        version = str(getattr(info, "app_version", "") or "未知")
+        created = str(getattr(info, "created_at", "") or "未知时间")
+        if created:
+            created = created.replace("T", " ")[:19]
+        row("来源", f"{app_name} · 程序版本 {version} · 导出时间 {created}")
+        files = list(getattr(info, "files", []) or [])
+        row(
+            "内容",
+            f"{int(getattr(info, 'categories', 0))} 个分类 · "
+            f"{int(getattr(info, 'tools', 0))} 个工具 · "
+            f"{int(getattr(info, 'launches', 0))} 次启动 · "
+            f"{int(getattr(info, 'drinks', 0))} 条喝水记录",
+        )
+        row("包含文件", "、".join(files) if files else "（无）")
+        kb = max(0.1, float(getattr(info, "total_bytes", 0) or 0) / 1024.0)
+        row("数据大小", f"{kb:.1f} KB")
+
+        includes_clipboard = bool(getattr(info, "includes_clipboard", False))
+        self.clip_check = None
+        if includes_clipboard:
+            self.clip_check = QCheckBox(
+                f"同时恢复剪贴板历史（{int(getattr(info, 'clipboard_items', 0))} 条，可能含敏感内容）"
+            )
+            self.root.addWidget(self.clip_check)
+        else:
+            note = QLabel("这个备份不包含剪贴板历史。")
+            note.setStyleSheet(f"color:{p.text_tertiary}; font-size:11.5px;")
+            self.root.addWidget(note)
+
+        warning = QLabel(
+            "合并导入：保留本机已有内容，只补充备份里的新条目。\n"
+            "覆盖导入：用备份中的数据替换同名本机文件（导入前会自动备份当前数据）。\n"
+            "导入完成后，工具箱会自动重新打开以加载新数据。"
+        )
+        warning.setWordWrap(True)
+        warning.setStyleSheet(f"color:{p.text_secondary}; font-size:11.5px;")
+        self.root.addWidget(warning)
+        # 让多余高度落在底部，而不是把每行说明文字拉开
+        self.root.addStretch(1)
+
+        self.footer.addStretch()
+        cancel = QPushButton("取消")
+        cancel.setObjectName("secondary")
+        cancel.clicked.connect(self.reject)
+        overwrite = QPushButton("覆盖导入")
+        overwrite.setObjectName("secondary")
+        overwrite.clicked.connect(lambda _c=False: self._choose("overwrite"))
+        merge = QPushButton("合并导入")
+        merge.setObjectName("primary")
+        merge.setDefault(True)
+        merge.clicked.connect(lambda _c=False: self._choose("merge"))
+        self.footer.addWidget(cancel)
+        self.footer.addWidget(overwrite)
+        self.footer.addWidget(merge)
+
+    def _choose(self, mode: str) -> None:
+        self.mode = "overwrite" if mode == "overwrite" else "merge"
+        self.restore_clipboard = bool(self.clip_check is not None and self.clip_check.isChecked())
+        self.accept()
 
 
 class AboutDialog(_DialogBase):

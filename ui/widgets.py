@@ -1969,6 +1969,7 @@ class _DialogBase(QDialog):
             f"QFrame#dialogShell {{ background:{p.window}; border:1px solid {p.border}; border-radius:14px; }}"
             f"QLabel#dialogTitle {{ font-size:18px; font-weight:600; color:{p.text}; }}"
             f"QLabel#dialogDesc {{ color:{p.text_secondary}; font-size:12px; }}"
+            f"QCheckBox {{ color:{p.text_secondary}; font-size:12px; spacing:7px; }}"
             f"QLabel#fieldLabel {{ color:{p.text_secondary}; font-size:12px; font-weight:600; }}"
             f"QLineEdit#field, QComboBox#field, QPlainTextEdit#field {{ background:{p.surface}; color:{p.text}; "
             f"border:1px solid {p.border}; border-radius:9px; padding:8px 11px; }}"
@@ -2030,6 +2031,9 @@ class _DialogBase(QDialog):
         desc_label = QLabel(description)
         desc_label.setObjectName("dialogDesc")
         desc_label.setWordWrap(True)
+        # 自动高度对话框里，说明文字只能占自己的行高，不能把剩余空间吃掉
+        # 变成标题与正文之间的大空档。
+        desc_label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
         shell_layout.addWidget(desc_label)
 
         # 内容区可滚动：窗口再小，标题栏和底部按钮也不会被挤出屏幕

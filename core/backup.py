@@ -1,0 +1,705 @@
+"""数据备份与迁移：把本机数据打成可校验的 .hlbackup 压缩包，并能预览与导入。
+
+备份只包含用户自己的数据文件，不包含程序代码、工具本体、日志转储和 .bak。
+剪贴板历史属于敏感内容，默认不放进备份，只有明确选择时才写入。
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import os
+import tempfile
+import time
+import zipfile
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from .models import APP_VERSION
+from .storage import atomic_write_json, read_json_object
+
+ARCHIVE_FORMAT = "huanglatin-toolbox-backup"
+ARCHIVE_VERSION = 1
+ARCHIVE_EXT = ".hlbackup"
+BACKUP_DIR_NAME = "backups"
+AUTO_EVERY_DAYS = 7
+AUTO_KEEP = 5
+MAX_MEMBER_BYTES = 48 * 1024 * 1024
+MAX_TOTAL_BYTES = 96 * 1024 * 1024
+
+CORE_FILES = (
+    "user_tools.json",
+    "state.json",
+    "hydration.json",
+    "weather_cache.json",
+    "agent_activity.json",
+)
+CLIPBOARD_FILES = ("clipboard_history.json", "clipboard_panel.json")
+ALLOWED_FILES = CORE_FILES + CLIPBOARD_FILES
+
+MAX_SEGMENTS = 1200
+MAX_EVENTS = 600
+MAX_CLIP_ITEMS = 100
+MAX_DAY_RECORDS = 200
+
+
+class BackupError(Exception):
+    """备份文件不可用或导入失败；消息直接给用户看。"""
+
+
+@dataclass
+class BackupInfo:
+    path: Path
+    archive_version: int
+    app_version: str
+    created_at: str
+    includes_clipboard: bool
+    files: List[str]
+    total_bytes: int
+    app_name: str = ""
+    categories: int = 0
+    tools: int = 0
+    launches: int = 0
+    history: int = 0
+    drinks: int = 0
+    has_state: bool = False
+    has_hydration: bool = False
+    has_weather: bool = False
+    has_activity: bool = False
+    clipboard_items: int = 0
+
+
+@dataclass
+class ImportResult:
+    info: BackupInfo
+    mode: str
+    restored: List[str]
+    skipped_clipboard: bool
+    safety_backup: Optional[Path] = None
+
+
+def _int_or_zero(value: Any) -> int:
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _now_iso() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _read_json_bytes(raw: bytes, name: str) -> Dict[str, Any]:
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise BackupError(f"备份中的 {name} 不是有效的 JSON：{exc}") from exc
+    if not isinstance(data, dict):
+        raise BackupError(f"备份中的 {name} 结构不正确")
+    return data
+
+
+def _collect_files(data_dir: Path, include_clipboard: bool) -> Dict[str, bytes]:
+    names = CORE_FILES + (CLIPBOARD_FILES if include_clipboard else ())
+    files: Dict[str, bytes] = {}
+    total = 0
+    for name in names:
+        path = data_dir / name
+        if not path.is_file():
+            continue
+        try:
+            raw = path.read_bytes()
+        except OSError as exc:
+            raise BackupError(f"读取 {name} 失败：{exc}") from exc
+        if len(raw) > MAX_MEMBER_BYTES:
+            raise BackupError(f"{name} 太大（{len(raw) / 1024 / 1024:.1f} MB），无法放进备份")
+        total += len(raw)
+        if total > MAX_TOTAL_BYTES:
+            raise BackupError("本机数据超过备份大小上限，无法导出")
+        files[name] = raw
+    if not files:
+        raise BackupError("数据目录里还没有可以备份的内容")
+    return files
+
+
+def _summary_from_files(files: Dict[str, bytes]) -> Dict[str, Any]:
+    summary: Dict[str, Any] = {
+        "app_name": "",
+        "categories": 0,
+        "tools": 0,
+        "launches": 0,
+        "history": 0,
+        "drinks": 0,
+        "has_state": "state.json" in files,
+        "has_hydration": "hydration.json" in files,
+        "has_weather": "weather_cache.json" in files,
+        "has_activity": "agent_activity.json" in files,
+        "clipboard_items": 0,
+    }
+    if "user_tools.json" in files:
+        data = _read_json_bytes(files["user_tools.json"], "user_tools.json")
+        summary["app_name"] = str(data.get("appName") or "")
+        categories = data.get("categories")
+        if isinstance(categories, list):
+            summary["categories"] = len(categories)
+            tools = 0
+            for category in categories:
+                if isinstance(category, dict) and isinstance(category.get("tools"), list):
+                    tools += len(category["tools"])
+            summary["tools"] = tools
+    if "state.json" in files:
+        data = _read_json_bytes(files["state.json"], "state.json")
+        usage = data.get("usage")
+        if isinstance(usage, dict):
+            launches = 0
+            for item in usage.values():
+                if isinstance(item, dict):
+                    try:
+                        launches += max(0, int(item.get("count") or 0))
+                    except (TypeError, ValueError):
+                        pass
+            summary["launches"] = launches
+        history = data.get("history")
+        if isinstance(history, list):
+            summary["history"] = len(history)
+    if "hydration.json" in files:
+        data = _read_json_bytes(files["hydration.json"], "hydration.json")
+        logs = data.get("logs")
+        if isinstance(logs, dict):
+            drinks = 0
+            for day in logs.values():
+                if isinstance(day, list):
+                    drinks += len(day)
+            summary["drinks"] = drinks
+    if "clipboard_history.json" in files:
+        data = _read_json_bytes(files["clipboard_history.json"], "clipboard_history.json")
+        items = data.get("items")
+        if isinstance(items, list):
+            summary["clipboard_items"] = len(items)
+    return summary
+
+
+def _manifest(files: Dict[str, bytes], include_clipboard: bool) -> Dict[str, Any]:
+    entries = []
+    for name in sorted(files):
+        raw = files[name]
+        entries.append(
+            {
+                "name": name,
+                "size": len(raw),
+                "sha256": hashlib.sha256(raw).hexdigest(),
+            }
+        )
+    return {
+        "format": ARCHIVE_FORMAT,
+        "version": ARCHIVE_VERSION,
+        "app_version": APP_VERSION,
+        "created_at": _now_iso(),
+        "includes_clipboard": bool(include_clipboard),
+        "summary": _summary_from_files(files),
+        "files": entries,
+    }
+
+
+def _ensure_destination(path: Path) -> Path:
+    path = path.expanduser()
+    if path.suffix.lower() != ARCHIVE_EXT:
+        path = path.with_name(path.name + ARCHIVE_EXT)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def export_backup(data_dir: Path, destination: Path, include_clipboard: bool = False) -> BackupInfo:
+    """把数据目录里的用户数据导出为一个 .hlbackup 文件。"""
+    data_dir = Path(data_dir)
+    destination = _ensure_destination(Path(destination))
+    files = _collect_files(data_dir, include_clipboard)
+    manifest = _manifest(files, include_clipboard)
+
+    tmp_fd, tmp_name = tempfile.mkstemp(prefix=".hlt-backup-", suffix=".tmp", dir=str(destination.parent))
+    os.close(tmp_fd)
+    tmp_path = Path(tmp_name)
+    try:
+        with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr(
+                "manifest.json",
+                json.dumps(manifest, ensure_ascii=False, indent=2),
+            )
+            for name in sorted(files):
+                zf.writestr(name, files[name])
+        os.replace(tmp_path, destination)
+    except OSError as exc:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise BackupError(f"写入备份失败：{exc}") from exc
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+    summary = manifest["summary"]
+    return BackupInfo(
+        path=destination,
+        archive_version=ARCHIVE_VERSION,
+        app_version=str(manifest.get("app_version") or ""),
+        created_at=str(manifest.get("created_at") or ""),
+        includes_clipboard=include_clipboard,
+        files=sorted(files),
+        total_bytes=sum(len(raw) for raw in files.values()),
+        app_name=str(summary.get("app_name") or ""),
+        categories=int(summary.get("categories") or 0),
+        tools=int(summary.get("tools") or 0),
+        launches=int(summary.get("launches") or 0),
+        history=int(summary.get("history") or 0),
+        drinks=int(summary.get("drinks") or 0),
+        has_state=bool(summary.get("has_state")),
+        has_hydration=bool(summary.get("has_hydration")),
+        has_weather=bool(summary.get("has_weather")),
+        has_activity=bool(summary.get("has_activity")),
+        clipboard_items=int(summary.get("clipboard_items") or 0),
+    )
+
+
+def _read_archive(path: Path) -> Tuple[BackupInfo, Dict[str, bytes], Dict[str, Any]]:
+    path = Path(path)
+    if not path.is_file():
+        raise BackupError("找不到这个备份文件")
+    try:
+        with zipfile.ZipFile(path) as zf:
+            names = zf.namelist()
+            if "manifest.json" not in names:
+                raise BackupError("这不是黄拉丁工具箱的备份文件（缺少 manifest）")
+            if len(names) > len(ALLOWED_FILES) + 1:
+                raise BackupError("备份里包含多余的条目")
+            try:
+                manifest_raw = zf.read("manifest.json")
+            except (OSError, zipfile.BadZipFile, KeyError) as exc:
+                raise BackupError(f"读取备份清单失败：{exc}") from exc
+            if len(manifest_raw) > 512 * 1024:
+                raise BackupError("备份清单异常大")
+            try:
+                manifest = json.loads(manifest_raw.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError) as exc:
+                raise BackupError(f"备份清单不是有效的 JSON：{exc}") from exc
+            if not isinstance(manifest, dict):
+                raise BackupError("备份清单结构不正确")
+            if manifest.get("format") != ARCHIVE_FORMAT:
+                raise BackupError("备份格式不受支持")
+            try:
+                version = int(manifest.get("version") or 0)
+            except (TypeError, ValueError):
+                version = 0
+            if version < 1:
+                raise BackupError("备份版本号不正确")
+            if version > ARCHIVE_VERSION:
+                raise BackupError("这个备份来自更新版本的工具箱，请先更新程序再导入")
+            entries = manifest.get("files")
+            if not isinstance(entries, list):
+                raise BackupError("备份清单缺少文件列表")
+            declared: Dict[str, Dict[str, Any]] = {}
+            for item in entries:
+                if not isinstance(item, dict):
+                    raise BackupError("备份清单中的文件条目不正确")
+                name = str(item.get("name") or "")
+                if name not in ALLOWED_FILES:
+                    raise BackupError(f"备份里包含未知文件：{name or '?'}")
+                if name in declared:
+                    raise BackupError(f"备份清单重复列出：{name}")
+                declared[name] = item
+            archive_members = set(names) - {"manifest.json"}
+            if archive_members != set(declared):
+                raise BackupError("备份清单与实际文件不一致")
+            includes_clipboard = bool(manifest.get("includes_clipboard"))
+            if any(name in CLIPBOARD_FILES for name in declared) and not includes_clipboard:
+                raise BackupError("备份包含剪贴板文件，但清单没有标注")
+            files: Dict[str, bytes] = {}
+            total = 0
+            for name in sorted(declared):
+                info = zf.getinfo(name)
+                if info.file_size > MAX_MEMBER_BYTES:
+                    raise BackupError(f"备份中的 {name} 超出大小限制")
+                try:
+                    with zf.open(name) as stream:
+                        raw = stream.read(MAX_MEMBER_BYTES + 1)
+                except (OSError, zipfile.BadZipFile, KeyError) as exc:
+                    raise BackupError(f"读取 {name} 失败：{exc}") from exc
+                if len(raw) > MAX_MEMBER_BYTES:
+                    raise BackupError(f"备份中的 {name} 超出大小限制")
+                total += len(raw)
+                if total > MAX_TOTAL_BYTES:
+                    raise BackupError("备份解压后超出大小限制")
+                expected_size = declared[name].get("size")
+                expected_hash = str(declared[name].get("sha256") or "")
+                if expected_size is not None and int(expected_size) != len(raw):
+                    raise BackupError(f"{name} 的大小与清单不一致")
+                if hashlib.sha256(raw).hexdigest() != expected_hash:
+                    raise BackupError(f"{name} 的校验值不一致，文件可能损坏")
+                _read_json_bytes(raw, name)
+                files[name] = raw
+    except BackupError:
+        raise
+    except (OSError, zipfile.BadZipFile, zipfile.LargeZipFile) as exc:
+        raise BackupError(f"无法读取备份：{exc}") from exc
+
+    summary = manifest.get("summary")
+    if not isinstance(summary, dict):
+        summary = _summary_from_files(files)
+    info = BackupInfo(
+        path=path,
+        archive_version=version,
+        app_version=str(manifest.get("app_version") or ""),
+        created_at=str(manifest.get("created_at") or ""),
+        includes_clipboard=includes_clipboard,
+        files=sorted(files),
+        total_bytes=sum(len(raw) for raw in files.values()),
+        app_name=str(summary.get("app_name") or ""),
+        categories=_int_or_zero(summary.get("categories")),
+        tools=_int_or_zero(summary.get("tools")),
+        launches=_int_or_zero(summary.get("launches")),
+        history=_int_or_zero(summary.get("history")),
+        drinks=_int_or_zero(summary.get("drinks")),
+        has_state=bool(summary.get("has_state")),
+        has_hydration=bool(summary.get("has_hydration")),
+        has_weather=bool(summary.get("has_weather")),
+        has_activity=bool(summary.get("has_activity")),
+        clipboard_items=_int_or_zero(summary.get("clipboard_items")),
+    )
+    return info, files, manifest
+
+
+def inspect_backup(path: Path) -> BackupInfo:
+    """只读取并校验备份，返回摘要；不修改任何本机数据。"""
+    info, _files, _manifest = _read_archive(path)
+    return info
+
+
+def _unique_json_list(*lists: Any) -> List[Any]:
+    result: List[Any] = []
+    seen = set()
+    for items in lists:
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            try:
+                key = json.dumps(item, ensure_ascii=False, sort_keys=True)
+            except (TypeError, ValueError):
+                key = repr(item)
+            if key not in seen:
+                seen.add(key)
+                result.append(copy.deepcopy(item))
+    return result
+
+
+def _fill_missing(base: Dict[str, Any], incoming: Dict[str, Any]) -> Dict[str, Any]:
+    """合并字典：保留本机已有值，只补充本机没有的键。"""
+    result = copy.deepcopy(base)
+    for key, value in incoming.items():
+        if key not in result:
+            result[key] = copy.deepcopy(value)
+        elif isinstance(result[key], dict) and isinstance(value, dict):
+            result[key] = _fill_missing(result[key], value)
+    return result
+
+
+def _merge_catalog(local: Dict[str, Any], incoming: Dict[str, Any]) -> Dict[str, Any]:
+    result = copy.deepcopy(local)
+    for key in ("appName", "subtitle"):
+        if not result.get(key) and incoming.get(key):
+            result[key] = incoming[key]
+    if isinstance(local.get("settings"), dict) and isinstance(incoming.get("settings"), dict):
+        result["settings"] = _fill_missing(local["settings"], incoming["settings"])
+    elif not result.get("settings") and isinstance(incoming.get("settings"), dict):
+        result["settings"] = copy.deepcopy(incoming["settings"])
+    result.setdefault("version", incoming.get("version", 2))
+    local_categories = result.get("categories")
+    if not isinstance(local_categories, list):
+        local_categories = []
+        result["categories"] = local_categories
+    by_id: Dict[str, Dict[str, Any]] = {}
+    for category in local_categories:
+        if isinstance(category, dict) and category.get("id"):
+            by_id[str(category["id"])] = category
+    for incoming_category in incoming.get("categories") or []:
+        if not isinstance(incoming_category, dict):
+            continue
+        cid = str(incoming_category.get("id") or "")
+        local_category = by_id.get(cid)
+        if local_category is None:
+            cloned = copy.deepcopy(incoming_category)
+            local_categories.append(cloned)
+            if cid:
+                by_id[cid] = cloned
+            continue
+        local_tools = local_category.get("tools")
+        if not isinstance(local_tools, list):
+            local_tools = []
+            local_category["tools"] = local_tools
+        tools_by_id: Dict[str, Dict[str, Any]] = {}
+        for tool in local_tools:
+            if isinstance(tool, dict) and tool.get("id"):
+                tools_by_id[str(tool["id"])] = tool
+        for incoming_tool in incoming_category.get("tools") or []:
+            if not isinstance(incoming_tool, dict):
+                continue
+            tid = str(incoming_tool.get("id") or "")
+            if tid and tid in tools_by_id:
+                existing = tools_by_id[tid]
+                for key, value in incoming_tool.items():
+                    if key not in existing:
+                        existing[key] = copy.deepcopy(value)
+            else:
+                cloned_tool = copy.deepcopy(incoming_tool)
+                local_tools.append(cloned_tool)
+                if tid:
+                    tools_by_id[tid] = cloned_tool
+    return result
+
+
+def _merge_state(local: Dict[str, Any], incoming: Dict[str, Any]) -> Dict[str, Any]:
+    result: Dict[str, Any] = {}
+    for key in ("ui", "usage", "history", "sessions"):
+        lv = local.get(key)
+        iv = incoming.get(key)
+        if isinstance(lv, dict) and isinstance(iv, dict):
+            if key == "usage":
+                usage = _fill_missing(lv, iv)
+                for tool_id, item in iv.items():
+                    if tool_id in lv and isinstance(lv[tool_id], dict) and isinstance(item, dict):
+                        merged = dict(usage[tool_id])
+                        try:
+                            merged["count"] = max(int(lv[tool_id].get("count", 0)), int(item.get("count", 0)))
+                        except (TypeError, ValueError):
+                            pass
+                        try:
+                            merged["last"] = max(float(lv[tool_id].get("last", 0)), float(item.get("last", 0)))
+                        except (TypeError, ValueError):
+                            pass
+                        usage[tool_id] = merged
+                result[key] = usage
+            else:
+                result[key] = _fill_missing(lv, iv)
+        elif lv is None and iv is not None:
+            result[key] = copy.deepcopy(iv)
+        elif isinstance(lv, list) and isinstance(iv, list):
+            result[key] = _unique_json_list(lv, iv)
+        elif lv is not None:
+            result[key] = copy.deepcopy(lv)
+        elif iv is not None:
+            result[key] = copy.deepcopy(iv)
+    for key, value in local.items():
+        if key not in result:
+            result[key] = copy.deepcopy(value)
+    return result
+
+
+def _merge_hydration(local: Dict[str, Any], incoming: Dict[str, Any]) -> Dict[str, Any]:
+    result = copy.deepcopy(local)
+    if isinstance(local.get("settings"), dict) and isinstance(incoming.get("settings"), dict):
+        result["settings"] = _fill_missing(local["settings"], incoming["settings"])
+    elif not result.get("settings") and isinstance(incoming.get("settings"), dict):
+        result["settings"] = copy.deepcopy(incoming["settings"])
+    result.setdefault("version", incoming.get("version", 1))
+    logs_in = incoming.get("logs")
+    if isinstance(logs_in, dict):
+        logs = result.get("logs")
+        if not isinstance(logs, dict):
+            logs = {}
+            result["logs"] = logs
+        for day, incoming_rows in logs_in.items():
+            if not isinstance(incoming_rows, list):
+                continue
+            rows = logs.get(day)
+            if not isinstance(rows, list):
+                rows = []
+                logs[day] = rows
+            seen = set()
+            merged: List[Dict[str, Any]] = []
+            for row in list(rows) + list(incoming_rows):
+                if not isinstance(row, dict):
+                    continue
+                try:
+                    key = (float(row.get("ts", 0)), int(row.get("amount", 0)))
+                except (TypeError, ValueError):
+                    continue
+                if key in seen:
+                    continue
+                seen.add(key)
+                merged.append(copy.deepcopy(row))
+            merged.sort(key=lambda item: float(item.get("ts", 0)))
+            logs[day] = merged[-MAX_DAY_RECORDS:]
+    return result
+
+
+def _merge_activity(local: Dict[str, Any], incoming: Dict[str, Any]) -> Dict[str, Any]:
+    result = copy.deepcopy(local)
+    result["version"] = max(int(result.get("version") or 1), int(incoming.get("version") or 1)) if isinstance(result.get("version"), (int, float)) else 1
+    segments = _unique_json_list(local.get("segments"), incoming.get("segments"))
+    segments.sort(key=lambda item: float(item.get("start", 0)) if isinstance(item, dict) else 0)
+    result["segments"] = segments[-MAX_SEGMENTS:]
+    events = _unique_json_list(local.get("events"), incoming.get("events"))
+    events.sort(key=lambda item: float(item.get("ts", 0)) if isinstance(item, dict) else 0)
+    result["events"] = events[-MAX_EVENTS:]
+    return result
+
+
+def _merge_clipboard(local: Dict[str, Any], incoming: Dict[str, Any]) -> Dict[str, Any]:
+    result = copy.deepcopy(local)
+    items = _unique_json_list(local.get("items"), incoming.get("items"))
+    items.sort(key=lambda item: float(item.get("ts", 0)) if isinstance(item, dict) else 0, reverse=True)
+    result["version"] = max(int(result.get("version") or 1), int(incoming.get("version") or 1)) if isinstance(result.get("version"), (int, float)) else 1
+    result["items"] = items[:MAX_CLIP_ITEMS]
+    return result
+
+
+def backup_dir(data_dir: Path) -> Path:
+    return Path(data_dir) / BACKUP_DIR_NAME
+
+
+def list_backups(data_dir: Path) -> List[Path]:
+    folder = backup_dir(data_dir)
+    if not folder.is_dir():
+        return []
+    try:
+        files = [p for p in folder.iterdir() if p.is_file() and p.suffix.lower() == ARCHIVE_EXT]
+    except OSError:
+        return []
+    files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    return files
+
+
+def auto_backup_due(data_dir: Path, now: Optional[float] = None, interval_days: float = AUTO_EVERY_DAYS) -> bool:
+    folder = backup_dir(data_dir)
+    if not folder.is_dir():
+        return True
+    now = time.time() if now is None else float(now)
+    latest = None
+    try:
+        for path in folder.iterdir():
+            if path.is_file() and path.name.startswith("auto-") and path.suffix.lower() == ARCHIVE_EXT:
+                try:
+                    mtime = path.stat().st_mtime
+                except OSError:
+                    continue
+                if latest is None or mtime > latest:
+                    latest = mtime
+    except OSError:
+        return True
+    if latest is None:
+        return True
+    return now - latest >= interval_days * 86400
+
+
+def auto_backup(data_dir: Path, now: Optional[float] = None, keep: int = AUTO_KEEP) -> Optional[BackupInfo]:
+    """到期时导出自动备份，只保留最近 keep 份；不到期或没有数据时返回 None。"""
+    data_dir = Path(data_dir)
+    if not auto_backup_due(data_dir, now):
+        return None
+    stamp = datetime.fromtimestamp(time.time() if now is None else float(now)).strftime("%Y%m%d-%H%M%S")
+    folder = backup_dir(data_dir)
+    folder.mkdir(parents=True, exist_ok=True)
+    destination = folder / f"auto-{stamp}{ARCHIVE_EXT}"
+    try:
+        info = export_backup(data_dir, destination, include_clipboard=False)
+    except BackupError:
+        return None
+    autos = []
+    try:
+        for path in folder.iterdir():
+            if path.is_file() and path.name.startswith("auto-") and path.suffix.lower() == ARCHIVE_EXT:
+                autos.append(path)
+    except OSError:
+        pass
+    autos.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    for old in autos[max(1, int(keep)):]:
+        try:
+            old.unlink()
+        except OSError:
+            pass
+    return info
+
+
+def import_backup(
+    data_dir: Path,
+    source: Path,
+    mode: str = "overwrite",
+    restore_clipboard: bool = False,
+) -> ImportResult:
+    """导入备份；导入前自动生成一份当前数据的安全备份。"""
+    if mode not in ("overwrite", "merge"):
+        raise ValueError("mode must be overwrite or merge")
+    data_dir = Path(data_dir)
+    info, files, _manifest = _read_archive(Path(source))
+
+    restore_names = [
+        name
+        for name in sorted(files)
+        if restore_clipboard or name not in CLIPBOARD_FILES
+    ]
+    skipped_clipboard = any(name in CLIPBOARD_FILES for name in files) and not restore_clipboard
+    if not restore_names:
+        raise BackupError("备份里只有剪贴板历史，而你没有选择恢复它")
+
+    safety_path: Optional[Path] = None
+    try:
+        existing = _collect_files(data_dir, include_clipboard=True)
+    except BackupError:
+        existing = {}
+    if existing:
+        folder = backup_dir(data_dir)
+        folder.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        safety_path = folder / f"pre-import-{stamp}{ARCHIVE_EXT}"
+        safety_path = export_backup(data_dir, safety_path, include_clipboard=True).path
+
+    restored: List[str] = []
+    for name in restore_names:
+        incoming = _read_json_bytes(files[name], name)
+        target = data_dir / name
+        if mode == "overwrite":
+            payload = incoming
+        else:
+            local_payload: Optional[Dict[str, Any]]
+            if target.exists():
+                local_payload, reason = read_json_object(target)
+                if local_payload is None:
+                    raise BackupError(f"本机 {name} 无法读取，已中止合并：{reason or '格式损坏'}")
+            else:
+                local_payload = None
+            if local_payload is None:
+                payload = incoming
+            elif name == "user_tools.json":
+                payload = _merge_catalog(local_payload, incoming)
+            elif name == "state.json":
+                payload = _merge_state(local_payload, incoming)
+            elif name == "hydration.json":
+                payload = _merge_hydration(local_payload, incoming)
+            elif name == "agent_activity.json":
+                payload = _merge_activity(local_payload, incoming)
+            elif name in CLIPBOARD_FILES:
+                payload = _merge_clipboard(local_payload, incoming) if name == "clipboard_history.json" else incoming
+            else:
+                # 天气缓存是按机器/时间生成的缓存，合并时保留本机已有缓存
+                payload = incoming if not local_payload else local_payload
+        try:
+            data_dir.mkdir(parents=True, exist_ok=True)
+            atomic_write_json(target, payload)
+        except OSError as exc:
+            raise BackupError(f"写入 {name} 失败：{exc}") from exc
+        restored.append(name)
+
+    if not restored:
+        raise BackupError("没有可导入的数据")
+    return ImportResult(
+        info=info,
+        mode=mode,
+        restored=restored,
+        skipped_clipboard=skipped_clipboard,
+        safety_backup=safety_path,
+    )
