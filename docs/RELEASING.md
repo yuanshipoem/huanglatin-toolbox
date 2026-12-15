@@ -17,7 +17,7 @@ python tools/build_release.py                # 生成 dist/黄拉丁工具箱.ex
 
 - **产物**：`dist/黄拉丁工具箱.exe`（onefile）、`dist/HuangLatinToolbox-Setup-<版本>.exe`（Inno Setup 6，按用户安装、不要求管理员）、`dist/SHA256SUMS.txt`。
 - **版本号**：唯一来源是 `core/models.py` 的 `APP_VERSION`，同时写入关于面板、`tools/version_info.py` 生成的 exe 版本资源与安装包版本。
-- **安装包**：`packaging/installer.iss`；配置了 `assets/logo.ico`，安装到 `{autopf}\黄拉丁工具箱`；卸载不会删除 `%APPDATA%\HuangLatinToolbox` 的用户数据。安装前脚本会强制结束仍在托盘中运行的旧版 `黄拉丁工具箱.exe`（避免旧程序锁住 exe 导致文件未替换），安装并写入新 exe 后立即校验文件版本与本次安装包版本一致，不一致会报错中止并提示先手动退出旧程序。
+- **安装包**：`packaging/installer.iss`；安装界面为简体中文（语言文件 `packaging/ChineseSimplified.isl` 随仓库保存）；配置了 `assets/logo.ico`，安装到 `{autopf}\黄拉丁工具箱`；卸载不会删除 `%APPDATA%\HuangLatinToolbox` 的用户数据。安装前脚本会强制结束仍在托盘中运行的旧版 `黄拉丁工具箱.exe`（避免旧程序锁住 exe 导致文件未替换），安装并写入新 exe 后立即校验文件版本与本次安装包版本一致，不一致会报错中止并提示先手动退出旧程序。
 - **代码签名**（可选）：`HUANGLATIN_SIGN_CERT`（.pfx 路径）+ `HUANGLATIN_SIGN_PASSWORD`，或 `HUANGLATIN_SIGN_THUMBPRINT` 使用证书存储；找不到证书时默认跳过，CI 发布用 `--require-sign` 强制要求。时间戳地址默认 `http://timestamp.digicert.com`，可用 `HUANGLATIN_SIGN_TIMESTAMP_URL` 覆盖。
 - **更新检查**：关于面板底部「检查更新」手动触发，只读 HTTPS 清单，不自动下载/安装。清单地址优先级：`core/update.py` 的 `UPDATE_MANIFEST_URL` > 环境变量 `HUANGLATIN_UPDATE_URL`；也可用 `python tools/make_update_manifest.py --version 1.4.2 --url https://…/HuangLatinToolbox-Setup-1.4.2.exe --notes-file notes.md --output dist/update.json` 生成清单。
 - **CI 发布**：`.github/workflows/release.yml` 在推送 `v*` 标签（或手动触发）时构建并上传产物；配置 `HUANGLATIN_SIGN_CERT_BASE64` / `HUANGLATIN_SIGN_PASSWORD` secrets 后自动签名。

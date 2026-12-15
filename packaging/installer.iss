@@ -36,12 +36,12 @@ VersionInfoVersion={#AppVersionNumeric}
 VersionInfoProductVersion={#AppVersionNumeric}
 VersionInfoDescription=黄拉丁工具箱 {#AppVersion} 安装程序
 VersionInfoProductName=黄拉丁工具箱
-; 需要中文安装界面时，把 ChineseSimplified.isl 放到 Inno Setup 的
-; Languages 目录后，取消下面这一行并改用该语言文件。
-; Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
+ShowLanguageDialog=no
 
 [Languages]
-Name: "english"; MessagesFile: "compiler:Default.isl"
+; 简体中文语言文件来自 Inno Setup 官方仓库，已随仓库保存，避免本机/CI 缺包。
+; 源：https://github.com/jrsoftware/issrc/blob/main/Files/Languages/ChineseSimplified.isl
+Name: "chinesesimplified"; MessagesFile: "ChineseSimplified.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: checkedonce
