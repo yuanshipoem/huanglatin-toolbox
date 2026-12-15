@@ -20,7 +20,7 @@ from .state import StateStore
 from .storage import atomic_write_json, quarantine, read_json_object
 
 # 版本号：关于面板与标题栏读取同一处，避免多处手改不一致
-APP_VERSION = "1.4.9"
+APP_VERSION = "1.5.0"
 
 # 使用记录的容量上限：只留最近的明细，避免 user_tools.json 无限膨胀
 ACTIVITY_LIMIT = 800
@@ -57,6 +57,7 @@ class Tool:
     version: str = ""      # 版本号，卡片悬浮框展示
     detail: str = ""       # 详细介绍，卡片悬浮框展示（可多行）
     favorite: bool = False  # 收藏置顶：显示时排在同分类其它工具之前
+    section_id: str = ""   # 所属分栏；空字符串表示“未分栏”
 
     @property
     def is_ready(self) -> bool:
@@ -83,6 +84,7 @@ class Tool:
             version=str(data.get("version") or ""),
             detail=str(data.get("detail") or ""),
             favorite=bool(data.get("favorite", False)),
+            section_id=str(data.get("section_id") or ""),
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -97,7 +99,28 @@ class Tool:
             "version": self.version,
             "detail": self.detail,
             "favorite": self.favorite,
+            "section_id": self.section_id,
         }
+
+
+@dataclass
+class Section:
+    """分类里的一个分栏（子分组），可自定义名称与说明。"""
+
+    id: str
+    name: str
+    description: str = ""
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "Section":
+        return cls(
+            id=str(data.get("id") or uuid.uuid4().hex[:10]),
+            name=str(data.get("name") or "未命名分栏"),
+            description=str(data.get("description") or ""),
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"id": self.id, "name": self.name, "description": self.description}
 
 
 @dataclass
@@ -110,6 +133,7 @@ class Category:
     description: str = ""
     color: str = "blue"
     tools: List[Tool] = field(default_factory=list)
+    sections: List[Section] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "Category":
@@ -120,7 +144,14 @@ class Category:
             description=str(data.get("description") or ""),
             color=str(data.get("color") or "blue"),
         )
-        category.tools = [Tool.from_dict(item, category.id) for item in data.get("tools", [])]
+        category.sections = [Section.from_dict(item) for item in data.get("sections", [])]
+        section_ids = {section.id for section in category.sections}
+        category.tools = []
+        for item in data.get("tools", []):
+            tool = Tool.from_dict(item, category.id)
+            if tool.section_id not in section_ids:
+                tool.section_id = ""
+            category.tools.append(tool)
         return category
 
     def to_dict(self) -> Dict[str, Any]:
@@ -130,6 +161,7 @@ class Category:
             "icon": self.icon,
             "description": self.description,
             "color": self.color,
+            "sections": [section.to_dict() for section in self.sections],
             "tools": [tool.to_dict() for tool in self.tools],
         }
 
@@ -400,13 +432,21 @@ class Catalog:
 
     # ---------- 分类增删改 ----------
 
-    def add_category(self, name: str, icon: str = "grid", description: str = "", color: str = "blue") -> Category:
+    def add_category(
+        self,
+        name: str,
+        icon: str = "grid",
+        description: str = "",
+        color: str = "blue",
+        sections: Optional[List[Section]] = None,
+    ) -> Category:
         category = Category(
             id=uuid.uuid4().hex[:10],
             name=name,
             icon=icon,
             description=description,
             color=color,
+            sections=[section for section in (sections or []) if isinstance(section, Section)],
         )
         self.categories.append(category)
         self.save()
@@ -417,10 +457,73 @@ class Catalog:
         if category is None:
             return None
         for key, value in changes.items():
-            if hasattr(category, key) and key != "tools":
+            if key == "sections":
+                category.sections = [
+                    section if isinstance(section, Section) else Section.from_dict(section)
+                    for section in value
+                    if isinstance(section, (Section, dict))
+                ]
+                valid = {section.id for section in category.sections}
+                for tool in category.tools:
+                    if tool.section_id not in valid:
+                        tool.section_id = ""
+            elif hasattr(category, key) and key != "tools":
                 setattr(category, key, value)
         self.save()
         return category
+
+    def add_section(self, category_id: str, name: str, description: str = "") -> Optional[Section]:
+        category = self.category(category_id)
+        if category is None:
+            return None
+        section = Section(id=uuid.uuid4().hex[:10], name=name.strip() or "未命名分栏", description=description)
+        category.sections.append(section)
+        self.save()
+        return section
+
+    def update_section(self, category_id: str, section_id: str, **changes: Any) -> Optional[Section]:
+        category = self.category(category_id)
+        if category is None:
+            return None
+        section = next((item for item in category.sections if item.id == section_id), None)
+        if section is None:
+            return None
+        for key, value in changes.items():
+            if key in ("name", "description"):
+                setattr(section, key, value)
+        self.save()
+        return section
+
+    def remove_section(self, category_id: str, section_id: str) -> bool:
+        category = self.category(category_id)
+        if category is None:
+            return False
+        if not any(section.id == section_id for section in category.sections):
+            return False
+        category.sections = [section for section in category.sections if section.id != section_id]
+        for tool in category.tools:
+            if tool.section_id == section_id:
+                tool.section_id = ""
+        self.save()
+        return True
+
+    def move_section(self, category_id: str, section_id: str, delta: int) -> bool:
+        category = self.category(category_id)
+        if category is None:
+            return False
+        for index, section in enumerate(category.sections):
+            if section.id != section_id:
+                continue
+            target = index + delta
+            if target < 0 or target >= len(category.sections):
+                return False
+            category.sections[index], category.sections[target] = (
+                category.sections[target],
+                category.sections[index],
+            )
+            self.save()
+            return True
+        return False
 
     def remove_category(self, category_id: str) -> bool:
         category = self.category(category_id)
@@ -516,5 +619,8 @@ class Catalog:
         category.tools.remove(tool)
         target_index = category.tools.index(target)
         category.tools.insert(target_index + (1 if after else 0), tool)
+        # 分栏分类里把工具拖到另一栏的卡片上，就顺手归入那一栏
+        if category.sections:
+            tool.section_id = target.section_id
         self.save()
         return True

@@ -20,6 +20,17 @@ from PySide6.QtWidgets import QFileIconProvider
 from .models import Tool
 
 # 双击/拖进来时可以接受的程序形态：快捷方式、批处理、网址、目录都算。
+# Word 文档也按工具管理：由系统默认程序（Word / WPS）打开，方便集中放写作材料。
+DOCUMENT_SUFFIXES = (
+    ".doc",
+    ".docx",
+    ".docm",
+    ".dot",
+    ".dotx",
+    ".rtf",
+    ".odt",
+    ".wps",
+)
 LAUNCHABLE_SUFFIXES = (
     ".exe",
     ".lnk",
@@ -28,11 +39,13 @@ LAUNCHABLE_SUFFIXES = (
     ".ps1",
     ".url",
     ".msi",
+    *DOCUMENT_SUFFIXES,
 )
 DETACHED_PROCESS = 0x00000008
 CREATE_NEW_PROCESS_GROUP = 0x00000200
 FILE_DIALOG_FILTER = (
-    "程序与脚本 (*.exe *.lnk *.bat *.cmd *.ps1 *.url *.msi);;所有文件 (*.*)"
+    "程序、文档与脚本 (*.exe *.lnk *.bat *.cmd *.ps1 *.url *.msi "
+    "*.doc *.docx *.docm *.dot *.dotx *.rtf *.odt *.wps);;所有文件 (*.*)"
 )
 
 
@@ -166,6 +179,11 @@ def launch_tool(tool: Tool) -> tuple[bool, str, int]:
     if suffix in {".lnk", ".url", ".msi"}:
         ok, message, _pid = _open_with_shell(program)
         return (True, f"已启动 {tool.name}", 0) if ok else (False, message, 0)
+
+    if suffix in DOCUMENT_SUFFIXES:
+        # Word 文档等交给系统默认程序（Word / WPS），不走 QProcess。
+        ok, message, _pid = _open_with_shell(program)
+        return (True, f"已打开 {tool.name}", 0) if ok else (False, message, 0)
 
     if suffix in {".bat", ".cmd"}:
         ok, message, pid = _run_script(program, args)

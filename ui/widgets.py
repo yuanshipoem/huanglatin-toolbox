@@ -52,6 +52,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLayout,
     QLineEdit,
+    QListWidget,
     QMenu,
     QMessageBox,
     QPlainTextEdit,
@@ -67,6 +68,7 @@ from PySide6.QtWidgets import (
 from core.agents.models import AgentState, Provider
 from core.clipboard import DEFAULT_EXCLUDE_TEXT
 from core.launcher import FILE_DIALOG_FILTER, pretty_path, resolve_launch_path
+from core.metadata import program_fields
 
 
 def _device_has_battery() -> bool:
@@ -77,7 +79,7 @@ def _device_has_battery() -> bool:
         return psutil.sensors_battery() is not None
     except Exception:
         return False
-from core.models import APP_VERSION, Category, Tool
+from core.models import APP_VERSION, Category, Section, Tool
 from core.paths import crash_log_path
 
 from . import agent_art as art
@@ -835,6 +837,8 @@ class ToolCard(QFrame):
 
     CARD_WIDTH = 226
     CARD_HEIGHT = 158
+    CARD_SCALES = {"small": 0.88, "medium": 1.0, "large": 1.18}
+    LIST_HEIGHT = 70
 
     def __init__(
         self,
@@ -842,11 +846,16 @@ class ToolCard(QFrame):
         category: Category,
         custom_mode: bool = False,
         parent: Optional[QWidget] = None,
+        list_mode: bool = False,
+        card_size: str = "medium",
     ):
         super().__init__(parent)
         self.tool = tool
         self.category = category
         self.custom_mode = custom_mode
+        self.list_mode = bool(list_mode)
+        self.card_size = card_size if card_size in self.CARD_SCALES else "medium"
+        self.scale = 1.0 if self.list_mode else self.CARD_SCALES[self.card_size]
         self.hovered = False
         self.kb_selected = False
         self._focused = False
@@ -857,7 +866,15 @@ class ToolCard(QFrame):
         self.extra_icon: Optional[QIcon] = None
         self._extra_pixmap: Optional[QPixmap] = None
         self.usage: Optional[dict] = None
-        self.setFixedSize(self.CARD_WIDTH, self.CARD_HEIGHT)
+        if self.list_mode:
+            self.setFixedHeight(self.LIST_HEIGHT)
+            self.setMinimumWidth(320)
+            self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        else:
+            self.setFixedSize(
+                round(self.CARD_WIDTH * self.scale), round(self.CARD_HEIGHT * self.scale)
+            )
+            self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self.setCursor(Qt.PointingHandCursor)
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.StrongFocus)
@@ -865,7 +882,6 @@ class ToolCard(QFrame):
         self.setAccessibleName(f"{tool.name}，{tool.description or '未填写描述'}")
         self.setContextMenuPolicy(Qt.CustomContextMenu)
         self.customContextMenuRequested.connect(self._show_context_menu)
-        self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
 
         self._tip_timer = QTimer(self)
         self._tip_timer.setSingleShot(True)
@@ -946,7 +962,14 @@ class ToolCard(QFrame):
 
     def _edit_badge_rect(self) -> QRect:
         """自定义模式下卡片右上角的铅笔编辑入口。"""
-        return QRect(self.width() - 44, 14, 26, 26)
+        if self.list_mode:
+            return QRect(self.width() - 82, 22, 26, 26)
+        return QRect(
+            round((self.CARD_WIDTH - 44) * self.scale),
+            round(14 * self.scale),
+            round(26 * self.scale),
+            round(26 * self.scale),
+        )
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
         hover = self.custom_mode and self._edit_badge_rect().contains(event.position().toPoint())
@@ -1117,12 +1140,30 @@ class ToolCard(QFrame):
             danger.setIcon(glyph_icon("trash", 15, "#E8605A"))
         menu.exec(self.mapToGlobal(position))
 
+    def _status_info(self, p) -> Tuple[str, QColor, QColor]:
+        state = self.tool.path_state
+        if state == "ready":
+            return "已就绪", QColor(p.accent_soft), QColor(p.accent_on_soft or p.accent)
+        if state == "missing":
+            return "路径失效", QColor(232, 96, 90, 32), QColor(_DANGER)
+        return "待绑定", QColor(p.surface_alt), QColor(p.text_secondary)
+
     def paintEvent(self, event) -> None:
         p = Theme.palette()
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
+        if self.list_mode:
+            self._paint_list(painter, p)
+        else:
+            painter.save()
+            painter.scale(self.scale, self.scale)
+            self._paint_grid(painter, p)
+            painter.restore()
+        painter.end()
 
-        rect = self.rect().adjusted(1, 1, -2, -2)
+    def _paint_grid(self, painter: QPainter, p) -> None:
+        width, height = self.CARD_WIDTH, self.CARD_HEIGHT
+        rect = QRect(1, 1, width - 3, height - 3)
         selected = self.kb_selected or self._focused
         lift = 1.0 if selected else self._hover_p
         edge = mix_color(QColor(p.border), QColor(p.accent), lift * (0.85 if selected else 0.55))
@@ -1136,7 +1177,6 @@ class ToolCard(QFrame):
             painter.setPen(QPen(glow, 4))
             painter.drawRoundedRect(rect.adjusted(2, 2, -2, -2), 10, 10)
 
-        # 分类图标（高 DPI 渲染）；路径失效时降透明度，让"坏"这件事第一眼可见
         state = self.tool.path_state
         painter.setOpacity(0.48 if state == "missing" else 1.0)
         if self._extra_pixmap is not None:
@@ -1150,7 +1190,6 @@ class ToolCard(QFrame):
             painter.setBrush(QColor(_DANGER))
             painter.drawEllipse(QRect(58, 14, 11, 11))
 
-        # 名称：精密字阶， semibold
         name_font = QFont()
         name_font.setPixelSize(Theme.px(14))
         name_font.setBold(True)
@@ -1163,28 +1202,15 @@ class ToolCard(QFrame):
             name_x = 36
         painter.drawText(name_x, 94, self.tool.name)
 
-        # 描述
         desc_font = QFont()
         desc_font.setPixelSize(Theme.px(12))
         painter.setFont(desc_font)
         painter.setPen(QColor(p.text_secondary))
         metrics = QFontMetrics(desc_font)
-        description = metrics.elidedText(self.tool.description, Qt.ElideRight, self.width() - 36)
+        description = metrics.elidedText(self.tool.description, Qt.ElideRight, width - 36)
         painter.drawText(18, 115, description)
 
-        # 底部状态：三态标签（已就绪 / 路径失效 / 待绑定）
-        if state == "ready":
-            status_text = "已就绪"
-            status_bg = QColor(p.accent_soft)
-            status_fg = QColor(p.accent_on_soft or p.accent)
-        elif state == "missing":
-            status_text = "路径失效"
-            status_bg = QColor(232, 96, 90, 32)
-            status_fg = QColor(_DANGER)
-        else:
-            status_text = "待绑定"
-            status_bg = QColor(p.surface_alt)
-            status_fg = QColor(p.text_secondary)
+        status_text, status_bg, status_fg = self._status_info(p)
         status_font = QFont()
         status_font.setPixelSize(Theme.px(12))
         painter.setFont(status_font)
@@ -1197,18 +1223,18 @@ class ToolCard(QFrame):
         painter.setPen(status_fg)
         painter.drawText(status_rect, Qt.AlignCenter, status_text)
 
-        # 启动按钮：圆形微按钮，跟着悬停一起亮起来
-        button_rect = QRect(self.width() - 46, 123, 28, 28)
+        button_rect = QRect(width - 46, 123, 28, 28)
         active = self.hovered or self.kb_selected or self._focused
         painter.setBrush(QColor(p.accent if active else p.surface_alt))
         painter.setPen(Qt.NoPen)
         painter.drawEllipse(button_rect)
         arrow = glyph_icon("arrow", 13, p.accent_text if active else p.accent)
-        painter.drawPixmap(button_rect.center().x() - 6, button_rect.center().y() - 6, 12, 12, icon_pixmap(arrow, 12))
+        painter.drawPixmap(
+            button_rect.center().x() - 6, button_rect.center().y() - 6, 12, 12, icon_pixmap(arrow, 12)
+        )
 
-        # 自定义模式的铅笔徽标：只在这个模式下出现，点它直接进编辑
         if self.custom_mode:
-            badge = self._edit_badge_rect()
+            badge = QRect(width - 44, 14, 26, 26)
             painter.setPen(QPen(QColor(p.accent if self._badge_hover else p.border), 1))
             painter.setBrush(QColor(p.accent_soft if self._badge_hover else p.surface_alt))
             painter.drawRoundedRect(badge, 8, 8)
@@ -1218,9 +1244,98 @@ class ToolCard(QFrame):
             )
         if self._drop_hover:
             painter.setPen(QPen(QColor(p.accent), 3))
-            x = 3 if not self._drop_after else self.width() - 4
-            painter.drawLine(x, 12, x, self.height() - 12)
-        painter.end()
+            x = 3 if not self._drop_after else width - 4
+            painter.drawLine(x, 12, x, height - 12)
+
+    def _paint_list(self, painter: QPainter, p) -> None:
+        width, height = self.width(), self.height()
+        rect = QRect(1, 1, width - 3, height - 3)
+        selected = self.kb_selected or self._focused
+        lift = 1.0 if selected else self._hover_p
+        edge = mix_color(QColor(p.border), QColor(p.accent), lift * (0.85 if selected else 0.55))
+        painter.setBrush(mix_color(QColor(p.surface), QColor(p.surface_hover), self._hover_p * 0.9))
+        painter.setPen(QPen(edge, 2.0 if selected else 1.0))
+        painter.drawRoundedRect(rect, 12, 12)
+        if selected:
+            glow = QColor(p.accent)
+            glow.setAlpha(34)
+            painter.setBrush(Qt.NoBrush)
+            painter.setPen(QPen(glow, 4))
+            painter.drawRoundedRect(rect.adjusted(2, 2, -2, -2), 10, 10)
+
+        state = self.tool.path_state
+        painter.setOpacity(0.48 if state == "missing" else 1.0)
+        if self._extra_pixmap is not None:
+            painter.drawPixmap(14, 15, 40, 40, self._extra_pixmap)
+        else:
+            painter.drawPixmap(
+                14, 15, 40, 40, category_tile_pixmap(self.category.icon, self.category.color, 40)
+            )
+        painter.setOpacity(1.0)
+
+        text_x = 68
+        if self.tool.favorite:
+            painter.drawPixmap(text_x, 18, 14, 14, icon_pixmap(glyph_icon("star", 14, p.accent), 14))
+            text_x += 18
+        name_font = QFont()
+        name_font.setPixelSize(Theme.px(14))
+        name_font.setBold(True)
+        painter.setFont(name_font)
+        painter.setPen(QColor(p.text))
+        name_metrics = QFontMetrics(name_font)
+        status_text, status_bg, status_fg = self._status_info(p)
+        status_font = QFont()
+        status_font.setPixelSize(Theme.px(12))
+        status_metrics = QFontMetrics(status_font)
+        status_width = status_metrics.horizontalAdvance(status_text) + 18
+        status_x = width - 72 - status_width
+        name_width = max(40, status_x - text_x - 14)
+        painter.drawText(
+            QRect(text_x, 12, name_width, 24),
+            Qt.AlignLeft | Qt.AlignVCenter,
+            name_metrics.elidedText(self.tool.name, Qt.ElideRight, name_width),
+        )
+
+        desc_font = QFont()
+        desc_font.setPixelSize(Theme.px(12))
+        painter.setFont(desc_font)
+        painter.setPen(QColor(p.text_secondary))
+        painter.drawText(
+            QRect(text_x, 37, name_width, 22),
+            Qt.AlignLeft | Qt.AlignVCenter,
+            QFontMetrics(desc_font).elidedText(self.tool.description, Qt.ElideRight, name_width),
+        )
+
+        painter.setFont(status_font)
+        status_rect = QRect(status_x, (height - 20) // 2 - 1, status_width, 20)
+        painter.setBrush(status_bg)
+        painter.setPen(Qt.NoPen)
+        painter.drawRoundedRect(status_rect, 9.5, 9.5)
+        painter.setPen(status_fg)
+        painter.drawText(status_rect, Qt.AlignCenter, status_text)
+
+        active = self.hovered or self.kb_selected or self._focused
+        button_rect = QRect(width - 46, (height - 28) // 2, 28, 28)
+        painter.setBrush(QColor(p.accent if active else p.surface_alt))
+        painter.setPen(Qt.NoPen)
+        painter.drawEllipse(button_rect)
+        arrow = glyph_icon("arrow", 13, p.accent_text if active else p.accent)
+        painter.drawPixmap(
+            button_rect.center().x() - 6, button_rect.center().y() - 6, 12, 12, icon_pixmap(arrow, 12)
+        )
+        if self.custom_mode:
+            badge = self._edit_badge_rect()
+            painter.setPen(QPen(QColor(p.accent if self._badge_hover else p.border), 1))
+            painter.setBrush(QColor(p.accent_soft if self._badge_hover else p.surface_alt))
+            painter.drawRoundedRect(badge, 8, 8)
+            painter.drawPixmap(
+                badge.center().x() - 7, badge.center().y() - 7, 14, 14,
+                icon_pixmap(glyph_icon("edit", 14, p.accent), 14),
+            )
+        if self._drop_hover:
+            painter.setPen(QPen(QColor(p.accent), 3))
+            y = 6 if not self._drop_after else height - 7
+            painter.drawLine(12, y, width - 12, y)
 
 
 class AddToolCard(QFrame):
@@ -1228,15 +1343,33 @@ class AddToolCard(QFrame):
 
     clicked = Signal()
 
-    def __init__(self, parent: Optional[QWidget] = None):
+    def __init__(
+        self,
+        parent: Optional[QWidget] = None,
+        list_mode: bool = False,
+        card_size: str = "medium",
+        section_id: str = "",
+    ):
         super().__init__(parent)
+        self.list_mode = bool(list_mode)
+        self.card_size = card_size if card_size in ToolCard.CARD_SCALES else "medium"
+        self.scale = 1.0 if self.list_mode else ToolCard.CARD_SCALES[self.card_size]
+        self.section_id = section_id
         self.hovered = False
         self._focused = False
-        self.setFixedSize(ToolCard.CARD_WIDTH, ToolCard.CARD_HEIGHT)
+        if self.list_mode:
+            self.setFixedHeight(56)
+            self.setMinimumWidth(320)
+            self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        else:
+            self.setFixedSize(
+                round(ToolCard.CARD_WIDTH * self.scale),
+                round(ToolCard.CARD_HEIGHT * self.scale),
+            )
+            self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self.setCursor(Qt.PointingHandCursor)
         self.setFocusPolicy(Qt.StrongFocus)
         self.setAccessibleName("添加工具")
-        self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
 
     def enterEvent(self, event: QEvent) -> None:
         self.hovered = True
@@ -1276,30 +1409,40 @@ class AddToolCard(QFrame):
         p = Theme.palette()
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
-        rect = self.rect().adjusted(1, 1, -2, -2)
         active = self.hovered or self._focused
+        rect = QRect(1, 1, self.width() - 3, self.height() - 3)
         painter.setBrush(QColor(p.surface if active else Qt.transparent))
         painter.setPen(
             QPen(QColor(p.accent if active else p.border), 2 if self._focused else 1, Qt.DashLine)
         )
         painter.drawRoundedRect(rect, 12, 12)
-
-        icon = glyph_icon("plus", 26, p.accent if active else p.text_tertiary)
-        painter.drawPixmap((self.width() - 28) // 2, 50, 28, 28, icon_pixmap(icon, 28))
         font = QFont()
         font.setPixelSize(Theme.px(12))
         painter.setFont(font)
+
+        if self.list_mode:
+            painter.setPen(QColor(p.accent if active else p.text_secondary))
+            painter.drawText(self.rect(), Qt.AlignCenter, "＋ 添加工具")
+            painter.end()
+            return
+
+        painter.save()
+        painter.scale(self.scale, self.scale)
+        width, height = ToolCard.CARD_WIDTH, ToolCard.CARD_HEIGHT
+        icon = glyph_icon("plus", 26, p.accent if active else p.text_tertiary)
+        painter.drawPixmap((width - 28) // 2, 50, 28, 28, icon_pixmap(icon, 28))
         painter.setPen(QColor(p.accent if active else p.text_secondary))
-        painter.drawText(self.rect().adjusted(0, 92, 0, 0), Qt.AlignHCenter | Qt.AlignTop, "添加工具")
+        painter.drawText(QRect(0, 92, width, 20), Qt.AlignHCenter | Qt.AlignTop, "添加工具")
         hint_font = QFont()
         hint_font.setPixelSize(Theme.px(11))
         painter.setFont(hint_font)
         painter.setPen(QColor(p.text_tertiary))
         painter.drawText(
-            self.rect().adjusted(14, 116, -14, 0),
+            QRect(14, 116, width - 28, 20),
             Qt.AlignHCenter | Qt.AlignTop,
             "拖入程序或文件夹也可以",
         )
+        painter.restore()
         painter.end()
 
 
@@ -1311,11 +1454,25 @@ class AddToolCard(QFrame):
 class FlowLayout(QLayout):
     """自动换行的卡片布局。"""
 
-    def __init__(self, parent: Optional[QWidget] = None, spacing: int = 20, margin: int = 4):
+    def __init__(
+        self,
+        parent: Optional[QWidget] = None,
+        spacing: int = 20,
+        margin: int = 4,
+        single_column: bool = False,
+    ):
         super().__init__(parent)
         self._items: List = []
         self._spacing = spacing
+        self._single_column = bool(single_column)
         self.setContentsMargins(margin, margin, margin, margin)
+
+    def set_single_column(self, enabled: bool) -> None:
+        self._single_column = bool(enabled)
+        self.invalidate()
+
+    def is_single_column(self) -> bool:
+        return self._single_column
 
     def addItem(self, item) -> None:
         self._items.append(item)
@@ -1362,6 +1519,19 @@ class FlowLayout(QLayout):
         line_height = 0
         margins = self.contentsMargins()
         effective_right = rect.right() - margins.right()
+        if self._single_column:
+            width = max(0, rect.width() - margins.left() - margins.right())
+            row_x = rect.x() + margins.left()
+            row_y = rect.y() + margins.top()
+            for item in self._items:
+                item_size = item.sizeHint()
+                row_height = max(1, item_size.height())
+                if not test_only:
+                    item.setGeometry(QRect(row_x, row_y, width, row_height))
+                row_y += row_height + self._spacing
+            if not self._items:
+                return margins.top() + margins.bottom()
+            return row_y - self._spacing - rect.y() + margins.bottom()
         for item in self._items:
             item_size = item.sizeHint()
             if item_size.width() <= 0 or item_size.height() <= 0:
@@ -2536,14 +2706,17 @@ class ToolDialog(_DialogBase):
         current_category_id: str,
         tool: Optional[Tool] = None,
         parent: Optional[QWidget] = None,
+        section_id: str = "",
     ):
         super().__init__(
             "添加工具" if tool is None else "编辑工具",
-            "填写工具信息，路径可以稍后再绑定。",
+            "填写工具信息；选择程序后会自动读取名称、版本与详情。",
             parent,
             width=560,
         )
         self.tool = tool
+        self.categories = categories
+        self._initial_section_id = (tool.section_id if tool else section_id) or ""
 
         self.icon_picker = IconPicker(tool.icon if tool else "", allow_program_icon=True, parent=self)
         self.name_edit = QLineEdit(tool.name if tool else "")
@@ -2567,10 +2740,15 @@ class ToolDialog(_DialogBase):
         index = self.category_combo.findData(current_category_id)
         if index >= 0:
             self.category_combo.setCurrentIndex(index)
+        self.section_combo = QComboBox()
+        self.section_combo.setObjectName("field")
+        self.category_combo.currentIndexChanged.connect(self._sync_sections)
+        self._sync_sections()
 
         self.path_edit = QLineEdit((tool.path or "") if tool else "")
         self.path_edit.setObjectName("field")
         self.path_edit.setPlaceholderText("选择 .exe 程序文件（可选）")
+        self.path_edit.editingFinished.connect(self._autofill_from_path)
         self.args_edit = QLineEdit(tool.args if tool else "")
         self.args_edit.setObjectName("field")
         self.args_edit.setPlaceholderText("启动参数（可选）")
@@ -2598,6 +2776,7 @@ class ToolDialog(_DialogBase):
         pair_row.addLayout(version_column, 1)
         pair_row.addLayout(category_column, 1)
         self.root.addLayout(pair_row)
+        self.add_field("分栏", self.section_combo)
 
         path_row = QHBoxLayout()
         path_row.setSpacing(8)
@@ -2611,30 +2790,78 @@ class ToolDialog(_DialogBase):
         browse_folder.clicked.connect(self._browse_folder)
         path_row.addWidget(browse_folder)
         self.add_field("程序路径", path_row)
+        autofill_row = QHBoxLayout()
+        autofill_row.setSpacing(8)
+        autofill = QPushButton("读取程序信息")
+        autofill.setObjectName("secondary")
+        autofill.setToolTip("从程序文件读取名称、版本、发行商等，只填入空白项")
+        autofill.clicked.connect(self._autofill_from_path)
+        autofill_row.addWidget(autofill)
+        autofill_row.addStretch(1)
+        self.root.addLayout(autofill_row)
         self.add_field("启动参数", self.args_edit)
         self.add_buttons()
+        # 编辑旧条目时顺手补齐此前空着的版本/详情，打开即可看到，取消则不落盘
+        if tool is not None:
+            self._autofill_from_path()
+
+    def _sync_sections(self) -> None:
+        """分类切换后，分栏候选跟着换；尽量保留已选分栏。"""
+        category_id = self.category_combo.currentData()
+        previous = self.section_combo.currentData() if hasattr(self, "section_combo") else ""
+        if not previous:
+            previous = self._initial_section_id
+        category = next((item for item in self.categories if item.id == category_id), None)
+        self.section_combo.blockSignals(True)
+        self.section_combo.clear()
+        self.section_combo.addItem("未分栏", "")
+        for section in (category.sections if category else []):
+            self.section_combo.addItem(section.name, section.id)
+        index = self.section_combo.findData(previous or "")
+        self.section_combo.setCurrentIndex(index if index >= 0 else 0)
+        self.section_combo.blockSignals(False)
+
+    def _autofill_from_path(self) -> None:
+        """从程序版本资源补全空白项；手动写过的内容永远不覆盖。"""
+        raw = self.path_edit.text().strip()
+        if not raw:
+            return
+        resolved = resolve_launch_path(raw) or raw
+        target = Path(resolved)
+        if not target.exists():
+            return
+        if resolved != raw:
+            self.path_edit.setText(resolved)
+        self.path_edit.setCursorPosition(0)
+        fields = program_fields(resolved)
+        if not self.name_edit.text().strip() and fields.get("name"):
+            self.name_edit.setText(fields["name"])
+        if not self.desc_edit.text().strip() and fields.get("description"):
+            self.desc_edit.setText(fields["description"])
+        if not self.version_edit.text().strip() and fields.get("version"):
+            self.version_edit.setText(fields["version"])
+        if not self.detail_edit.toPlainText().strip() and fields.get("detail"):
+            self.detail_edit.setPlainText(fields["detail"])
+        # 导入软件默认展示程序自身图标：自动态时切到程序图标
+        if not self.icon_picker.value():
+            self.icon_picker.set_value(IconPicker.EXE_TOKEN)
 
     def _browse(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "选择程序", "", FILE_DIALOG_FILTER)
         if path:
             path = resolve_launch_path(path) or path
             self.path_edit.setText(path)
-            if not self.name_edit.text().strip():
-                self.name_edit.setText(Path(path).stem)
-            # 导入软件默认展示程序自身图标：自动态时切到程序图标
-            if not self.icon_picker.value():
-                self.icon_picker.set_value(IconPicker.EXE_TOKEN)
+            self._autofill_from_path()
 
     def _browse_folder(self) -> None:
         path = QFileDialog.getExistingDirectory(self, "选择文件夹")
         if path:
             self.path_edit.setText(path)
-            if not self.name_edit.text().strip():
-                self.name_edit.setText(Path(path).name or Path(path).stem)
-            if not self.icon_picker.value():
-                self.icon_picker.set_value(IconPicker.EXE_TOKEN)
+            self._autofill_from_path()
 
     def accept(self) -> None:  # noqa: D401
+        if not self.name_edit.text().strip():
+            self._autofill_from_path()
         if not self.name_edit.text().strip():
             QMessageBox.warning(self, "还差一个名称", "请给工具起个名字，方便在卡片上认出来。")
             self.name_edit.setFocus()
@@ -2653,24 +2880,68 @@ class ToolDialog(_DialogBase):
         tool.icon = self.icon_picker.value() or None
         tool.placeholder = not bool(tool.path)
         tool.category_id = self.category_combo.currentData()
+        tool.section_id = self.section_combo.currentData() or ""
         return tool
 
     @property
     def selected_category_id(self) -> str:
         return self.category_combo.currentData()
 
+    @property
+    def selected_section_id(self) -> str:
+        return self.section_combo.currentData() or ""
+
+
+class SectionDialog(_DialogBase):
+    """分类里的分栏：添加 / 重命名一个小分组。"""
+
+    def __init__(self, section: Optional[Section] = None, parent: Optional[QWidget] = None):
+        super().__init__(
+            "添加分栏" if section is None else "编辑分栏",
+            "分栏把同一分类里的工具再分组，方便把常用的一批收在一起。",
+            parent,
+            width=440,
+        )
+        self.section = section
+        self.name_edit = QLineEdit(section.name if section else "")
+        self.name_edit.setObjectName("field")
+        self.name_edit.setPlaceholderText("分栏名称，例如：写作材料")
+        self.desc_edit = QLineEdit(section.description if section else "")
+        self.desc_edit.setObjectName("field")
+        self.desc_edit.setPlaceholderText("一句话说明（可选）")
+        self.add_field("名称", self.name_edit)
+        self.add_field("说明", self.desc_edit)
+        self.add_buttons()
+
+    def result_section(self) -> Section:
+        section = self.section or Section(id=uuid.uuid4().hex[:10], name="")
+        section.name = self.name_edit.text().strip() or "未命名分栏"
+        section.description = self.desc_edit.text().strip()
+        return section
+
+    def accept(self) -> None:  # noqa: D401
+        if not self.name_edit.text().strip():
+            QMessageBox.warning(self, "还差一个名称", "请给分栏起个名字。")
+            self.name_edit.setFocus()
+            return
+        super().accept()
+
 
 class CategoryDialog(_DialogBase):
-    """分类添加 / 编辑面板。"""
+    """分类添加 / 编辑面板，包含分栏结构。"""
 
     def __init__(self, category: Optional[Category] = None, parent: Optional[QWidget] = None):
         super().__init__(
             "添加分类" if category is None else "编辑分类",
-            "分类用来组织你的工具，名称与图标随时可以修改。",
+            "分类用来组织你的工具；还可以在分类里再分栏。",
             parent,
-            width=520,
+            width=560,
         )
         self.category = category
+        self.sections = [
+            Section(id=item.id, name=item.name, description=item.description)
+            for item in (category.sections if category else [])
+        ]
 
         self.name_edit = QLineEdit(category.name if category else "")
         self.name_edit.setObjectName("field")
@@ -2683,11 +2954,103 @@ class CategoryDialog(_DialogBase):
 
         self.color_picker = ColorPicker(category.color if category else "blue", parent=self)
 
+        sections_box = QWidget()
+        sections_layout = QVBoxLayout(sections_box)
+        sections_layout.setContentsMargins(0, 0, 0, 0)
+        sections_layout.setSpacing(8)
+        self.sections_list = QListWidget()
+        self.sections_list.setObjectName("field")
+        self.sections_list.setFixedHeight(96)
+        self.sections_list.itemDoubleClicked.connect(lambda _item: self._edit_section())
+        sections_layout.addWidget(self.sections_list)
+        buttons_row = QHBoxLayout()
+        buttons_row.setSpacing(6)
+        for text, handler in (
+            ("添加", self._add_section),
+            ("编辑", self._edit_section),
+            ("删除", self._remove_section),
+            ("上移", lambda: self._move_section(-1)),
+            ("下移", lambda: self._move_section(1)),
+        ):
+            button = QPushButton(text)
+            button.setObjectName("secondary")
+            button.clicked.connect(handler)
+            buttons_row.addWidget(button)
+        buttons_row.addStretch(1)
+        sections_layout.addLayout(buttons_row)
+        self._refresh_sections()
+
         self.add_field("名称", self.name_edit)
         self.add_field("描述", self.desc_edit)
+        self.add_field("分栏", sections_box)
         self.add_field("图标", self.icon_picker)
         self.add_field("配色", self.color_picker)
         self.add_buttons()
+
+    def _refresh_sections(self, select_id: str = "") -> None:
+        self.sections_list.clear()
+        for section in self.sections:
+            self.sections_list.addItem(section.name)
+            item = self.sections_list.item(self.sections_list.count() - 1)
+            item.setData(Qt.UserRole, section.id)
+            if section.description:
+                item.setToolTip(section.description)
+            if section.id == select_id:
+                self.sections_list.setCurrentItem(item)
+
+    def _current_section(self) -> Optional[Section]:
+        item = self.sections_list.currentItem()
+        if item is None:
+            return None
+        section_id = item.data(Qt.UserRole)
+        return next((item for item in self.sections if item.id == section_id), None)
+
+    def _add_section(self) -> None:
+        dialog = SectionDialog(None, self)
+        if dialog.exec() != SectionDialog.Accepted:
+            return
+        section = dialog.result_section()
+        self.sections.append(section)
+        self._refresh_sections(section.id)
+
+    def _edit_section(self) -> None:
+        current = self._current_section()
+        if current is None:
+            return
+        dialog = SectionDialog(current, self)
+        if dialog.exec() != SectionDialog.Accepted:
+            return
+        result = dialog.result_section()
+        current.name = result.name
+        current.description = result.description
+        self._refresh_sections(current.id)
+
+    def _remove_section(self) -> None:
+        current = self._current_section()
+        if current is None:
+            return
+        answer = QMessageBox.question(
+            self,
+            "删除分栏",
+            f"删除分栏“{current.name}”后，里面的工具会回到“未分栏”，确定吗？",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if answer != QMessageBox.Yes:
+            return
+        self.sections = [item for item in self.sections if item.id != current.id]
+        self._refresh_sections()
+
+    def _move_section(self, delta: int) -> None:
+        current = self._current_section()
+        if current is None:
+            return
+        index = self.sections.index(current)
+        target = index + delta
+        if target < 0 or target >= len(self.sections):
+            return
+        self.sections[index], self.sections[target] = self.sections[target], self.sections[index]
+        self._refresh_sections(current.id)
 
     def result_category(self) -> Category:
         category = self.category or Category(id=uuid.uuid4().hex[:10], name="")
@@ -2695,6 +3058,10 @@ class CategoryDialog(_DialogBase):
         category.description = self.desc_edit.text().strip()
         category.icon = self.icon_picker.value() or "grid"
         category.color = self.color_picker.value() or "blue"
+        category.sections = [
+            Section(id=item.id, name=item.name, description=item.description)
+            for item in self.sections
+        ]
         return category
 
     def accept(self) -> None:  # noqa: D401

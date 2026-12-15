@@ -223,6 +223,36 @@ class AppSettingsDialog(_DialogBase):
                 {"font_size": ("compact", "normal", "large")[index]}
             )
         )
+        view_value = str(ui.get("tool_view") or "grid")
+        self.tool_view_segment = SegmentBar(["网格", "列表"], 1 if view_value == "list" else 0)
+        self.tool_view_segment.setFixedWidth(168)
+        body.addWidget(
+            self._row(
+                "工具展示方式",
+                "网格排成卡片墙；列表一行一个，适合工具很多时快速查找",
+                self.tool_view_segment,
+            )
+        )
+        self.tool_view_segment.changed.connect(
+            lambda index: self._emit_live({"tool_view": "list" if index == 1 else "grid"})
+        )
+        size_value = str(ui.get("card_size") or "medium")
+        self.card_size_segment = SegmentBar(
+            ["紧凑", "标准", "舒适"], {"small": 0, "medium": 1, "large": 2}.get(size_value, 1)
+        )
+        self.card_size_segment.setFixedWidth(210)
+        body.addWidget(
+            self._row(
+                "卡片大小（网格）",
+                "调整卡片墙单张卡片的尺寸；列表视图不受影响",
+                self.card_size_segment,
+            )
+        )
+        self.card_size_segment.changed.connect(
+            lambda index: self._emit_live(
+                {"card_size": ("small", "medium", "large")[index]}
+            )
+        )
         layout.addWidget(card)
 
         # ---- 喝水管理：开关 / 间隔 / 每次量 / 目标 / 今日概览 ----
@@ -1422,6 +1452,8 @@ class AppSettingsDialog(_DialogBase):
             "dark": theme["dark"],
             "water_enabled": self.water_switch.isChecked(),
             "font_size": ("compact", "normal", "large")[self.font_segment.current()],
+            "tool_view": "list" if self.tool_view_segment.current() == 1 else "grid",
+            "card_size": ("small", "medium", "large")[self.card_size_segment.current()],
             "logo": "retro" if self.logo_segment.current() == 1 else "default",
             "show_tips": self.tips_switch.isChecked(),
             "hide_after_launch": self.hide_switch.isChecked(),

@@ -11,7 +11,19 @@ def _tool(path, args="", name="测试") -> Tool:
 
 
 def test_launchable_suffixes_and_directories(tmp_path: Path):
-    for name in ("a.exe", "a.lnk", "a.bat", "a.cmd", "a.ps1", "a.url", "a.msi"):
+    for name in (
+        "a.exe",
+        "a.lnk",
+        "a.bat",
+        "a.cmd",
+        "a.ps1",
+        "a.url",
+        "a.msi",
+        "a.docx",
+        "a.doc",
+        "a.odt",
+        "a.wps",
+    ):
         assert is_launchable(tmp_path / name), name
     assert is_launchable(tmp_path)
     assert is_launchable(tmp_path / "A.EXE")
@@ -87,6 +99,19 @@ def test_resolve_launch_path_follows_shortcut_target(tmp_path: Path, monkeypatch
     assert resolve_launch_path(shortcut) == str(target)
     assert resolve_launch_path(target) == str(target)
     assert resolve_launch_path("") == ""
+
+
+def test_documents_open_with_default_app(tmp_path: Path, monkeypatch):
+    target = tmp_path / "材料.docx"
+    target.write_text("", encoding="utf-8")
+    opened = []
+    monkeypatch.setattr("core.launcher.sys.platform", "win32")
+    monkeypatch.setattr("core.launcher.os.startfile", lambda path, *args: opened.append(path), raising=False)
+
+    ok, message, pid = launch_tool(_tool(target, name="写作模板"))
+    assert ok is True and pid == 0
+    assert message == "已打开 写作模板"
+    assert opened == [str(target)]
 
 
 def test_pretty_path_is_short_and_readable():

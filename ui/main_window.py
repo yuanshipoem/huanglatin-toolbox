@@ -79,7 +79,8 @@ from core.launcher import (
     resolve_launch_path,
     reveal_in_explorer,
 )
-from core.models import Catalog, Category, Tool
+from core.metadata import program_fields
+from core.models import Catalog, Category, Section, Tool
 from core.update import UpdateInfo
 from core.weather import WeatherService
 
@@ -547,7 +548,9 @@ class MainWindow(QWidget):
         self.new_category_button = _banner_button(
             "新建分类", "新建一个分类", lambda: self.open_category_dialog(None)
         )
-        self.import_button = _banner_button("导入", "从本地选择程序或文件导入到当前分类", self._on_import_tools)
+        self.import_button = _banner_button(
+            "导入", "从本地选择程序、Word 文档或文件夹导入到当前分类", self._on_import_tools
+        )
         # 仅在存在失效路径时出现的维护入口（自定义模式内可见）
         self.repair_button = _banner_button(
             "修复失效路径", "在系统 PATH 中按同名程序尝试自动修复", self._repair_missing_paths
@@ -604,6 +607,12 @@ class MainWindow(QWidget):
 
         self.grid = CardGrid()
         self.scroll_layout.addWidget(self.grid)
+        self.section_host = QWidget()
+        self.section_layout = QVBoxLayout(self.section_host)
+        self.section_layout.setContentsMargins(0, 0, 0, 0)
+        self.section_layout.setSpacing(0)
+        self.section_host.hide()
+        self.scroll_layout.addWidget(self.section_host)
         self.scroll_layout.addStretch()
         self.scroll_area.setWidget(self.scroll_host)
         layout.addWidget(self.scroll_area, 1)
@@ -1614,6 +1623,10 @@ class MainWindow(QWidget):
             "font_size": values.get("font_size", "normal")
             if values.get("font_size") in ("compact", "normal", "large")
             else "normal",
+            "tool_view": "list" if values.get("tool_view") == "list" else "grid",
+            "card_size": values.get("card_size", "medium")
+            if values.get("card_size") in ("small", "medium", "large")
+            else "medium",
             "logo": values.get("logo", "default"),
             "show_tips": bool(values.get("show_tips", True)),
             "hide_after_launch": bool(values.get("hide_after_launch", False)),
@@ -1880,11 +1893,14 @@ class MainWindow(QWidget):
         entries = [(category, tool) for tool in category.tools]
         if not self._custom_mode:
             entries = favorite_first(entries)
-        self._render_cards(
-            entries,
-            show_add_card=self._custom_mode,
-            animate=changed,
-        )
+        if category.sections:
+            self._render_sectioned_category(category, entries, animate=changed)
+        else:
+            self._render_cards(
+                entries,
+                show_add_card=self._custom_mode,
+                animate=changed,
+            )
 
     # ------------------------------------------------------------------
     # 使用记录页：最常用 + 最近使用（同一页上下两段）
@@ -1981,6 +1997,7 @@ class MainWindow(QWidget):
         empty = not frequent and not recent
         self.usage_host.setVisible(not empty)
         self.grid.hide()
+        self.section_host.hide()
         self.scroll_area.setVisible(not empty)
         self.empty_label.setVisible(empty)
         self.frequent_grid.relayout()
@@ -2084,9 +2101,22 @@ class MainWindow(QWidget):
         for category_id, button in self.category_buttons.items():
             button.set_selected(not self._searching and category_id == self.current_category_id)
 
+    def _tool_view(self) -> str:
+        return "list" if self._ui_setting("tool_view", "grid") == "list" else "grid"
+
+    def _card_size(self) -> str:
+        value = self._ui_setting("card_size", "medium")
+        return value if value in ("small", "medium", "large") else "medium"
+
     def _make_card(self, category: Category, tool: Tool) -> ToolCard:
         """建一张工具卡片并接好全部信号（分类页与使用记录页共用）。"""
-        card = ToolCard(tool, category, custom_mode=self._custom_mode)
+        card = ToolCard(
+            tool,
+            category,
+            custom_mode=self._custom_mode,
+            list_mode=self._tool_view() == "list",
+            card_size=self._card_size(),
+        )
         card.set_extra_icon(self._tool_icon(tool, category))
         card.set_usage(self.catalog.usage_entry(tool.id))
         card.launched.connect(self._on_launch)
@@ -2111,14 +2141,123 @@ class MainWindow(QWidget):
 
     def _fill_usage_grid(self, grid: CardGrid, entries) -> None:
         self._clear_grid(grid)
+        grid.flow.set_single_column(self._tool_view() == "list")
         for category, tool in entries:
             grid.flow.addWidget(self._make_card(category, tool))
         grid.relayout()
 
-    def _render_cards(self, entries, show_add_card: bool, animate: bool = False) -> None:
-        # 分类 / 搜索结果使用主网格；使用记录页此时收起，避免两页内容叠在一处
+    def _clear_section_views(self) -> None:
+        if not hasattr(self, "section_layout"):
+            return
+        while self.section_layout.count():
+            item = self.section_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.setParent(None)
+                widget.deleteLater()
+
+    def _make_section_header(self, title_text: str, hint: str, count_text: str) -> QWidget:
+        p = Theme.palette()
+        wrap = QWidget()
+        row = QHBoxLayout(wrap)
+        row.setContentsMargins(4, 0, 8, 6)
+        row.setSpacing(10)
+        title = QLabel(title_text)
+        title_font = QFont()
+        title_font.setPixelSize(Theme.px(15))
+        title_font.setBold(True)
+        title.setFont(title_font)
+        title.setStyleSheet(f"color:{p.text}; background:transparent;")
+        hint_label = QLabel(hint)
+        hint_font = QFont()
+        hint_font.setPixelSize(Theme.px(11))
+        hint_label.setFont(hint_font)
+        hint_label.setStyleSheet(f"color:{p.text_tertiary}; background:transparent;")
+        count_label = QLabel(count_text)
+        count_label.setFont(hint_font)
+        count_label.setStyleSheet(f"color:{p.text_tertiary}; background:transparent;")
+        row.addWidget(title)
+        row.addWidget(hint_label)
+        row.addStretch()
+        row.addWidget(count_label)
+        return wrap
+
+    def _render_sectioned_category(self, category: Category, entries, animate: bool = False) -> None:
         self.usage_host.hide()
+        self.grid.hide()
+        for widget in self.card_widgets:
+            self.grid.flow.removeWidget(widget)
+            widget.deleteLater()
+        self.card_widgets.clear()
+        self._clear_section_views()
+
+        valid = {section.id for section in category.sections}
+        ungrouped = [(cat, tool) for cat, tool in entries if tool.section_id not in valid]
+        groups = []
+        for section in category.sections:
+            section_entries = [
+                (cat, tool) for cat, tool in entries if tool.section_id == section.id
+            ]
+            if section_entries or self._custom_mode:
+                groups.append((section, section_entries))
+        if ungrouped or self._custom_mode:
+            groups.append((None, ungrouped))
+
+        if not groups:
+            self.section_host.hide()
+            self.scroll_area.hide()
+            self.empty_label.setVisible(True)
+            self._update_repair_button()
+            return
+
+        list_mode = self._tool_view() == "list"
+        card_size = self._card_size()
+        self.section_layout.setSpacing(18)
+        for section, section_entries in groups:
+            panel = QWidget()
+            panel_layout = QVBoxLayout(panel)
+            panel_layout.setContentsMargins(0, 0, 0, 0)
+            panel_layout.setSpacing(0)
+            title = section.name if section is not None else "未分栏"
+            hint = (section.description if section is not None else "未归入任何分栏") or ""
+            panel_layout.addWidget(
+                self._make_section_header(title, hint, f"{len(section_entries)} 个工具")
+            )
+            grid = CardGrid()
+            grid.flow.set_single_column(list_mode)
+            for cat, tool in section_entries:
+                grid.flow.addWidget(self._make_card(cat, tool))
+            if self._custom_mode:
+                section_id = section.id if section is not None else ""
+                add_card = AddToolCard(
+                    list_mode=list_mode, card_size=card_size, section_id=section_id
+                )
+                add_card.clicked.connect(
+                    lambda _checked=False, sid=section_id: self.open_tool_dialog(
+                        None, self.current_category_id, sid
+                    )
+                )
+                grid.flow.addWidget(add_card)
+            panel_layout.addWidget(grid)
+            self.section_layout.addWidget(panel)
+            grid.relayout()
+
+        self.section_host.show()
+        self.section_layout.invalidate()
+        self.section_layout.activate()
+        self.scroll_area.setVisible(True)
+        self.empty_label.setVisible(False)
+        self._update_repair_button()
+        if animate and entries:
+            self._fade_grid_in()
+
+    def _render_cards(self, entries, show_add_card: bool, animate: bool = False) -> None:
+        # 分类 / 搜索结果使用主网格；使用记录页与分栏视图此时收起
+        self.usage_host.hide()
+        self.section_host.hide()
+        self._clear_section_views()
         self.grid.show()
+        self.grid.flow.set_single_column(self._tool_view() == "list")
 
         for widget in self.card_widgets:
             self.grid.flow.removeWidget(widget)
@@ -2131,7 +2270,9 @@ class MainWindow(QWidget):
             self.card_widgets.append(card)
 
         if show_add_card:
-            add_card = AddToolCard()
+            add_card = AddToolCard(
+                list_mode=self._tool_view() == "list", card_size=self._card_size()
+            )
             add_card.clicked.connect(lambda: self.open_tool_dialog(None, self.current_category_id))
             self.grid.flow.addWidget(add_card)
             self.card_widgets.append(add_card)
@@ -2213,7 +2354,9 @@ class MainWindow(QWidget):
         menu.addSeparator()
         menu.addAction(glyph_icon("up", 15, p.text), "上移分类", lambda: self._on_move_category(category_id, -1))
         menu.addAction(glyph_icon("down", 15, p.text), "下移分类", lambda: self._on_move_category(category_id, 1))
-        menu.addAction(glyph_icon("edit", 15, p.text), "编辑分类…", lambda: self.open_category_dialog(category_id))
+        menu.addAction(
+            glyph_icon("edit", 15, p.text), "编辑分类与分栏…", lambda: self.open_category_dialog(category_id)
+        )
         delete_action = menu.addAction(glyph_icon("trash", 15, p.text), "删除分类", lambda: self._on_remove_category(category_id))
         delete_action.setIcon(glyph_icon("trash", 15, "#E8605A"))
         menu.exec(self.mapToGlobal(position))
@@ -2227,7 +2370,13 @@ class MainWindow(QWidget):
             return
         result = dialog.result_category()
         if category is None:
-            created = self.catalog.add_category(result.name, result.icon, result.description, result.color)
+            created = self.catalog.add_category(
+                result.name,
+                result.icon,
+                result.description,
+                result.color,
+                sections=result.sections,
+            )
             self.current_category_id = created.id
             message = f"已添加分类“{created.name}”"
         else:
@@ -2237,6 +2386,7 @@ class MainWindow(QWidget):
                 icon=result.icon,
                 description=result.description,
                 color=result.color,
+                sections=result.sections,
             )
             message = f"已更新分类“{result.name}”"
         self._rebuild_sidebar()
@@ -2424,13 +2574,20 @@ class MainWindow(QWidget):
             self._render_current_view()
             self.toast.show_message("已移除工具", True)
 
-    def open_tool_dialog(self, tool_id: Optional[str], current_category_id: Optional[str] = None) -> None:
+    def open_tool_dialog(
+        self,
+        tool_id: Optional[str],
+        current_category_id: Optional[str] = None,
+        current_section_id: Optional[str] = None,
+    ) -> None:
         if not self._custom_mode:
             return
         found = self.catalog.find_tool(tool_id) if tool_id else None
         tool = found[1] if found else None
         category_id = current_category_id or (tool.category_id if tool else self.current_category_id)
-        dialog = ToolDialog(self.catalog.categories, category_id, tool, self)
+        dialog = ToolDialog(
+            self.catalog.categories, category_id, tool, self, section_id=current_section_id or ""
+        )
         if dialog.exec() != ToolDialog.Accepted:
             return
 
@@ -2456,6 +2613,7 @@ class MainWindow(QWidget):
                     version=new_tool.version,
                     detail=new_tool.detail,
                     icon=new_tool.icon,
+                    section_id=new_tool.section_id,
                 )
             else:
                 self.catalog.remove_tool(tool_id)
@@ -2519,14 +2677,21 @@ class MainWindow(QWidget):
                 skipped += 1
                 continue
             existing.add(key)
+            fields = program_fields(bound)
             tool = Tool(
                 id=uuid.uuid4().hex[:10],
-                name=Path(bound).stem or Path(bound).name or Path(path).stem or "未命名工具",
-                description="",
+                name=fields.get("name")
+                or Path(bound).stem
+                or Path(bound).name
+                or Path(path).stem
+                or "未命名工具",
+                description=fields.get("description", ""),
                 path=bound,
                 args="",
                 icon=None,  # 自动：卡片显示程序自身图标
                 placeholder=False,
+                version=fields.get("version", ""),
+                detail=fields.get("detail", ""),
             )
             self.catalog.add_tool(target_id, tool)
             added += 1
@@ -2544,9 +2709,20 @@ class MainWindow(QWidget):
         if self.catalog.customization_locked:
             self.toast.show_message("发布模式下不能导入工具", False)
             return
+        menu = QMenu(self)
+        menu.addAction("选择程序、Word 文档…", self._import_files)
+        menu.addAction("选择文件夹…", self._import_folder)
+        menu.exec(self.import_button.mapToGlobal(QPoint(0, self.import_button.height())))
+
+    def _import_files(self) -> None:
         paths, _ = QFileDialog.getOpenFileNames(self, "导入工具", "", FILE_DIALOG_FILTER)
         if paths:
             self._import_tool_paths(paths)
+
+    def _import_folder(self) -> None:
+        path = QFileDialog.getExistingDirectory(self, "导入文件夹")
+        if path:
+            self._import_tool_paths([path])
 
     def dropEvent(self, event) -> None:  # noqa: N802
         if self.catalog.customization_locked:
