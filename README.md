@@ -2,13 +2,17 @@
 
 一个精致、严谨、本地优先的 **Windows 桌面工具启动器**：把你自己开发的小工具和常用软件收进一屏网格，同时带有桌面 Agent 监视、硬件检测、喝水管理、粘贴历史、天气与主题系统。
 
-![主界面（浅色）](docs/images/home-light.png)
+![主界面（黄鼹鼠主题）](docs/images/home-cream.png)
 
-| 主界面（深色） | 桌面 Agent 监视 | 喝水管理 |
+| 自定义模式（黄鼹鼠主题） | 喝水管理（黄鼹鼠主题） |
+| --- | --- |
+| <img src="docs/images/custom-cream.png" width="420" alt="自定义模式（黄鼹鼠主题）"> | <img src="docs/images/hydration-cream.png" width="420" alt="喝水管理（黄鼹鼠主题）"> |
+
+| 桌面小电脑 · Agent 监视（麦金塔） | 桌面小电脑 · 天气（麦金塔） | 桌面小电脑 · 喝水（麦金塔） |
 | --- | --- | --- |
-| <img src="docs/images/home-dark.png" width="420" alt="主界面（深色）"> | <img src="docs/images/agent-monitor-light.png" width="190" alt="桌面 Agent 监视"> | <img src="docs/images/hydration-light.png" width="420" alt="喝水管理"> |
+| <img src="docs/images/mini-agent-mac.png" width="190" alt="桌面小电脑 Agent 监视（麦金塔外壳）"> | <img src="docs/images/mini-weather-mac.png" width="190" alt="桌面小电脑天气（麦金塔外壳）"> | <img src="docs/images/mini-water-mac.png" width="190" alt="桌面小电脑喝水（麦金塔外壳）"> |
 
-![启动页（浅色）](docs/images/splash-light.png)
+![启动页（黄鼹鼠主题）](docs/images/splash-cream.png)
 
 > 全部数据保存在本机；软件不会上传你的文件、剪贴板或使用记录。
 
