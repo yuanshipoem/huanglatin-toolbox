@@ -73,6 +73,20 @@ def test_stale_finish_is_not_celebrated(tmp_path: Path):
     assert snap.done_at == 0.0
 
 
+def test_default_limit_is_eight_sessions(tmp_path: Path):
+    source = FakeSource(
+        [
+            _session(id=f"s{i}", title=f"会话{i}", updated=100.0 + i, since=100.0 + i)
+            for i in range(10)
+        ]
+    )
+    monitor = _monitor(tmp_path, source)
+    snap = monitor.snapshot(now=200.0)
+    assert len(snap) == 8
+    # 按 updated 从新到旧排序，最新的 8 个进入前 8
+    assert [s.id for s in snap] == [f"s{i}" for i in range(9, 1, -1)]
+
+
 def test_working_clears_recent_done_mark_and_title_dedupe(tmp_path: Path):
     source = FakeSource(
         [

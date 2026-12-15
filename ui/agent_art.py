@@ -2476,7 +2476,9 @@ def draw_tape(
     p.setRenderHint(QPainter.Antialiasing, False)
     s = max(0.45, min(2.0, float(s or 1.0)))
     height = min(rect.height(), 9.0 * s)
-    font = _cjk(min(9.0 * s, max(6.0, height * 0.92)))
+    # 按格子宽度限一下字号：8 个会话时格子只有 34~50px，
+    # 不能继续跟着整个球放大，否则名字会被截成「黄…」。
+    font = _cjk(min(9.0 * s, max(6.0, height * 0.92), max(6.0, rect.width() / 4.4)))
     metrics = metrics_of(font)
     label = ("✓ " if done else "") + text
     label = fit_text(label, font, max(8.0, rect.width() - 4), metrics)
@@ -2551,42 +2553,64 @@ def plan_layout(
 ) -> Tuple[int, int, int, int, bool]:
     """选行/列与像素单元，返回 (rows, cols, unit, visible, show_tape)。
 
-    单元取整是硬约束：像素精灵只能落在整数像素上。放不下 2 倍像素时
-    先牺牲名字（转到悬停名单），别把机器人压成 16px 的色块。
+    8 个会话用 2×4；像素单元取整是硬约束，放不下 2 倍像素时
+    宁可按 2×2 显示 4 个并在右下角标 +N，也不把机器人压成 16px 的色块。
     """
     if count <= 0:
         return 0, 0, 0, 0, False
+    layouts = ((1, 1), (1, 2), (1, 3), (1, 4), (2, 2), (2, 3), (2, 4), (3, 3))
 
-    def best_for(tape: float):
+    def unit_for(rows: int, cols: int, tape: float):
+        gap = cell_gap(cols)
+        cell_w = (width - (cols - 1) * gap) / cols
+        cell_h = (height - (rows - 1) * gap) / rows
+        unit = int(min(cell_w / 16.0, (cell_h - tape - 3) / 16.0))
+        return max(0, min(4, unit)), cell_w, cell_h
+
+    def score_of(rows: int, cols: int, unit: int) -> int:
+        cells = rows * cols
+        return (
+            unit * 1000
+            - rows * 100
+            - cols
+            - max(0, cells - count) * 500
+            - max(0, count - cells) * 400
+        )
+
+    def pick(require_all: bool, min_unit: int, layouts_wanted=None, require_tape=False):
         best = None
-        for rows, cols in ((1, 1), (1, 2), (1, 3), (1, 4), (2, 2)):
-            if rows * cols < count:
+        for rows, cols in (layouts_wanted or layouts):
+            cells = rows * cols
+            if require_all and cells < count:
                 continue
-            gap = cell_gap(cols)
-            cell_w = (width - (cols - 1) * gap) / cols
-            cell_h = (height - (rows - 1) * gap) / rows
-            unit = int(min(cell_w / 16.0, (cell_h - tape - 3) / 16.0))
-            unit = max(0, min(4, unit))
-            if unit < 1:
-                continue
-            # 同尺寸下优先用满格、少留空位
-            score = unit * 1000 - rows * 100 - cols - (rows * cols - count) * 500
-            if best is None or score > best[0]:
-                best = (score, rows, cols, unit)
+            for tape in (True, False):
+                if require_tape and not tape:
+                    continue
+                unit, _, _ = unit_for(rows, cols, tape_h if tape else 0.0)
+                if unit < min_unit:
+                    continue
+                key = (score_of(rows, cols, unit), 1 if tape else 0)
+                if best is None or key > best[0]:
+                    best = (key, rows, cols, unit, tape)
         return best
 
-    pick = best_for(tape_h)
-    if pick is None:
-        pick = best_for(0.0)
-        tape = False
-    else:
-        tape = True
-    if pick is not None and pick[3] < 2 and tape_h > 0:
-        # 一像素格的机器人看不清脸，先去掉名字换回 2 倍像素
-        wider = best_for(0.0)
-        if wider is not None and wider[3] > pick[3]:
-            pick, tape = wider, False
-    if pick is None:
+    # 1) 全部装下且至少 2 倍像素：8 个从 131% 起走 2×4。
+    chosen = pick(True, 2)
+    if chosen is None and count > 4:
+        # 2) 小尺寸放不下全部：回到 2×2 显示 4 个 + 溢出，保住 2 倍像素。
+        fallback = pick(False, 2, ((2, 2),))
+        if fallback is not None:
+            _, rows, cols, unit, tape = fallback
+            return rows, cols, unit, min(count, rows * cols), tape
+    if chosen is None:
+        # 3) 极小尺寸才退让到 1 倍像素；先尽量全部装下。
+        chosen = pick(True, 1)
+    if chosen is None:
+        fallback = pick(False, 1, ((2, 2),))
+        if fallback is not None:
+            _, rows, cols, unit, tape = fallback
+            return rows, cols, unit, min(count, rows * cols), tape
+    if chosen is None:
         return 1, 1, 1, 1, False
-    _, rows, cols, unit = pick
+    _, rows, cols, unit, tape = chosen
     return rows, cols, unit, min(count, rows * cols), tape

@@ -8,7 +8,7 @@ from PySide6.QtGui import QColor, QImage, QPainter
 
 from core.agents.models import AgentSession, AgentState, Provider
 from ui import agent_art as art
-from ui.floating_ball import STATE_COLOR, FloatingBall, _DanmakuItem, _describe_tool
+from ui.floating_ball import STATE_COLOR, FloatingBall, _AgentCard, _DanmakuItem, _describe_tool
 
 
 def test_look_for_session_is_stable_and_within_family():
@@ -46,6 +46,28 @@ def test_preferred_skin_is_weighted_in_pool():
     pool = art._session_skin_pool("cat")
     assert pool.count("cat") == 2
     assert set(pool) == set(art.ROBOT_SKINS)
+
+
+def test_plan_layout_supports_eight_and_preserves_crisp_pixels():
+    # 默认 110%：8 个放不进 2 倍像素，退为 2×2 显示 4 个 + 溢出
+    assert art.plan_layout(8, 112.2, 81.4, 9.9) == (2, 2, 2, 4, False)
+    # 140%：2×4 全部 8 个，32px 精灵，带名牌
+    assert art.plan_layout(8, 142.8, 103.6, 12.6) == (2, 4, 2, 8, True)
+    # 200%：48px 精灵
+    assert art.plan_layout(8, 204.0, 148.0, 18.0) == (2, 4, 3, 8, True)
+    # 5/6 个在默认尺寸下可走 2×3 全部显示（没有名牌换取 2 倍像素）
+    assert art.plan_layout(6, 112.2, 81.4, 9.9)[:4] == (2, 3, 2, 6)
+
+
+def test_agent_card_lists_up_to_eight_sessions(qapp):
+    sessions = [
+        AgentSession(id=f"c{i}", title=f"会话{i}", updated=float(i))
+        for i in range(10)
+    ]
+    card = _AgentCard()
+    card.set_sessions(sessions, 100.0)
+    assert len(card._rows()) == 8
+    assert card.height() == card.HEADER + card.FOOTER + 6 + 8 * card.ROW
 
 
 def test_unknown_skin_and_tint_stay_valid():

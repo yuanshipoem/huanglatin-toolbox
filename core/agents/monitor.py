@@ -43,7 +43,7 @@ class AgentMonitor:
         data_dir: Path,
         projects_dir: Optional[Path] = None,
         dsh_dir: Optional[Path] = None,
-        limit: int = 4,
+        limit: int = 8,
     ):
         self.limit = limit
         # projects_dir / dsh_dir 的语义都是「数据根目录」：
@@ -91,8 +91,8 @@ class AgentMonitor:
         for session in sessions:
             session.done_at = self._done_at.get(session.id, 0.0)
 
-        # 按"这一轮发现的所有会话"收敛记忆，而不是截断后的前 4 个：
-        # 排名变化时第 5 个会话的 done_at 会被误删，回来时"完成"标记就没了
+        # 按"这一轮发现的所有会话"收敛记忆，而不是截断后的前 8 个：
+        # 排名变化时第 9 个会话的 done_at 会被误删，回来时"完成"标记就没了
         self._prune(now, set(merged))
         _dedupe_titles(sessions)
         self._last = sessions

@@ -339,6 +339,7 @@ class _AgentCard(QWidget):
     WIDTH = 304
     HEADER = 30
     FOOTER = 20
+    MAX_ROWS = 8
 
     def __init__(self) -> None:
         super().__init__(
@@ -355,7 +356,7 @@ class _AgentCard(QWidget):
     def set_sessions(self, sessions: List[AgentSession], now: float) -> None:
         self._sessions = list(sessions)
         self._now = now
-        shown = min(5, len(self._sessions))
+        shown = min(self.MAX_ROWS, len(self._sessions))
         height = (
             self.HEADER
             + self.FOOTER
@@ -370,7 +371,7 @@ class _AgentCard(QWidget):
         self.update()
 
     def _rows(self):
-        return self._sessions[:5]
+        return self._sessions[: self.MAX_ROWS]
 
     def _provider_label(self, session: AgentSession) -> str:
         if session.provider is None:
@@ -972,7 +973,7 @@ class FloatingBall(QWidget):
                 self._banner_text = f"✓ 完成 · {session.display_title}"
                 self._banner_start = now
                 self._flash_until = now + 1.3
-        # 只按数量收敛，不按"这一轮还活着"清：会话临时掉出前 4 名又回来时，
+        # 只按数量收敛，不按"这一轮还活着"清：会话临时掉出前 8 名又回来时，
         # 按存活集清会让同一笔完成再报一遍（假横幅比漏报更烦人）
         if len(self._done_seen) > 64:
             for key in sorted(self._done_seen, key=self._done_seen.get)[:32]:
