@@ -18,6 +18,9 @@ data/*.json.bak
 data/*.json.tmp
 data/sounds/
 !data/tools.json
+data/passwords.txt
+.env
+.env.*
 
 # 预览与临时产物
 preview/
