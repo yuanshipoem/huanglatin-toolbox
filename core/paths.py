@@ -32,6 +32,7 @@ _USER_FILES = (
     "weather_cache.json",
     "hydration.json",
     "clipboard_panel.json",
+    "sprite.json",
 )
 
 _DATA_DIR: Optional[Path] = None

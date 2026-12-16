@@ -36,6 +36,7 @@ CORE_FILES = (
     "hydration.json",
     "weather_cache.json",
     "agent_activity.json",
+    "sprite.json",
 )
 CLIPBOARD_FILES = ("clipboard_history.json", "clipboard_panel.json")
 ALLOWED_FILES = CORE_FILES + CLIPBOARD_FILES

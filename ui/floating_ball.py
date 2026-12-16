@@ -52,6 +52,7 @@ from . import water_art, weather_art as wa
 from .water_physics import WaterPhysics
 from . import window_snap
 from .theme import Theme, glyph_icon, icon_pixmap
+from .sprite_anim import EVENT_ACTIONS, SpriteAnimator
 
 BALL_SIZE = 84  # 圆片直径（逻辑像素）
 SHADOW = 18  # 圆片画布留给投影的余量
@@ -523,6 +524,9 @@ class FloatingBall(QWidget):
     danmakuChanged = Signal(bool)
     weatherRequested = Signal()  # 下档（天气视图）点屏幕：打开工具箱的天气详情页
     waterRequested = Signal()    # 水屏点屏幕：唤起工具箱的喝水页
+    spriteRequested = Signal()   # 小精灵模式双击屏幕：打开小精灵面板
+    spriteInteracted = Signal(str)  # 小精灵模式单击/菜单互动：带动作名（pet/play/feed…）
+    miniModeChanged = Signal(str)  # 小电脑模式：agent / sprite
 
     def __init__(self, title: str = "黄拉丁工具箱", parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -557,6 +561,17 @@ class FloatingBall(QWidget):
         # 天气角标：屏幕右上角的一行小字（像素图标 + 温度 + 城市），可空
         self._weather: Optional[object] = None
         self._weather_city: str = ""
+        # 小电脑屏幕的双模式：agent（原 AI 监视）/ sprite（屏幕小精灵）
+        self._mini_mode = "agent"
+        self._sprite_snapshot: dict = {}
+        # 小精灵动画事件：刚被点一下 / 刚涨字或进化，用于触发蹦跳、爱心与彩纸。
+        self._sprite_poke_at = -1.0
+        self._sprite_celebrate_at = -1.0
+        self._sprite_prev_words: Optional[int] = None
+        self._sprite_prev_xp: Optional[int] = None
+        self._sprite_prev_level: Optional[int] = None
+        self._sprite_animator = SpriteAnimator()
+        self._sprite_seen_events: set = set()
         # 造型按来源分开存：米色的 WorkBuddy 与蓝色的 Harness 可以各挑各的形状
         self._robot_skins: dict = {}
 
@@ -682,6 +697,9 @@ class FloatingBall(QWidget):
             self._water_physics.step(dt)  # 真实秒数，动画相位不能跳
             elapsed = now - self._water_burst_start
             self._water_burst = max(0.0, 1.0 - elapsed / 0.9) if elapsed < 0.9 else 0.0
+        if self._mini_mode == "sprite" and self._view == "agent":
+            # 点一下/涨字的兴奋时段结束后，把帧率收回省电档位。
+            self._sync_clock()
         self.update()
 
     # ------------------------------------------------------------------
@@ -736,6 +754,8 @@ class FloatingBall(QWidget):
 
     def set_style(self, style: str) -> None:
         style = "crt" if style == "crt" else "orb"
+        if self._mini_mode == "sprite":
+            style = "crt"
         if style == self._style:
             return
         self._style = style
@@ -868,6 +888,132 @@ class FloatingBall(QWidget):
         self._weather = report
         self._weather_city = city or ""
         self.update()
+
+    def mini_mode(self) -> str:
+        return self._mini_mode
+
+    def set_mini_mode(self, mode: str) -> None:
+        mode = "sprite" if mode == "sprite" else "agent"
+        if mode == self._mini_mode:
+            return
+        self._mini_mode = mode
+        self._cells = []
+        self._pressed = None
+        if mode == "sprite":
+            self._hide_agent_card()
+            if self._view != "agent":
+                self.set_view("agent")
+            if self._style != "crt":
+                self.set_style("crt")
+            self._sprite_animator.reset()
+        self._sync_clock()
+        self._update_sprite_tooltip()
+        self.update()
+
+    def set_sprite_snapshot(self, snapshot: dict) -> None:
+        """小精灵快照只影响屏幕内容与提示气泡，不重建窗口。"""
+        previous = self._sprite_snapshot
+        self._sprite_snapshot = dict(snapshot or {})
+        stage = self._sprite_snapshot.get("stage") or {}
+        words = int(self._sprite_snapshot.get("docs_words", 0) or 0)
+        xp = int(self._sprite_snapshot.get("total_xp", 0) or 0)
+        level = int(stage.get("level", 1) or 1)
+        prev_stage = previous.get("stage") or {}
+        prev_words = self._sprite_prev_words
+        if prev_words is None:
+            prev_words = int(previous.get("docs_words", 0) or 0) if previous else None
+        prev_xp = self._sprite_prev_xp
+        if prev_xp is None and previous:
+            prev_xp = int(previous.get("total_xp", 0) or 0)
+        prev_level = self._sprite_prev_level
+        prev_level = (
+            prev_level
+            if prev_level is not None
+            else (int(prev_stage.get("level", 1) or 1) if previous else None)
+        )
+        now = time.time()
+        grew = any(
+            old is not None and new > old
+            for old, new in ((prev_words, words), (prev_xp, xp), (prev_level, level))
+        )
+        level_up = prev_level is not None and level > prev_level
+        if grew:
+            self._sprite_celebrate_at = now
+        self._consume_sprite_events(now)
+        if level_up:
+            self._sprite_animator.trigger("evolve", now)
+        elif grew and prev_words is not None:
+            self._sprite_animator.trigger("grow", now)
+        self._sprite_prev_words = words
+        self._sprite_prev_xp = xp
+        self._sprite_prev_level = level
+        self._update_sprite_tooltip()
+        if self._mini_mode == "sprite":
+            self._sync_clock()
+            self.update()
+
+    def _consume_sprite_events(self, now: float) -> None:
+        """把快照里还没播过的成长/成就事件变成一次动作；首次加载不补播历史。"""
+        events = self._sprite_snapshot.get("pending_events") or []
+        ids = {
+            str(event.get("id"))
+            for event in events
+            if isinstance(event, dict) and event.get("id")
+        }
+        if not self._sprite_seen_events and self._sprite_prev_words is None:
+            self._sprite_seen_events = ids
+            return
+        fresh = [
+            event
+            for event in events
+            if isinstance(event, dict) and str(event.get("id")) not in self._sprite_seen_events
+        ]
+        self._sprite_seen_events = ids
+        if not fresh:
+            return
+        # 一次只播最重要的那个，避免连续触发时动作互相覆盖。
+        priority = {"evolve": 4, "achievement": 3, "goal": 3, "tick": 2, "grow": 2}
+        kind = max(
+            (str(event.get("kind") or "") for event in fresh),
+            key=lambda value: priority.get(value, 1),
+        )
+        action = EVENT_ACTIONS.get(kind, "")
+        if action:
+            self._sprite_animator.trigger(action, now)
+
+    def play_sprite_event(self, action: str) -> None:
+        """外部面板/菜单触发的互动动作：立刻演一遍并启动帧时钟。"""
+        now = time.time()
+        mapped = self._sprite_animator.trigger(action, now)
+        if mapped in ("pet", "play", "feed", "pose"):
+            self._sprite_poke_at = now
+        self._sync_clock()
+        self.update()
+
+    def _pet_sprite(self) -> None:
+        # 动作统一由主窗口在互动入账成功后再播，避免单击时先演一遍、随后又被覆盖。
+        self.spriteInteracted.emit("pet")
+
+    def _update_sprite_tooltip(self) -> None:
+        if self._mini_mode != "sprite":
+            self.setToolTip("单击打开工具箱 · 拖动可移动 · Ctrl+滚轮缩放 · 右键更多")
+            return
+        snap = self._sprite_snapshot
+        stage = snap.get("stage") or {}
+        name = str(snap.get("name") or "小精灵")
+        stage_name = str(stage.get("stage_name") or "数码蛋")
+        level = int(stage.get("level", 1) or 1)
+        today = int(snap.get("today_words", 0) or 0)
+        self.setToolTip(
+            f"{name} · Lv{level} {stage_name} · 今日 +{today} 字\n"
+            "单击摸摸头 · 双击查看面板 · 拖动可移动 · 右键更多"
+        )
+
+    def _hide_agent_card(self) -> None:
+        try:
+            self._card.hide()
+        except Exception:
+            pass
 
     def set_view(self, view: str) -> None:
         """切换屏幕视图：agent / weather / water（像素水屏）。"""
@@ -1006,7 +1152,8 @@ class FloatingBall(QWidget):
 
     def _sync_clock(self) -> None:
         """只有能看见、且有东西在动时才跑帧。"""
-        if not self.isVisible() or not self._watching:
+        sprite_active = self._mini_mode == "sprite" and self._view == "agent"
+        if not self.isVisible() or (not self._watching and not sprite_active):
             self._clock.stop()
             return
         # 圆片外观：无论有无会话都要跑帧——赛博怀表的辉光呼吸、刻度扫描、
@@ -1042,6 +1189,26 @@ class FloatingBall(QWidget):
             if not self._clock.isActive():
                 self._clock.start()
             return
+        # 小精灵：没有 AI 会话也要一直动；点一下/涨字/鼠标悬停时临时升到 30fps。
+        # 精灵是独立的桌面宠物，不依赖「监视 AI」开关。
+        if sprite_active:
+            now = time.time()
+            excited = (
+                (self._sprite_poke_at >= 0 and now - self._sprite_poke_at < 1.4)
+                or (self._sprite_celebrate_at >= 0 and now - self._sprite_celebrate_at < 2.8)
+                or self._hover > 0.05
+                or self._sprite_animator.is_busy(now)
+            )
+            if _motion_enabled():
+                # 小精灵是桌面宠物：待机也要持续跑动作，只是有动作/悬停时升到 30fps。
+                interval = 33 if excited else min(idle_ms, 50)
+            else:
+                interval = idle_ms
+            if self._clock.interval() != interval:
+                self._clock.setInterval(interval)
+            if not self._clock.isActive():
+                self._clock.start()
+            return
         if not self._sessions:
             self._clock.stop()
             return
@@ -1070,6 +1237,8 @@ class FloatingBall(QWidget):
 
     def _on_hover_tick(self, value) -> None:
         self._hover = float(value)
+        if self._mini_mode == "sprite":
+            self._sync_clock()
         self.update()
 
     def _on_press_tick(self, value) -> None:
@@ -1157,6 +1326,7 @@ class FloatingBall(QWidget):
         self.setCursor(Qt.PointingHandCursor if over else Qt.ArrowCursor)
         self._ease_to(self._hover_anim, self._hover, 1.0)
         self._idle_timer.stop()
+        self._sync_clock()
         # 变淡状态下鼠标一进来就回到全不透明：这是"醒来"，用短一点的时间
         if self.windowOpacity() < 0.99:
             self._fade_to(1.0)
@@ -1168,6 +1338,7 @@ class FloatingBall(QWidget):
         self._ease_to(self._hover_anim, self._hover, 0.0)
         self._card_timer.stop()
         self._card.hide()
+        self._sync_clock()
         if self._idle_dim:
             self._idle_timer.start()
         super().leaveEvent(event)
@@ -1239,7 +1410,17 @@ class FloatingBall(QWidget):
             # 水屏时点屏幕：唤起工具箱的喝水页
             self.waterRequested.emit()
             return
+        if self._mini_mode == "sprite":
+            # 小精灵：单击 = 摸摸头并演一遍；双击才打开详细面板。
+            self._pet_sprite()
+            return
         self.activated.emit()
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.LeftButton and self._mini_mode == "sprite":
+            self.spriteRequested.emit()
+            return
+        super().mouseDoubleClickEvent(event)
 
     def leave_after_drag(self) -> None:
         self._drag_offset = None
@@ -1330,7 +1511,19 @@ class FloatingBall(QWidget):
             action = appearance.addAction(label)
             action.setCheckable(True)
             action.setChecked(self._style == key)
+            action.setEnabled(not (self._mini_mode == "sprite" and key == "orb"))
             action.triggered.connect(lambda _=False, value=key: self._pick_style(value))
+
+        mode_menu = appearance.addMenu("小电脑屏幕")
+        for key, label in (("agent", "AI 会话监视"), ("sprite", "屏幕小精灵")):
+            action = mode_menu.addAction(label)
+            action.setCheckable(True)
+            action.setChecked(self._mini_mode == key)
+            action.triggered.connect(lambda _=False, value=key: self._pick_mini_mode(value))
+        if self._mini_mode == "sprite":
+            appearance.addSeparator()
+            appearance.addAction("摸摸头", self._pet_sprite)
+            appearance.addAction("查看小精灵…", self.spriteRequested.emit)
 
         size_menu = menu.addMenu("尺寸")
         for preset in (0.6, 0.8, 1.0, 1.4, 2.0):
@@ -1341,6 +1534,7 @@ class FloatingBall(QWidget):
 
         watch = menu.addAction("监视 agent 状态")
         watch.setCheckable(True)
+        watch.setEnabled(self._mini_mode != "sprite")
         watch.setChecked(self._watching)
         watch.triggered.connect(self._toggle_watch)
 
@@ -1372,10 +1566,18 @@ class FloatingBall(QWidget):
         menu.exec(event.globalPos())
 
     def _pick_style(self, style: str) -> None:
+        if self._mini_mode == "sprite" and style != "crt":
+            return
         if style == self._style:
             return
         self.set_style(style)
         self.styleChanged.emit(style)
+
+    def _pick_mini_mode(self, mode: str) -> None:
+        if mode == self._mini_mode:
+            return
+        self.set_mini_mode(mode)
+        self.miniModeChanged.emit(mode)
 
     def _toggle_watch(self, checked: bool) -> None:
         self.set_watching(checked)
@@ -1397,6 +1599,9 @@ class FloatingBall(QWidget):
     # ------------------------------------------------------------------
 
     def _show_card(self) -> None:
+        if self._mini_mode == "sprite" and self._view == "agent":
+            # 精灵模式不弹会话名单；进度在屏幕与点击面板里看。
+            return
         # 圆片外观下只看「有正在跑的 agent」：空闲时也弹卡片反而吵
         if self._style == "orb":
             if not any(s.state is not AgentState.OFFLINE for s in self._sessions):
@@ -1482,7 +1687,11 @@ class FloatingBall(QWidget):
         painter.restore()
 
         done = any(session.just_done(now) for session in self._sessions)
-        count = len(self._sessions) if self._watching else 0
+        sprite_mode = self._mini_mode == "sprite" and self._view == "agent"
+        if sprite_mode:
+            count = int(((self._sprite_snapshot.get("stage") or {}).get("level", 1)) or 1)
+        else:
+            count = len(self._sessions) if self._watching else 0
         art.draw_counter_value(painter, box, s, count, Theme.dark, chrome)
         # 拨杆：上档=agent 监视（on=True），下档=天气详情（on=False）
         art.draw_lever(painter, box, s, self._view == "agent", chrome)
@@ -1854,6 +2063,33 @@ class FloatingBall(QWidget):
             self._cells = []
             wa.draw_weather_screen(
                 painter, content, self._weather, self._weather_city, now
+            )
+            return
+        # 精灵模式：小电脑屏幕换成小精灵，水屏/天气作为页面联动仍优先。
+        if self._mini_mode == "sprite":
+            self._cells = []
+            from .sprite_art import draw_sprite_screen
+
+            snap = self._sprite_snapshot
+            stage = snap.get("stage") or {}
+            level = int(stage.get("level", 1) or 1)
+            frame = self._sprite_animator.frame(
+                level,
+                now,
+                napping=bool(snap.get("napping")),
+                mood=str(snap.get("mood_key") or "calm"),
+                hover=self._hover,
+                accessory=str(snap.get("equipped") or ""),
+            )
+            draw_sprite_screen(
+                painter,
+                content,
+                snap,
+                now,
+                poke_at=self._sprite_poke_at,
+                celebrate_at=self._sprite_celebrate_at,
+                hover=self._hover,
+                animation=frame.as_kwargs(),
             )
             return
 

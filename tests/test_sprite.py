@@ -1,0 +1,308 @@
+"""屏幕小精灵成长账本的测试：基线、增量、活跃时长与重置。"""
+
+from __future__ import annotations
+
+import json
+import zipfile
+from pathlib import Path
+
+from core.sprite import (
+    LEGACY_WORD_SUFFIXES,
+    STAGES,
+    SpriteTracker,
+    count_effective_words,
+    read_document_words,
+    reset_progress_file,
+    sprite_file_for_data_dir,
+    stage_for_xp,
+)
+
+
+def _write_docx(path: Path, text: str) -> None:
+    xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        f"<w:body><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:body></w:document>"
+    )
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("word/document.xml", xml)
+
+
+def _write_odt(path: Path, text: str) -> None:
+    xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" '
+        'xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">'
+        f"<office:body><office:text><text:p>{text}</text:p></office:text></office:body>"
+        "</office:document-content>"
+    )
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("content.xml", xml)
+
+
+def test_count_effective_words_mixes_cjk_and_latin() -> None:
+    assert count_effective_words("你好，世界 world 123！") == 6
+    assert count_effective_words("   ") == 0
+
+
+def test_read_document_words_supports_docx_odt_txt_and_legacy_is_unsupported(tmp_path: Path) -> None:
+    docx = tmp_path / "a.docx"
+    _write_docx(docx, "你好 world")
+    odt = tmp_path / "b.odt"
+    _write_odt(odt, "你好 世界")
+    txt = tmp_path / "c.txt"
+    txt.write_text("汉字 123", encoding="utf-8")
+    legacy = tmp_path / "old.doc"
+    legacy.write_bytes(b"legacy binary")
+
+    assert read_document_words(docx) == 3
+    assert read_document_words(odt) == 4
+    assert read_document_words(txt) == 3
+    assert all(legacy.suffix in LEGACY_WORD_SUFFIXES for legacy in [tmp_path / "x.doc"])
+    assert read_document_words(legacy) is None
+
+
+def test_tracker_first_scan_is_baseline_and_later_words_are_gain(tmp_path: Path) -> None:
+    docx = tmp_path / "note.docx"
+    _write_docx(docx, "你好 world")
+    tracker = SpriteTracker(sprite_file_for_data_dir(tmp_path))
+    tools = [{"id": "t1", "name": "论文", "path": str(docx)}]
+
+    first = tracker.scan(tools, now=1_700_000_000.0)
+    assert first["docs_words"] == 3
+    assert first["total_xp"] == 0
+    assert first["today_words"] == 0
+
+    _write_docx(docx, "你好 world 继续写")
+    second = tracker.scan(tools, now=1_700_000_010.0)
+    assert second["docs_words"] == 6
+    assert second["total_xp"] == 3
+    assert second["today_words"] == 3
+
+    # 删减不会倒扣，也不会在回写原始长度时重复加分。
+    _write_docx(docx, "你好")
+    third = tracker.scan(tools, now=1_700_000_020.0)
+    assert third["docs_words"] == 6
+    assert third["total_xp"] == 3
+    _write_docx(docx, "你好 world 继续写")
+    fourth = tracker.scan(tools, now=1_700_000_030.0)
+    assert fourth["total_xp"] == 3
+
+
+def test_tracker_activity_window_adds_daily_minutes(tmp_path: Path) -> None:
+    tracker = SpriteTracker(sprite_file_for_data_dir(tmp_path))
+    tools = []
+    tracker.scan(tools, now=1_700_000_000.0)
+    active = tracker.scan(tools, now=1_700_000_060.0, activity_until=1_700_001_000.0)
+    assert active["today_minutes"] == 1
+    assert active["time_xp"] == 15
+    idle = tracker.scan(tools, now=1_700_000_120.0, activity_until=0.0)
+    assert idle["today_minutes"] == 1
+
+
+def test_tracker_skips_legacy_word_files_and_keeps_removed_documents_out_of_view(tmp_path: Path) -> None:
+    docx = tmp_path / "a.docx"
+    _write_docx(docx, "正文")
+    legacy = tmp_path / "old.doc"
+    legacy.write_bytes(b"x")
+    tracker = SpriteTracker(sprite_file_for_data_dir(tmp_path))
+    tools = [
+        {"id": "t1", "name": "正文", "path": str(docx)},
+        {"id": "t2", "name": "旧稿", "path": str(legacy)},
+    ]
+    snap = tracker.scan(tools, now=1_700_000_000.0)
+    assert snap["files"] == 1
+    assert snap["skipped"]["unsupported"] == 1
+
+    # 移除工具后，成长账本仍保留，但界面快照不再列出它。
+    tracker.scan([], now=1_700_000_010.0)
+    snapshot = tracker.snapshot(now=1_700_000_011.0)
+    assert snapshot["files"] == 0
+    assert snapshot["documents"] == []
+
+    data = json.loads(sprite_file_for_data_dir(tmp_path).read_text(encoding="utf-8"))
+    assert data["total_xp"] == 0
+    assert len(data["files"]) == 1
+
+
+def test_reset_progress_baselines_existing_words_again(tmp_path: Path) -> None:
+    docx = tmp_path / "a.docx"
+    _write_docx(docx, "你好 world")
+    tracker = SpriteTracker(sprite_file_for_data_dir(tmp_path))
+    tools = [{"id": "t1", "name": "a", "path": str(docx)}]
+    tracker.scan(tools, now=1_700_000_000.0)
+    _write_docx(docx, "你好 world 新增")
+    grown = tracker.scan(tools, now=1_700_000_010.0)
+    assert grown["total_xp"] == 2
+
+    reset_progress_file(sprite_file_for_data_dir(tmp_path))
+    fresh = SpriteTracker(sprite_file_for_data_dir(tmp_path))
+    after = fresh.scan(tools, now=1_700_000_020.0)
+    assert after["total_xp"] == 0
+    assert after["docs_words"] == 5
+
+
+def test_writing_report_aggregates_periods_daily_bars_and_top_docs(tmp_path: Path) -> None:
+    from datetime import datetime
+
+    day1 = datetime(2026, 3, 10, 12, 0).timestamp()
+    day2 = datetime(2026, 3, 11, 12, 0).timestamp()
+    day20 = datetime(2026, 3, 29, 12, 0).timestamp()
+    docx = tmp_path / "note.docx"
+    _write_docx(docx, "甲" * 3)
+    tracker = SpriteTracker(sprite_file_for_data_dir(tmp_path))
+    tools = [{"id": "t1", "name": "论文", "path": str(docx)}]
+
+    tracker.scan(tools, now=day1)  # 基线 3 字
+    _write_docx(docx, "甲" * 6)
+    tracker.scan(tools, now=day1 + 10)  # 第一天新增 3 字
+
+    tracker.scan(tools, now=day2)  # 把第一天记进 history
+    _write_docx(docx, "甲" * 8)
+    tracker.scan(tools, now=day2 + 10)  # 第二天新增 2 字
+
+    tracker.scan(tools, now=day20)  # 把第二天记进 history
+    _write_docx(docx, "甲" * 10)
+    tracker.scan(tools, now=day20 + 10)  # 第二十天新增 2 字
+
+    week = tracker.writing_report("week", days_for_chart=14, now=day20 + 20)
+    assert week["period_words"] == 2
+    assert week["today_words"] == 2
+    assert week["documents"] == 1
+    assert week["docs_words"] == 10
+    assert week["top"] == [("论文", 10, 7)]
+    assert len(week["daily"]) == 14
+    assert week["daily"][-1][1] == 2
+    assert all(words == 0 for _day, words in week["daily"][:-1])
+
+    month = tracker.writing_report("month", days_for_chart=14, now=day20 + 20)
+    assert month["period_words"] == 7
+
+    every = tracker.writing_report("all", days_for_chart=14, now=day20 + 20)
+    assert every["period_words"] == 7
+
+
+def test_sprite_stage_names_follow_evolution_line() -> None:
+    assert [stage["name"] for stage in STAGES] == [
+        "数码蛋",
+        "幼年期",
+        "成长期",
+        "成熟期",
+        "完全体",
+        "究极体",
+    ]
+    assert stage_for_xp(0)["stage_name"] == "数码蛋"
+    assert stage_for_xp(800)["stage_name"] == "幼年期"
+    assert stage_for_xp(80000)["stage_name"] == "究极体"
+    assert stage_for_xp(80000)["is_max"] is True
+
+
+def test_activity_page_shows_word_writing_stats(qapp, tmp_path: Path) -> None:
+    import time
+
+    from core.models import Catalog
+    from core.storage import atomic_write_json
+    from ui.activity_page import ActivityPage
+
+    default = tmp_path / "tools.json"
+    atomic_write_json(default, {"version": 1, "categories": []})
+    catalog = Catalog(default, tmp_path / "user_tools.json", tmp_path / "state.json")
+    docx = tmp_path / "note.docx"
+    _write_docx(docx, "你好 world")
+    tracker = SpriteTracker(sprite_file_for_data_dir(tmp_path))
+    tracker.scan([{"id": "t1", "name": "论文", "path": str(docx)}], now=time.time())
+
+    page = ActivityPage(catalog)
+    assert page.word_metrics.values == ("+0", "0 分钟", "1")
+    assert page.word_rows[0].name == "论文"
+    assert page.word_rows[0].words == 3
+    assert page.word_docs_empty.isHidden()
+    page.close()
+
+
+def test_sprite_panel_renames_sprite(qapp) -> None:
+    from ui.sprite_panel import SpritePanel
+
+    names: list[str] = []
+    panel = SpritePanel(
+        {"stage": stage_for_xp(0), "files": 0, "docs_words": 0},
+        name="小墨",
+        on_rename=names.append,
+    )
+    panel.name_edit.setText("阿团")
+    panel._apply_name()
+    assert names == ["阿团"]
+    assert panel.name_edit.text() == "阿团"
+    assert "阿团" in panel.title_label.text()
+    panel.close()
+
+
+def test_sprite_art_draws_six_distinct_stages_with_margins() -> None:
+    from ui.sprite_art import _GRID, _build_canvas
+
+    boards: list[tuple[tuple[str, ...], ...]] = []
+    for level in range(1, 7):
+        canvas = _build_canvas(level, False)
+        assert len(canvas.cells) == _GRID
+        assert all(len(row) == _GRID for row in canvas.cells)
+        assert all(ch == "." for ch in canvas.cells[0])
+        assert all(ch == "." for ch in canvas.cells[-1])
+        assert all(row[0] == "." and row[-1] == "." for row in canvas.cells)
+        assert any(ch != "." for row in canvas.cells for ch in row)
+        boards.append(tuple(tuple(row) for row in canvas.cells))
+    assert len(set(boards)) == 6
+
+
+def test_sprite_animation_frames_differ_over_time() -> None:
+    from PySide6.QtCore import QRectF, Qt
+    from PySide6.QtGui import QImage, QPainter
+    from ui.sprite_art import draw_sprite_screen
+
+    snapshot = {
+        "name": "黄鼹鼠",
+        "docs_words": 1200,
+        "today_words": 80,
+        "stage": stage_for_xp(12000),
+    }
+
+    def frame(now: float, **kwargs) -> bytes:
+        image = QImage(260, 220, QImage.Format_ARGB32_Premultiplied)
+        image.fill(Qt.transparent)
+        painter = QPainter(image)
+        draw_sprite_screen(painter, QRectF(0, 0, 260, 220), snapshot, now, **kwargs)
+        painter.end()
+        return bytes(image.constBits())
+
+    assert frame(0.0) != frame(0.35)
+    # 被点、涨字庆祝和 hover 都应当改变画面，且不抛异常。
+    assert frame(1.0) != frame(1.0, poke_at=0.9)
+    assert frame(1.0) != frame(1.0, celebrate_at=0.8)
+    assert frame(1.0) != frame(1.0, hover=1.0)
+
+
+def test_sprite_animation_actions_change_canvas() -> None:
+    from ui.sprite_art import _build_canvas
+
+    calm = _build_canvas(3, False)
+    lively = _build_canvas(3, False, sway=1, wave=1, bounce=-1)
+    assert calm.cells != lively.cells
+    assert _build_canvas(2, False).cells != _build_canvas(2, False, arm=1).cells
+    assert _build_canvas(4, False).cells != _build_canvas(4, False, page=2, glint=1).cells
+    assert _build_canvas(5, False).cells != _build_canvas(5, False, flutter=1).cells
+    assert _build_canvas(6, False, halo_phase=0).cells != _build_canvas(6, False, halo_phase=2).cells
+
+
+def test_sprite_ball_celebrates_when_words_grow(qapp) -> None:
+    from ui.floating_ball import FloatingBall
+
+    ball = FloatingBall("测试")
+    try:
+        ball.set_mini_mode("sprite")
+        first = {"docs_words": 10, "total_xp": 0, "stage": stage_for_xp(0)}
+        ball.set_sprite_snapshot(first)
+        assert ball._sprite_celebrate_at < 0
+        grown = {"docs_words": 12, "total_xp": 2, "stage": stage_for_xp(0)}
+        ball.set_sprite_snapshot(grown)
+        assert ball._sprite_celebrate_at >= 0
+    finally:
+        ball.close()

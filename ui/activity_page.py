@@ -32,6 +32,7 @@ from PySide6.QtWidgets import (
 
 from core.agents.activity import EVENT_LABELS, AgentActivityLog, AgentActivityReport
 from core.models import ActivityReport, Catalog
+from core.sprite import SpriteTracker
 
 from .theme import app_font, Theme, glyph_icon, icon_pixmap
 
@@ -79,6 +80,25 @@ def _short_duration(seconds: float) -> str:
     if seconds < 3600:
         return f"{seconds / 60:.0f}m"
     return f"{seconds / 3600:.1f}h"
+
+
+def _minutes_text(minutes: float) -> str:
+    """把分钟数说成人话，0 分钟时别显示成「0 秒」。"""
+    minutes = max(0, int(round(float(minutes))))
+    if minutes < 60:
+        return f"{minutes} 分钟"
+    hours, remain = divmod(minutes, 60)
+    return f"{hours} 小时 {remain} 分" if remain else f"{hours} 小时"
+
+
+def _short_words(count: int) -> str:
+    """柱状图上的紧凑字数：字 / k / 万，不占地方。"""
+    count = max(0, int(count))
+    if count >= 10000:
+        return f"{count / 10000:.1f}万"
+    if count >= 1000:
+        return f"{count / 1000:.1f}k"
+    return f"{count}字"
 
 
 # ---------------------------------------------------------------------------
@@ -242,8 +262,15 @@ class DayBars(QWidget):
         super().__init__(parent)
         self.data: List[Tuple[str, float]] = []
         self.value_text = str  # 峰值标注格式；忙碌秒数时换成 _short_duration
+        self.empty_title = "近段时间还没有启动记录"
+        self.empty_hint = "双击任意工具卡片，活跃度就会出现在这里"
         self.setMinimumHeight(150)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+
+    def set_empty_text(self, title: str, hint: str = "") -> None:
+        self.empty_title = title
+        self.empty_hint = hint
+        self.update()
 
     def set_data(
         self,
@@ -266,15 +293,16 @@ class DayBars(QWidget):
             painter.setPen(QColor(p.text_secondary))
             painter.setFont(_font(12))
             painter.drawText(
-                QRectF(0, mid - 22, self.width(), 20), Qt.AlignCenter, "近段时间还没有启动记录"
+                QRectF(0, mid - 22, self.width(), 20), Qt.AlignCenter, self.empty_title
             )
             painter.setPen(QColor(p.text_tertiary))
             painter.setFont(_font(10))
-            painter.drawText(
-                QRectF(0, mid + 2, self.width(), 18),
-                Qt.AlignCenter,
-                "双击任意工具卡片，活跃度就会出现在这里",
-            )
+            if self.empty_hint:
+                painter.drawText(
+                    QRectF(0, mid + 2, self.width(), 18),
+                    Qt.AlignCenter,
+                    self.empty_hint,
+                )
             painter.end()
             return
 
@@ -376,11 +404,13 @@ class RecentRow(QWidget):
 
 
 class AgentMetricStrip(QWidget):
-    """一条三指标的紧凑统计条：会话数 / 完成任务 / 忙碌时长。"""
+    """一条三指标的紧凑统计条：默认是会话数 / 完成任务 / 忙碌时长，
+    也允许传入别的三项标签（Word 写作卡片复用）。"""
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, labels: Optional[Tuple[str, ...]] = None):
         super().__init__(parent)
         self.values = ("--", "--", "--")
+        self.labels = labels or ("会话", "完成任务", "忙碌时长")
         self.setFixedHeight(74)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
 
@@ -396,7 +426,7 @@ class AgentMetricStrip(QWidget):
         painter.setBrush(QColor(p.surface_alt))
         painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 12, 12)
 
-        labels = ("会话", "完成任务", "忙碌时长")
+        labels = self.labels
         colors = (p.accent, "#44A860", "#F0A32E")
         slot = self.width() / 3.0
         for index, (label, value, color) in enumerate(zip(labels, self.values, colors)):
@@ -502,6 +532,64 @@ class AgentEventRow(QWidget):
         painter.end()
 
 
+class WordDocRow(QWidget):
+    """一行 Word 写作明细：文档名 + 当前总字数 + 累计新增字数。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.name = ""
+        self.words = 0
+        self.gain_words = 0
+        self.setFixedHeight(42)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+
+    def set_data(self, name: str, words: int, gain_words: int = 0) -> None:
+        self.name = name
+        self.words = int(words)
+        self.gain_words = int(gain_words)
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = Theme.palette()
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+
+        badge = QRectF(0, 8, 26, 26)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(p.accent_soft))
+        painter.drawRoundedRect(badge, 8, 8)
+        painter.drawPixmap(
+            QPointF(badge.center().x() - 7, badge.center().y() - 7),
+            icon_pixmap(glyph_icon("edit", 14, p.accent), 14),
+        )
+
+        painter.setFont(_font(12))
+        painter.setPen(QColor(p.text))
+        name_width = max(60, self.width() - 170)
+        name = QFontMetrics(_font(12)).elidedText(self.name, Qt.ElideRight, name_width)
+        painter.drawText(QRectF(38, 4, name_width, 20), Qt.AlignLeft | Qt.AlignVCenter, name)
+        painter.setFont(_font(10))
+        painter.setPen(QColor(p.text_tertiary))
+        gain_text = f"累计新增 +{self.gain_words:,} 字" if self.gain_words else "尚未新增"
+        painter.drawText(QRectF(38, 22, name_width, 16), Qt.AlignLeft | Qt.AlignVCenter, gain_text)
+
+        painter.setFont(_font(12, True))
+        painter.setPen(QColor(p.text))
+        painter.drawText(
+            QRectF(self.width() - 150, 4, 150, 20),
+            Qt.AlignRight | Qt.AlignVCenter,
+            f"{self.words:,} 字",
+        )
+        painter.setFont(_font(10))
+        painter.setPen(QColor(p.text_tertiary))
+        painter.drawText(
+            QRectF(self.width() - 150, 22, 150, 16),
+            Qt.AlignRight | Qt.AlignVCenter,
+            "当前总字数",
+        )
+        painter.end()
+
+
 # ---------------------------------------------------------------------------
 # 主页面
 # ---------------------------------------------------------------------------
@@ -569,6 +657,7 @@ class ActivityPage(QWidget):
         root.addWidget(self.scroll, 1)
 
         self._build_stat_tiles()
+        self._build_word_card()
         self._build_agent_card()
         self._build_rank_card()
         self._build_daily_card()
@@ -622,6 +711,56 @@ class ActivityPage(QWidget):
         for tile in (self.launch_tile, self.time_tile, self.tool_tile):
             row.addWidget(tile, 1)
         self.content_layout.addLayout(row)
+
+    def _build_word_card(self) -> None:
+        card = self._card("Word 写作", "只统计工具箱里的文档")
+        self.word_meta = card._meta_label  # type: ignore[attr-defined]
+        layout = card.layout()
+
+        self.word_metrics = AgentMetricStrip(
+            labels=("本期新增", "写作时长", "Word 文档")
+        )
+        layout.addWidget(self.word_metrics)
+
+        self.word_bars_label = QLabel("近 14 天每日新增字数")
+        self.word_bars_label.setObjectName("cardMeta")
+        self.word_bars_label.setFont(_font(11))
+        self.word_bars_label.setStyleSheet(
+            f"color:{Theme.palette().text_tertiary}; background:transparent;"
+        )
+        layout.addWidget(self.word_bars_label)
+
+        self.word_bars = DayBars()
+        self.word_bars.setMinimumHeight(118)
+        self.word_bars.set_empty_text(
+            "还没有 Word 写作记录",
+            "把 .docx / .docm / .dotx / .odt / .txt / .md 放进工具箱，新增字数和写作时长会统计在这里",
+        )
+        layout.addWidget(self.word_bars)
+
+        self.word_top_label = QLabel("常写文档 · 按总字数排序 · 前 3 条")
+        self.word_top_label.setObjectName("cardMeta")
+        self.word_top_label.setFont(_font(11))
+        self.word_top_label.setStyleSheet(
+            f"color:{Theme.palette().text_tertiary}; background:transparent;"
+        )
+        layout.addWidget(self.word_top_label)
+
+        self.word_rows: List[WordDocRow] = []
+        for _index in range(3):
+            row = WordDocRow()
+            layout.addWidget(row)
+            self.word_rows.append(row)
+        self.word_docs_empty = QLabel("还没有可统计的 Word 文档。")
+        self.word_docs_empty.setFont(_font(11))
+        self.word_docs_empty.setAlignment(Qt.AlignCenter)
+        self.word_docs_empty.setFixedHeight(38)
+        layout.addWidget(self.word_docs_empty)
+
+    def _writing_report(self) -> dict:
+        """现取 sprite.json：小精灵后台可能刚写过新数据，别用旧缓存。"""
+        path = self.catalog.user_path.with_name("sprite.json")
+        return SpriteTracker(path).writing_report(self.period)
 
     def _build_agent_card(self) -> None:
         card = self._card("Agent 活动", "")
@@ -715,13 +854,34 @@ class ActivityPage(QWidget):
                 label.setStyleSheet(f"color:{p.text}; background:transparent;")
             elif label.objectName() == "cardMeta":
                 label.setStyleSheet(f"color:{p.text_tertiary}; background:transparent;")
-        for label in (self.rank_empty, self.recent_empty, self.agent_empty):
+        for label in (self.rank_empty, self.recent_empty, self.agent_empty, self.word_docs_empty):
             label.setStyleSheet(f"color:{p.text_tertiary}; background:transparent;")
         self._style_period_buttons()
 
         self.launch_tile.set_value(str(report.launches), self._launch_sub(report))
         self.time_tile.set_value(_duration(report.seconds), "按工具运行时长累计")
         self.tool_tile.set_value(str(report.tools_used), f"清单共 {self.catalog.tool_count} 个工具")
+
+        # Word 写作：来自小精灵成长账本；只统计工具箱里的文档
+        word = self._writing_report()
+        self.word_metrics.set_data(
+            f"+{word['period_words']:,}",
+            _minutes_text(word["period_minutes"]),
+            str(word["documents"]),
+        )
+        self.word_bars.set_data(word["daily"], _short_words)
+        stage_name = str((word.get("stage") or {}).get("stage_name") or "数码蛋")
+        self.word_meta.setText(f"今日 +{word['today_words']:,} 字 · 小精灵 {stage_name}")
+        top_docs = word.get("top") or []
+        for index, row in enumerate(self.word_rows):
+            if index < len(top_docs):
+                name, words, gain = top_docs[index]
+                row.set_data(name, words, gain)
+                row.show()
+            else:
+                row.hide()
+        self.word_top_label.setVisible(bool(top_docs))
+        self.word_docs_empty.setVisible(not top_docs)
 
         # Agent 活动：会话 / 完成 / 忙碌时长 + 逐日分布 + 来源 + 最近动态
         agent = (

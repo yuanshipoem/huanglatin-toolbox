@@ -42,6 +42,7 @@ from core.clipboard import (
 )
 from core.models import APP_VERSION
 from core.paths import crash_log_path
+from core.sprite_rules import DAILY_GOAL_OPTIONS, DEFAULT_DAILY_GOAL, daily_goal_value
 
 from . import agent_art as art
 from .agent_art import DEFAULT_SCALE, DEFAULT_SKIN
@@ -682,6 +683,60 @@ class AppSettingsDialog(_DialogBase):
         )
         body.addWidget(self.harness_path_edit)
         cards["monitor"].append(card)
+
+        card, body = self._section_card("小电脑屏幕")
+        self.mini_mode_segment = SegmentBar(
+            ["AI 会话", "屏幕小精灵"], 1 if ui.get("mini_mode") == "sprite" else 0
+        )
+        body.addWidget(
+            self._row(
+                "屏幕内容",
+                "AI 会话：机器人盯住 WorkBuddy / Harness 会话；屏幕小精灵：把工具箱里的 Word 文件当养料，陪自己写材料",
+                self.mini_mode_segment,
+            )
+        )
+        self.mini_mode_segment.changed.connect(
+            lambda index: self._emit_live({"mini_mode": "sprite" if index == 1 else "agent"})
+        )
+        goal_value = daily_goal_value(ui.get("daily_goal", DEFAULT_DAILY_GOAL))
+        try:
+            goal_index = DAILY_GOAL_OPTIONS.index(goal_value)
+        except ValueError:
+            goal_index = DAILY_GOAL_OPTIONS.index(DEFAULT_DAILY_GOAL)
+        self.daily_goal_segment = SegmentBar(
+            ["关闭", "200 字", "300 字", "500 字", "1000 字"], goal_index
+        )
+        body.addWidget(
+            self._row(
+                "每日写字目标",
+                "以工具箱里 Word 文件当天新增字数为准；达成后默契 +10，同一天只奖励一次",
+                self.daily_goal_segment,
+            )
+        )
+        self.daily_goal_segment.changed.connect(
+            lambda index: self._emit_live({"daily_goal": DAILY_GOAL_OPTIONS[index]})
+        )
+        self.sprite_name_edit = QLineEdit(str(ui.get("sprite_name", "小精灵")))
+        self.sprite_name_edit.setMaxLength(16)
+        self.sprite_name_edit.setPlaceholderText("小精灵")
+        self.sprite_name_edit.setFixedWidth(150)
+        self.sprite_name_edit.textChanged.connect(
+            lambda text: self._emit_live({"sprite_name": text.strip() or "小精灵"})
+        )
+        body.addWidget(
+            self._row("小精灵名字", "最多 16 个字，显示在小电脑屏幕和成长面板里", self.sprite_name_edit)
+        )
+        sprite_hint = QLabel(
+            "Word 文件直接放进工具箱即可，不用另外选写作文件夹；"
+            "支持 .docx/.docm/.dotx/.odt/.txt/.md，旧版 .doc/.wps 暂不统计。"
+            "小精灵模式固定使用小电脑屏幕。"
+        )
+        sprite_hint.setWordWrap(True)
+        sprite_hint.setStyleSheet(
+            f"color:{Theme.palette().text_secondary}; font-size:{Theme.px(11)}px;"
+        )
+        body.addWidget(sprite_hint)
+        cards["look"].append(card)
 
         card, body = self._section_card("悬浮球外观")
         self.ball_style_segment = SegmentBar(
@@ -1468,6 +1523,9 @@ class AppSettingsDialog(_DialogBase):
             "ball_screen": "primary" if self.ball_screen_segment.current() == 1 else "last",
             "weather_interval": (15, 30, 60)[self.weather_interval_segment.current()],
             "ball_style": "crt" if self.ball_style_segment.current() == 0 else "orb",
+            "mini_mode": "sprite" if self.mini_mode_segment.current() == 1 else "agent",
+            "daily_goal": DAILY_GOAL_OPTIONS[self.daily_goal_segment.current()],
+            "sprite_name": self.sprite_name_edit.text().strip() or "小精灵",
             "shell_style": self.shell_picker.current(),
             "robot_skins": dict(self._skins),
             "robot_skin": self._skins["workbuddy"],

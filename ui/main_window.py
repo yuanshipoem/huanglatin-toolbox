@@ -81,6 +81,14 @@ from core.launcher import (
 )
 from core.metadata import program_fields
 from core.models import Catalog, Category, Section, Tool
+from core.sprite import (
+    ACTIVITY_WINDOW_SECONDS,
+    WORD_SUFFIXES,
+    SpriteTracker,
+    reset_progress_file,
+    sprite_file_for_data_dir,
+)
+from core.sprite_rules import DEFAULT_DAILY_GOAL, INTERACTION_LABELS, daily_goal_value
 from core.update import UpdateInfo
 from core.weather import WeatherService
 
@@ -93,6 +101,8 @@ from .hardware_page import HardwarePage
 from .quit_dialog import QuitDialog
 from .session_focus import focus_session
 from .sound import SoundKit
+from .sprite_panel import SpritePanel
+from .sprite_watch import SpriteWatchThread
 from .weather_page import WeatherPage
 from .hydration_page import HydrationPage
 from core.hydration import HydrationTracker
@@ -223,6 +233,12 @@ class MainWindow(QWidget):
         self._ui_preview: Optional[dict] = None
         self._agent_thread: Optional[AgentWatchThread] = None
         self._agent_sessions: list = []
+        # 屏幕小精灵：只吃工具箱里 Word 文件的新增字数，不另选写作文件夹
+        self._sprite_thread: Optional[SpriteWatchThread] = None
+        self._sprite_snapshot: dict = {}
+        self._sprite_panel: Optional[SpritePanel] = None
+        self._sprite_tools_sig = None
+        self._sprite_daily_goal = DEFAULT_DAILY_GOAL
         self._done_seen: dict = {}
         self._done_primed = False
         # 音效：四个事件共用一条通道（见 ui/sound.py），音量档与开关都读设置
@@ -318,6 +334,7 @@ class MainWindow(QWidget):
         if app is not None:
             app.aboutToQuit.connect(self._about_to_quit_tracker)
             app.aboutToQuit.connect(self._stop_agent_watch)
+            app.aboutToQuit.connect(self._stop_sprite_watch)
             app.aboutToQuit.connect(self._about_to_quit_agent_log)
             app.aboutToQuit.connect(self._about_to_quit_clipboard)
         self.hardware_page.reportSaved.connect(self._on_report_saved)
@@ -330,6 +347,7 @@ class MainWindow(QWidget):
         self._register_global_hotkey()
         self._setup_clipboard()
         self._sync_agent_watch()
+        self._sync_sprite_watch()
         self._setup_weather_timer()
         self._setup_water_timer()
         self._boot_stage(0.88, "连接系统服务")
@@ -1063,8 +1081,13 @@ class MainWindow(QWidget):
             ball.sessionActivated.connect(self._on_session_activated)
             ball.weatherRequested.connect(self._show_weather_from_ball)
             ball.waterRequested.connect(self._show_hydration_from_ball)
+            ball.spriteRequested.connect(self._open_sprite_panel)
+            ball.spriteInteracted.connect(self._on_sprite_interacted)
+            ball.miniModeChanged.connect(self._on_ball_mini_mode)
 
             ball.set_scale(float(self._ui_setting("ball_scale", art.DEFAULT_SCALE)))
+            ball.set_mini_mode(self._ball_mini_mode())
+            ball.set_sprite_snapshot(self._sprite_snapshot_with_name())
             ball.set_style(self._ball_style())
             ball.set_robot_skins(self._robot_skins())
             ball.set_shell_style(self._shell_style())
@@ -1088,11 +1111,34 @@ class MainWindow(QWidget):
         return self._ball
 
     def _ball_style(self) -> str:
-        """监视关掉时小电脑没有内容可显示，自动退回圆片。"""
+        """小精灵模式固定使用小电脑屏幕；Agent 模式才在监视关闭时退回圆片。"""
+        if self._ball_mini_mode() == "sprite":
+            return "crt"
         style = str(self._ui_setting("ball_style", "crt"))
         if not self._watch_enabled():
             return "orb"
         return style if style in ("crt", "orb") else "crt"
+
+    def _ball_mini_mode(self) -> str:
+        return "sprite" if str(self._ui_setting("mini_mode", "agent")) == "sprite" else "agent"
+
+    def _sprite_name(self) -> str:
+        name = str(self._ui_setting("sprite_name", "小精灵") or "").strip()
+        return name[:16] or "小精灵"
+
+    def _sprite_state_path(self):
+        return sprite_file_for_data_dir(self.catalog.user_path.parent)
+
+    def _sprite_snapshot_with_name(self, snapshot: Optional[dict] = None) -> dict:
+        snap = dict(self._sprite_snapshot if snapshot is None else snapshot)
+        snap["name"] = self._sprite_name()
+        return snap
+
+    def _sprite_tools(self) -> list:
+        return [
+            {"id": tool.id, "name": tool.name, "path": tool.path}
+            for _category, tool in self.catalog.all_tools()
+        ]
 
     def _robot_skins(self) -> dict:
         """屏内机器人造型，按平台分开存。
@@ -1132,6 +1178,8 @@ class MainWindow(QWidget):
     def _sync_ball(self) -> None:
         """设置里改了开关：按当前窗口是否可见决定球的去留。"""
         if self._ball is not None:
+            self._ball.set_mini_mode(self._ball_mini_mode())
+            self._ball.set_sprite_snapshot(self._sprite_snapshot_with_name())
             self._ball.set_style(self._ball_style())
             self._ball.set_robot_skins(self._robot_skins())
             self._ball.set_shell_style(self._shell_style())
@@ -1232,6 +1280,169 @@ class MainWindow(QWidget):
         self._note_agent_sounds(self._agent_sessions)
         if self._ball is not None:
             self._ball.set_sessions(self._agent_sessions)
+
+    # ------------------------------------------------------------------
+    # 屏幕小精灵：吃工具箱内 Word 文件新增字数
+    # ------------------------------------------------------------------
+
+    def _daily_goal(self) -> int:
+        return int(
+            daily_goal_value(self._ui_setting("daily_goal", DEFAULT_DAILY_GOAL)) or 0
+        )
+
+    def _sync_sprite_watch(self) -> None:
+        if self._ball_mini_mode() == "sprite":
+            tools = self._sprite_tools()
+            sig = tuple((item["id"], item["name"], item["path"]) for item in tools)
+            goal = self._daily_goal()
+            if self._sprite_thread is None:
+                thread = SpriteWatchThread(
+                    self.catalog.user_path.parent,
+                    tools,
+                    daily_goal=goal,
+                    parent=self,
+                )
+                thread.snapshotReady.connect(self._on_sprite_snapshot)
+                thread.interactionResult.connect(self._on_sprite_interaction_result)
+                thread.start()
+                self._sprite_thread = thread
+            else:
+                if sig != self._sprite_tools_sig:
+                    self._sprite_thread.set_tools(tools)
+                    self._sprite_thread.request_scan()
+                if goal != self._sprite_daily_goal:
+                    self._sprite_thread.set_daily_goal(goal)
+            self._sprite_tools_sig = sig
+            self._sprite_daily_goal = goal
+            if not self._sprite_snapshot:
+                self._sprite_snapshot = SpriteTracker(self._sprite_state_path()).snapshot(
+                    daily_goal=goal
+                )
+                self._publish_sprite_snapshot()
+        elif self._sprite_thread is not None:
+            self._sprite_thread.stop()
+            self._sprite_thread = None
+
+    def _stop_sprite_watch(self) -> None:
+        if self._sprite_thread is not None:
+            self._sprite_thread.stop()
+            self._sprite_thread = None
+
+    def _on_sprite_snapshot(self, snapshot: dict) -> None:
+        self._sprite_snapshot = dict(snapshot or {})
+        self._publish_sprite_snapshot()
+
+    def _publish_sprite_snapshot(self) -> None:
+        snap = self._sprite_snapshot_with_name()
+        if self._ball is not None:
+            self._ball.set_sprite_snapshot(snap)
+        if self._sprite_panel is not None:
+            try:
+                self._sprite_panel.update_snapshot(snap, self._sprite_name())
+            except Exception:
+                pass
+
+    def _on_ball_mini_mode(self, mode: str) -> None:
+        self._store_ui_settings({"mini_mode": "sprite" if mode == "sprite" else "agent"})
+        self._sync_sprite_watch()
+        self._sync_ball()
+
+    def _on_sprite_interacted(self, action: str) -> None:
+        """单击小精灵或面板按钮触发的互动，交给监视线程统一落盘。"""
+        if self._sprite_thread is not None:
+            self._sprite_thread.request_interaction(action)
+            return
+        try:
+            result = SpriteTracker(self._sprite_state_path()).record_interaction(
+                action, daily_goal=self._daily_goal()
+            )
+        except Exception:
+            return
+        self._on_sprite_interaction_result(action, result)
+
+    def _on_sprite_equip(self, accessory_id: str) -> None:
+        if self._sprite_thread is not None:
+            self._sprite_thread.request_equip(accessory_id)
+            return
+        try:
+            tracker = SpriteTracker(self._sprite_state_path())
+            ok = tracker.equip_accessory(accessory_id)
+            snapshot = tracker.snapshot(daily_goal=self._daily_goal())
+        except Exception:
+            ok = False
+            snapshot = None
+        self._on_sprite_interaction_result(
+            "equip",
+            {
+                "ok": bool(ok),
+                "snapshot": snapshot,
+                "message": "已换上配饰" if ok else "这件配饰还没解锁",
+            },
+        )
+
+    def _on_sprite_interaction_result(self, action: str, result: object) -> None:
+        result = result if isinstance(result, dict) else {}
+        ok = bool(result.get("ok", True))
+        snapshot = result.get("snapshot")
+        if ok and isinstance(snapshot, dict):
+            self._sprite_snapshot = dict(snapshot)
+            self._publish_sprite_snapshot()
+        if ok and self._ball is not None and action in INTERACTION_LABELS:
+            self._ball.play_sprite_event(action)
+        message = str(result.get("message") or "")
+        if not message:
+            if action == "equip":
+                message = "已换上配饰" if ok else "这件配饰还没解锁"
+            else:
+                message = INTERACTION_LABELS.get(action, "互动") + ("完成" if ok else "没成功")
+        try:
+            self.toast.show_message(message, ok)
+        except Exception:
+            pass
+
+    def _open_sprite_panel(self) -> None:
+        snap = self._sprite_snapshot_with_name()
+        if self._sprite_panel is None:
+            self._sprite_panel = SpritePanel(
+                snap,
+                self._sprite_name(),
+                on_open_toolbox=self._activate_window,
+                on_reset=self._reset_sprite_growth,
+                on_rename=self._rename_sprite,
+                on_interact=self._on_sprite_interacted,
+                on_equip=self._on_sprite_equip,
+                parent=self,
+            )
+        else:
+            self._sprite_panel.update_snapshot(snap, self._sprite_name())
+        self._sprite_panel.show()
+        self._sprite_panel.raise_()
+        self._sprite_panel.activateWindow()
+
+    def _rename_sprite(self, name: str) -> None:
+        """面板顶部改名后立即保存，并同步到小电脑屏幕、气泡与面板。"""
+        cleaned = str(name or "").strip()[:16] or "小精灵"
+        if cleaned == self._sprite_name():
+            return
+        self._store_ui_settings({"sprite_name": cleaned})
+        self._publish_sprite_snapshot()
+
+    def _reset_sprite_growth(self) -> None:
+        reset_progress_file(self._sprite_state_path())
+        self._sprite_snapshot = SpriteTracker(self._sprite_state_path()).snapshot()
+        self._publish_sprite_snapshot()
+        if self._sprite_thread is not None:
+            self._sprite_thread.request_scan()
+        self.toast.show_message("小精灵成长已重置，将从当前字数重新开始", True)
+
+    def _note_sprite_activity(self, tool) -> None:
+        if self._sprite_thread is None:
+            return
+        try:
+            if Path(tool.path).suffix.lower() in WORD_SUFFIXES:
+                self._sprite_thread.note_activity(time.time() + ACTIVITY_WINDOW_SECONDS)
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------
     # 音效：完成 / 催促 / 开工
@@ -1645,6 +1856,19 @@ class MainWindow(QWidget):
             "ball_screen": "primary" if values.get("ball_screen") == "primary" else "last",
             "weather_interval": _interval_setting(values.get("weather_interval", 30)),
             "ball_style": values.get("ball_style", "crt"),
+            "mini_mode": "sprite"
+            if values.get("mini_mode", self._ui_setting("mini_mode", "agent")) == "sprite"
+            else "agent",
+            "sprite_name": (
+                str(values.get("sprite_name", self._ui_setting("sprite_name", "小精灵")) or "")
+                .strip()[:16]
+                or "小精灵"
+            ),
+            "daily_goal": int(
+                daily_goal_value(
+                    values.get("daily_goal", self._ui_setting("daily_goal", DEFAULT_DAILY_GOAL))
+                )
+            ),
             "shell_style": art.shell_style(values.get("shell_style", art.DEFAULT_SHELL)),
             "robot_skins": skins,
             "ball_scale": float(values.get("ball_scale", art.DEFAULT_SCALE)),
@@ -1703,6 +1927,7 @@ class MainWindow(QWidget):
         self._sound.set_volume(payload["sound_volume"])
         self._apply_theme()
         self._sync_agent_watch()  # 监视开关先定，外观才知道该显示什么
+        self._sync_sprite_watch()
         self._sync_ball()  # 悬浮球开关立即生效
         self._setup_weather_timer()  # 刷新间隔改了要按新节拍重排
         self._apply_clip_settings(values)
@@ -2462,6 +2687,7 @@ class MainWindow(QWidget):
         if ok:
             self.catalog.record_launch(tool.id, pid)
             self.tracker.watch(tool.id, pid)
+            self._note_sprite_activity(tool)
             if self._smart_view == "usage":
                 self._render_usage()
         self.toast.show_message(message, ok)
@@ -2626,6 +2852,8 @@ class MainWindow(QWidget):
         self.toast.show_message(message, True)
 
     def _render_current_view(self) -> None:
+        if self._ball_mini_mode() == "sprite":
+            self._sync_sprite_watch()
         if self._searching:
             previous = self._search_index
             self._on_search(self.search_edit.text())
@@ -3062,6 +3290,7 @@ class MainWindow(QWidget):
         if self._tray is not None:
             self._tray.hide()
         self._stop_agent_watch()
+        self._stop_sprite_watch()
         # 硬件页的 WMI 扫描/温度探测都跑在 QThread：扫描常常要 1–3 秒，
         # 退出时不收，进程收尾会 abort（0xC0000409）
         try:
@@ -3084,6 +3313,7 @@ class MainWindow(QWidget):
             # 自检/强制退出不经过 _quit_app，线程得在这里收掉：否则窗口析构后
             # QThread 仍在 run()，Qt 在进程收尾时会直接 abort（0xC0000409）
             self._stop_agent_watch()
+            self._stop_sprite_watch()
             try:
                 self.hardware_page.shutdown()
             except Exception:
