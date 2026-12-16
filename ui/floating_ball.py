@@ -46,6 +46,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QApplication, QMenu, QWidget
 
 from core.agents.models import AgentSession, AgentState, Provider
+from core.sprite_rules import INTERACTION_LABELS
 
 from . import agent_art as art
 from . import water_art, weather_art as wa
@@ -527,6 +528,8 @@ class FloatingBall(QWidget):
     spriteRequested = Signal()   # 小精灵模式双击屏幕：打开小精灵面板
     spriteInteracted = Signal(str)  # 小精灵模式单击/菜单互动：带动作名（pet/play/feed…）
     miniModeChanged = Signal(str)  # 小电脑模式：agent / sprite
+    spriteFocusRequested = Signal(str)  # 专注操作：start:25 / pause / resume / finish / cancel
+    spriteQuietChanged = Signal(bool)  # 小精灵勿扰模式开关
 
     def __init__(self, title: str = "黄拉丁工具箱", parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -572,6 +575,12 @@ class FloatingBall(QWidget):
         self._sprite_prev_level: Optional[int] = None
         self._sprite_animator = SpriteAnimator()
         self._sprite_seen_events: set = set()
+        self._sprite_quiet = False
+        self._sprite_animation = "normal"
+        # 小精灵台词气泡：日常事件、互动台词和每日任务庆祝都从这里冒出来。
+        self._sprite_speech_text = ""
+        self._sprite_speech_until = -1.0
+        self._sprite_event_speech_day = ""
         # 造型按来源分开存：米色的 WorkBuddy 与蓝色的 Harness 可以各挑各的形状
         self._robot_skins: dict = {}
 
@@ -910,6 +919,21 @@ class FloatingBall(QWidget):
         self._update_sprite_tooltip()
         self.update()
 
+    def set_sprite_preferences(self, *, quiet: bool = False, animation: str = "normal") -> None:
+        """应用主窗口下发的勿扰与动画强度设置。"""
+        self._sprite_quiet = bool(quiet)
+        level = animation if animation in ("calm", "normal", "lively") else "normal"
+        self._sprite_animation = level
+        self._sprite_animator.set_activity(level)
+        if self._sprite_quiet:
+            self._hide_agent_card()
+        self._update_sprite_tooltip()
+        self._sync_clock()
+        self.update()
+
+    def sprite_quiet(self) -> bool:
+        return self._sprite_quiet
+
     def set_sprite_snapshot(self, snapshot: dict) -> None:
         """小精灵快照只影响屏幕内容与提示气泡，不重建窗口。"""
         previous = self._sprite_snapshot
@@ -944,6 +968,12 @@ class FloatingBall(QWidget):
             self._sprite_animator.trigger("evolve", now)
         elif grew and prev_words is not None:
             self._sprite_animator.trigger("grow", now)
+        old_task = previous.get("daily_task") or {}
+        new_task = self._sprite_snapshot.get("daily_task") or {}
+        if new_task.get("done") and not old_task.get("done") and not self._sprite_quiet:
+            self._sprite_celebrate_at = now
+            self._sprite_animator.trigger("celebrate", now)
+            self.set_sprite_speech("每日小任务完成啦，彩蛋已经写进今天的日记～", 5.0)
         self._sprite_prev_words = words
         self._sprite_prev_xp = xp
         self._sprite_prev_level = level
@@ -969,7 +999,7 @@ class FloatingBall(QWidget):
             if isinstance(event, dict) and str(event.get("id")) not in self._sprite_seen_events
         ]
         self._sprite_seen_events = ids
-        if not fresh:
+        if not fresh or self._sprite_quiet:
             return
         # 一次只播最重要的那个，避免连续触发时动作互相覆盖。
         priority = {"evolve": 4, "achievement": 3, "goal": 3, "tick": 2, "grow": 2}
@@ -985,13 +1015,41 @@ class FloatingBall(QWidget):
         """外部面板/菜单触发的互动动作：立刻演一遍并启动帧时钟。"""
         now = time.time()
         mapped = self._sprite_animator.trigger(action, now)
-        if mapped in ("pet", "play", "feed", "pose"):
+        if mapped in ("pet", "play", "feed", "pose", "highfive", "eraser", "read"):
             self._sprite_poke_at = now
         self._sync_clock()
         self.update()
 
+    def set_sprite_speech(self, text: str, seconds: float = 4.0) -> None:
+        """在小精灵屏幕上冒出一句台词；勿扰模式不打扰。"""
+        clean = " ".join(str(text or "").split())
+        if self._sprite_quiet or not clean:
+            return
+        self._sprite_speech_text = clean[:56]
+        self._sprite_speech_until = time.time() + max(1.0, float(seconds))
+        self._sync_clock()
+        self.update()
+
+    def _maybe_show_daily_event_speech(self) -> None:
+        """每天第一次靠近或点击时，把今天的小事件当成一句悄悄话冒出来。"""
+        if self._sprite_quiet:
+            return
+        if time.time() < self._sprite_speech_until:
+            return
+        today = time.strftime("%Y-%m-%d")
+        if self._sprite_event_speech_day == today:
+            return
+        event = self._sprite_snapshot.get("daily_event") or {}
+        line = str(event.get("line") or "").strip()
+        if not line:
+            return
+        self._sprite_event_speech_day = today
+        title = str(event.get("title") or "").strip()
+        self.set_sprite_speech(f"{title}：{line}" if title else line, 5.0)
+
     def _pet_sprite(self) -> None:
         # 动作统一由主窗口在互动入账成功后再播，避免单击时先演一遍、随后又被覆盖。
+        self._maybe_show_daily_event_speech()
         self.spriteInteracted.emit("pet")
 
     def _update_sprite_tooltip(self) -> None:
@@ -1004,8 +1062,20 @@ class FloatingBall(QWidget):
         stage_name = str(stage.get("stage_name") or "数码蛋")
         level = int(stage.get("level", 1) or 1)
         today = int(snap.get("today_words", 0) or 0)
+        focus = snap.get("focus") or {}
+        if focus.get("active"):
+            remaining = int(float(focus.get("remaining_seconds", 0) or 0))
+            minutes, seconds = divmod(max(0, remaining), 60)
+            if focus.get("paused"):
+                focus_line = f"专注已暂停 · 还剩 {minutes:02d}:{seconds:02d}"
+            else:
+                focus_line = f"专注中 · 还剩 {minutes:02d}:{seconds:02d}"
+        else:
+            focus_line = "右键可开始专注"
+        quiet_line = " · 勿扰中" if self._sprite_quiet else ""
         self.setToolTip(
             f"{name} · Lv{level} {stage_name} · 今日 +{today} 字\n"
+            f"{focus_line}{quiet_line}\n"
             "单击摸摸头 · 双击查看面板 · 拖动可移动 · 右键更多"
         )
 
@@ -1193,15 +1263,28 @@ class FloatingBall(QWidget):
         # 精灵是独立的桌面宠物，不依赖「监视 AI」开关。
         if sprite_active:
             now = time.time()
-            excited = (
+            focus = self._sprite_snapshot.get("focus") or {}
+            focus_active = bool(focus.get("active")) and not bool(focus.get("paused"))
+            user_action = (
                 (self._sprite_poke_at >= 0 and now - self._sprite_poke_at < 1.4)
                 or (self._sprite_celebrate_at >= 0 and now - self._sprite_celebrate_at < 2.8)
-                or self._hover > 0.05
+            )
+            excited = (
+                user_action
+                or (self._hover > 0.05 and not self._sprite_quiet)
                 or self._sprite_animator.is_busy(now)
             )
-            if _motion_enabled():
+            if self._sprite_quiet and not user_action:
+                # 勿扰模式：不弹通知、不演自发动画，只保留很慢的等待帧。
+                interval = max(idle_ms, 180)
+            elif _motion_enabled():
                 # 小精灵是桌面宠物：待机也要持续跑动作，只是有动作/悬停时升到 30fps。
-                interval = 33 if excited else min(idle_ms, 50)
+                if excited:
+                    interval = 33
+                elif focus_active:
+                    interval = 66
+                else:
+                    interval = min(idle_ms, 50)
             else:
                 interval = idle_ms
             if self._clock.interval() != interval:
@@ -1238,6 +1321,8 @@ class FloatingBall(QWidget):
     def _on_hover_tick(self, value) -> None:
         self._hover = float(value)
         if self._mini_mode == "sprite":
+            if self._hover > 0.82:
+                self._maybe_show_daily_event_speech()
             self._sync_clock()
         self.update()
 
@@ -1522,8 +1607,42 @@ class FloatingBall(QWidget):
             action.triggered.connect(lambda _=False, value=key: self._pick_mini_mode(value))
         if self._mini_mode == "sprite":
             appearance.addSeparator()
-            appearance.addAction("摸摸头", self._pet_sprite)
+            interact_menu = appearance.addMenu("互动")
+            for key in ("pet", "highfive", "eraser", "read"):
+                label = INTERACTION_LABELS.get(key, key)
+                interact_menu.addAction(
+                    label,
+                    lambda _=False, value=key: self.spriteInteracted.emit(value),
+                )
             appearance.addAction("查看小精灵…", self.spriteRequested.emit)
+            quiet_action = appearance.addAction("勿扰模式")
+            quiet_action.setCheckable(True)
+            quiet_action.setChecked(self._sprite_quiet)
+            quiet_action.triggered.connect(self._toggle_sprite_quiet)
+            sprite_menu = menu.addMenu("专注模式")
+            focus = self._sprite_snapshot.get("focus") or {}
+            if focus.get("active"):
+                remaining = int(float(focus.get("remaining_seconds", 0) or 0))
+                minutes, seconds = divmod(max(0, remaining), 60)
+                status = "已暂停" if focus.get("paused") else "专注中"
+                sprite_menu.addAction(f"{status} · 剩余 {minutes:02d}:{seconds:02d}").setEnabled(False)
+                sprite_menu.addSeparator()
+                if focus.get("paused"):
+                    resume = sprite_menu.addAction("继续专注")
+                    resume.triggered.connect(self._resume_focus)
+                else:
+                    pause = sprite_menu.addAction("暂停专注")
+                    pause.triggered.connect(self._pause_focus)
+                finish = sprite_menu.addAction("完成本次专注")
+                finish.triggered.connect(self._finish_focus)
+                cancel = sprite_menu.addAction("放弃本次专注")
+                cancel.triggered.connect(self._cancel_focus)
+            else:
+                for minutes in (25, 45, 60):
+                    action = sprite_menu.addAction(f"开始 {minutes} 分钟专注")
+                    action.triggered.connect(
+                        lambda _=False, value=minutes: self._start_focus(value)
+                    )
 
         size_menu = menu.addMenu("尺寸")
         for preset in (0.6, 0.8, 1.0, 1.4, 2.0):
@@ -1578,6 +1697,27 @@ class FloatingBall(QWidget):
             return
         self.set_mini_mode(mode)
         self.miniModeChanged.emit(mode)
+
+    def _toggle_sprite_quiet(self, checked: bool) -> None:
+        self._sprite_quiet = bool(checked)
+        self._sync_clock()
+        self._update_sprite_tooltip()
+        self.spriteQuietChanged.emit(self._sprite_quiet)
+
+    def _start_focus(self, minutes: int) -> None:
+        self.spriteFocusRequested.emit(f"start:{int(minutes)}")
+
+    def _pause_focus(self) -> None:
+        self.spriteFocusRequested.emit("pause")
+
+    def _resume_focus(self) -> None:
+        self.spriteFocusRequested.emit("resume")
+
+    def _finish_focus(self) -> None:
+        self.spriteFocusRequested.emit("finish")
+
+    def _cancel_focus(self) -> None:
+        self.spriteFocusRequested.emit("cancel")
 
     def _toggle_watch(self, checked: bool) -> None:
         self.set_watching(checked)
@@ -2046,6 +2186,72 @@ class FloatingBall(QWidget):
             self._danmaku_recent = self._danmaku_recent[-24:]
         return full, color, icon, head, body
 
+    def _paint_sprite_speech(self, painter: QPainter, content: QRectF, now: float) -> None:
+        """在小精灵头顶画一块像素风台词气泡。"""
+        if now >= self._sprite_speech_until:
+            return
+        text = self._sprite_speech_text.strip()
+        if not text:
+            return
+        width = content.width()
+        height = content.height()
+        if width < 42 or height < 30:
+            return
+        font = QFont("Microsoft YaHei UI")
+        font.setPixelSize(max(6, int(round(min(9.0, width / 14.0)))))
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing, False)
+        painter.setFont(font)
+        metrics = QFontMetricsF(font)
+        max_width = max(24.0, width - 18.0)
+        max_lines = 3 if height >= 92 else 2
+        lines: list[str] = []
+        remaining = text
+        while remaining and len(lines) < max_lines:
+            if metrics.horizontalAdvance(remaining) <= max_width:
+                lines.append(remaining)
+                break
+            take = remaining
+            while take and metrics.horizontalAdvance(take) > max_width:
+                take = take[:-1]
+            if not take:
+                take = remaining[:1]
+            if len(lines) == max_lines - 1 and len(take) < len(remaining):
+                take = metrics.elidedText(remaining, Qt.ElideRight, max_width)
+                lines.append(take)
+                break
+            lines.append(take)
+            remaining = remaining[len(take):]
+        if not lines:
+            painter.restore()
+            return
+        line_height = max(8.0, metrics.height())
+        box_width = min(width - 8.0, max(metrics.horizontalAdvance(line) for line in lines) + 12.0)
+        box_height = line_height * len(lines) + 8.0
+        left = content.left() + (width - box_width) / 2.0
+        top = content.top() + 4.0
+        bubble = QPainterPath()
+        bubble.addRoundedRect(QRectF(left, top, box_width, box_height), 3.0, 3.0)
+        tail = QPainterPath()
+        tail.moveTo(content.center().x() - 3.5, top + box_height)
+        tail.lineTo(content.center().x() + 3.5, top + box_height)
+        tail.lineTo(content.center().x(), top + box_height + 4.0)
+        tail.closeSubpath()
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(30, 22, 14, 70))
+        painter.drawPath(bubble.translated(1.0, 1.0))
+        painter.drawPath(tail.translated(1.0, 1.0))
+        painter.setPen(QPen(QColor("#4A3421"), 1.1))
+        painter.setBrush(QColor(255, 246, 220, 240))
+        painter.drawPath(bubble)
+        painter.drawPath(tail)
+        painter.setPen(QColor("#3C2A18"))
+        baseline = top + 4.0 + metrics.ascent()
+        for line in lines:
+            painter.drawText(QPointF(left + 6.0, baseline), line)
+            baseline += line_height
+        painter.restore()
+
     def _paint_screen(self, painter: QPainter, content: QRectF, now: float) -> None:
         # 水屏：工具箱在喝水页时，小电脑屏幕切成整屏像素水缸
         if self._view == "water":
@@ -2073,6 +2279,7 @@ class FloatingBall(QWidget):
             snap = self._sprite_snapshot
             stage = snap.get("stage") or {}
             level = int(stage.get("level", 1) or 1)
+            focus = snap.get("focus") or {}
             frame = self._sprite_animator.frame(
                 level,
                 now,
@@ -2080,6 +2287,8 @@ class FloatingBall(QWidget):
                 mood=str(snap.get("mood_key") or "calm"),
                 hover=self._hover,
                 accessory=str(snap.get("equipped") or ""),
+                focus=bool(focus.get("active")) and not bool(focus.get("paused")),
+                quiet=self._sprite_quiet,
             )
             draw_sprite_screen(
                 painter,
@@ -2091,6 +2300,7 @@ class FloatingBall(QWidget):
                 hover=self._hover,
                 animation=frame.as_kwargs(),
             )
+            self._paint_sprite_speech(painter, content, now)
             return
 
         sessions = [s for s in self._sessions if s.state is not AgentState.OFFLINE]

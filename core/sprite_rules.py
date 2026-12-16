@@ -31,6 +31,9 @@ INTERACTION_POINTS: Dict[str, int] = {
     "nap": 2,
     "wake": 1,
     "pose": 1,
+    "highfive": 4,
+    "eraser": 3,
+    "read": 4,
 }
 INTERACTION_MOOD: Dict[str, int] = {
     "pet": 5,
@@ -39,6 +42,9 @@ INTERACTION_MOOD: Dict[str, int] = {
     "nap": 6,
     "wake": 2,
     "pose": 3,
+    "highfive": 8,
+    "eraser": 5,
+    "read": 8,
 }
 INTERACTION_LABELS: Dict[str, str] = {
     "pet": "摸摸头",
@@ -47,7 +53,24 @@ INTERACTION_LABELS: Dict[str, str] = {
     "nap": "哄睡",
     "wake": "叫醒",
     "pose": "摆姿势",
+    "highfive": "举手击掌",
+    "eraser": "递橡皮",
+    "read": "陪读",
 }
+# 每个动作的短暂冷却（秒）：避免连点刷数值，也让每一次回应都有呼吸感。
+INTERACTION_COOLDOWNS: Dict[str, float] = {
+    "pet": 4.0,
+    "play": 8.0,
+    "feed": 60.0,
+    "nap": 10.0,
+    "wake": 5.0,
+    "pose": 6.0,
+    "highfive": 8.0,
+    "eraser": 8.0,
+    "read": 20.0,
+}
+DAILY_TASK_XP = 20
+DAILY_TASK_MOOD = 4
 DEFAULT_MOOD = 60.0
 LOW_MOOD = 35.0
 HIGH_MOOD = 70.0

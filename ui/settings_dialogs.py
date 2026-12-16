@@ -726,6 +726,32 @@ class AppSettingsDialog(_DialogBase):
         body.addWidget(
             self._row("小精灵名字", "最多 16 个字，显示在小电脑屏幕和成长面板里", self.sprite_name_edit)
         )
+        self.sprite_quiet_switch = ToggleSwitch(bool(ui.get("sprite_quiet", False)))
+        self.sprite_quiet_switch.toggled.connect(
+            lambda checked: self._emit_live({"sprite_quiet": bool(checked)})
+        )
+        body.addWidget(
+            self._row(
+                "勿扰模式",
+                "开启后不弹出小精灵通知和悬停卡片；专注计时与互动照常工作",
+                self.sprite_quiet_switch,
+            )
+        )
+        animation_value = str(ui.get("sprite_animation", "normal"))
+        animation_index = {"calm": 0, "normal": 1, "lively": 2}.get(animation_value, 1)
+        self.sprite_animation_segment = SegmentBar(["安静", "正常", "活泼"], animation_index)
+        self.sprite_animation_segment.changed.connect(
+            lambda index: self._emit_live(
+                {"sprite_animation": ("calm", "normal", "lively")[max(0, min(2, int(index)))]}
+            )
+        )
+        body.addWidget(
+            self._row(
+                "动画强度",
+                "安静：少动、间隔长；活泼：动作更频繁、幅度更大（开启勿扰时自动收敛）",
+                self.sprite_animation_segment,
+            )
+        )
         sprite_hint = QLabel(
             "Word 文件直接放进工具箱即可，不用另外选写作文件夹；"
             "支持 .docx/.docm/.dotx/.odt/.txt/.md，旧版 .doc/.wps 暂不统计。"
@@ -1526,6 +1552,10 @@ class AppSettingsDialog(_DialogBase):
             "mini_mode": "sprite" if self.mini_mode_segment.current() == 1 else "agent",
             "daily_goal": DAILY_GOAL_OPTIONS[self.daily_goal_segment.current()],
             "sprite_name": self.sprite_name_edit.text().strip() or "小精灵",
+            "sprite_quiet": self.sprite_quiet_switch.isChecked(),
+            "sprite_animation": ("calm", "normal", "lively")[
+                self.sprite_animation_segment.current()
+            ],
             "shell_style": self.shell_picker.current(),
             "robot_skins": dict(self._skins),
             "robot_skin": self._skins["workbuddy"],

@@ -52,6 +52,32 @@ class SpriteWatchThread(QThread):
             self._pending_actions.append(("equip", str(accessory_id or "")))
             self._scan_requested = True
 
+    def request_note(self, text: str) -> None:
+        """给今天的小精灵留一句话。"""
+        with self._lock:
+            self._pending_actions.append(("note", str(text or "")))
+            self._scan_requested = True
+
+    def request_reply(self, text: str) -> None:
+        """回复最新一封周信。"""
+        with self._lock:
+            self._pending_actions.append(("reply", str(text or "")))
+            self._scan_requested = True
+
+    def request_open(self, path: str) -> None:
+        """记录从工具箱打开过的文档，用于“打开昨天的文档”任务。"""
+        with self._lock:
+            self._pending_actions.append(("open", str(path or "")))
+            self._scan_requested = True
+
+    def request_focus(self, action: str, minutes: Optional[int] = None) -> None:
+        """把专注操作排进线程：start / pause / resume / finish / cancel。"""
+        action = str(action or "start")
+        value = str(int(minutes)) if minutes is not None else ""
+        with self._lock:
+            self._pending_actions.append((f"focus_{action}", value))
+            self._scan_requested = True
+
     def _take_pending_actions(self) -> List[Tuple[str, str]]:
         with self._lock:
             actions = list(self._pending_actions)
@@ -122,6 +148,46 @@ class SpriteWatchThread(QThread):
                                 "message": "已换上配饰" if ok else "这件配饰还没解锁",
                             },
                         )
+                    elif kind == "note":
+                        result = tracker.record_user_note(
+                            value,
+                            now=time.time(),
+                            daily_goal=self._daily_goal_value(),
+                        )
+                        self.interactionResult.emit("note", result)
+                    elif kind == "reply":
+                        result = tracker.record_reply(
+                            value,
+                            now=time.time(),
+                            daily_goal=self._daily_goal_value(),
+                        )
+                        self.interactionResult.emit("reply", result)
+                    elif kind == "open":
+                        result = tracker.record_open(
+                            value,
+                            now=time.time(),
+                            daily_goal=self._daily_goal_value(),
+                        )
+                        self.interactionResult.emit("open", result)
+                    elif kind.startswith("focus_"):
+                        action = kind[len("focus_"):]
+                        now = time.time()
+                        goal = self._daily_goal_value()
+                        if action == "start":
+                            try:
+                                minutes = int(value or 25)
+                            except (TypeError, ValueError):
+                                minutes = 25
+                            result = tracker.start_focus(minutes, now=now, daily_goal=goal)
+                        elif action == "pause":
+                            result = tracker.pause_focus(now=now, daily_goal=goal)
+                        elif action == "resume":
+                            result = tracker.resume_focus(now=now, daily_goal=goal)
+                        elif action == "cancel":
+                            result = tracker.cancel_focus(now=now, daily_goal=goal)
+                        else:
+                            result = tracker.finish_focus(now=now, daily_goal=goal)
+                        self.interactionResult.emit(kind, result)
                     else:
                         self.interactionResult.emit(
                             value,
@@ -131,6 +197,9 @@ class SpriteWatchThread(QThread):
                                 daily_goal=self._daily_goal_value(),
                             ),
                         )
+                due = tracker.finish_due_focus(now=time.time(), daily_goal=self._daily_goal_value())
+                if due is not None:
+                    self.interactionResult.emit("focus_finish", due)
                 snapshot = tracker.scan(
                     self._snapshot_tools(),
                     now=time.time(),
@@ -162,7 +231,7 @@ def start_sprite_watch(
     parent,
 ) -> Optional[SpriteWatchThread]:
     try:
-        thread = SpriteWatchThread(data_dir, tools, parent)
+        thread = SpriteWatchThread(data_dir, tools, parent=parent)
         thread.snapshotReady.connect(on_snapshot)
         thread.start()
         return thread

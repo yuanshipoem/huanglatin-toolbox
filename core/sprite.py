@@ -16,7 +16,7 @@ import re
 import time
 import zipfile
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional
 from xml.etree import ElementTree
@@ -25,18 +25,28 @@ from .sprite_rules import (
     ACCESSORIES,
     ACCESSORY_BY_ID,
     ACHIEVEMENTS,
+    DAILY_INTERACTION_BOND_CAP,
+    DAILY_TASK_MOOD,
+    DAILY_TASK_XP,
     DEFAULT_DAILY_GOAL,
     DEFAULT_MOOD,
     GOAL_BOND_REWARD,
+    INTERACTION_COOLDOWNS,
     INTERACTION_LABELS,
     INTERACTION_MOOD,
     INTERACTION_POINTS,
-    DAILY_INTERACTION_BOND_CAP,
+)
+from .sprite_journal import (
+    daily_entry,
+    daily_event_for_day,
+    daily_task_for_day,
+    interaction_line,
+    weekly_letter,
 )
 from .storage import atomic_write_json, read_json_object
 
 SPRITE_FILE = "sprite.json"
-SPRITE_VERSION = 2
+SPRITE_VERSION = 3
 
 # 只统计能稳定提取纯文本的格式：.doc/.wps 是旧二进制格式，缺解析库时
 # 宁可跳过也不编一个假字数。
@@ -51,6 +61,13 @@ WORDS_PER_MINUTE_XP = 15
 SPRITE_DAILY_XP_HISTORY_DAYS = 60
 MAX_MEMORIES = 50
 MAX_PENDING_EVENTS = 40
+FOCUS_OPTIONS = (25, 45, 60)
+FOCUS_BOND_REWARD = 10
+FOCUS_FRUIT_XP = 55
+MAX_FOCUS_SESSIONS = 60
+MAX_DIARY_DAYS = 120
+MAX_DIARY_LETTERS = 26
+MAX_DIARY_REPLIES = 40
 
 # 六个阶段。经验 = 有效新增字数 + 活跃分钟 × 15。
 STAGES = (
@@ -223,7 +240,123 @@ def _empty_today(key: str) -> Dict[str, Any]:
         "bond_gain": 0,
         "goal_done": False,
         "feed_used": False,
+        "first_word_at": "",
+        "last_word_at": "",
+        "last_interactions": {},
+        "opened_docs": [],
+        "written_docs": [],
+        "daily_task_done": False,
     }
+
+
+def _normalize_focus(raw: Any, now: float) -> Optional[Dict[str, Any]]:
+    if not isinstance(raw, dict):
+        return None
+    try:
+        started = float(raw.get("started_at", 0) or 0)
+        planned = int(raw.get("planned_minutes", 25) or 0)
+    except (TypeError, ValueError):
+        return None
+    if started <= 0 or planned <= 0:
+        return None
+    try:
+        paused_at = float(raw.get("paused_at", 0) or 0)
+        paused_total = max(0.0, float(raw.get("paused_total", 0) or 0))
+    except (TypeError, ValueError):
+        paused_at = 0.0
+        paused_total = 0.0
+    paused = bool(raw.get("paused", False))
+    if paused and paused_at <= 0:
+        paused_at = float(now)
+    return {
+        "id": str(raw.get("id") or f"focus-{int(started * 1000)}"),
+        "started_at": started,
+        "planned_minutes": max(5, min(180, planned)),
+        "paused": paused,
+        "paused_at": paused_at if paused else 0.0,
+        "paused_total": paused_total,
+    }
+
+
+def _normalize_focus_sessions(raw: Any) -> List[Dict[str, Any]]:
+    if not isinstance(raw, list):
+        return []
+    sessions: List[Dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        try:
+            started = float(item.get("started_at", 0) or 0)
+            ended = float(item.get("ended_at", 0) or 0)
+            planned = int(item.get("planned_minutes", 25) or 25)
+            seconds = max(0.0, float(item.get("actual_seconds", 0) or 0))
+        except (TypeError, ValueError):
+            continue
+        if started <= 0:
+            continue
+        sessions.append({
+            "id": str(item.get("id") or f"focus-{int(started * 1000)}"),
+            "started_at": started,
+            "ended_at": ended,
+            "planned_minutes": max(1, planned),
+            "actual_seconds": seconds,
+            "completed": bool(item.get("completed", False)),
+            "date": str(item.get("date") or _day_key(started)),
+            "xp_gain": max(0, int(item.get("xp_gain", 0) or 0)),
+            "bond_gain": max(0, int(item.get("bond_gain", 0) or 0)),
+            "fruit_gain": max(0, int(item.get("fruit_gain", 0) or 0)),
+        })
+    return sessions[-MAX_FOCUS_SESSIONS:]
+
+
+def _normalize_diary(raw: Any) -> Dict[str, Any]:
+    result: Dict[str, Any] = {"days": {}, "letters": {}, "user_notes": {}, "replies": []}
+    if not isinstance(raw, dict):
+        return result
+    days = raw.get("days")
+    if isinstance(days, dict):
+        for key, value in sorted(days.items()):
+            if isinstance(value, dict):
+                result["days"][str(key)] = value
+        result["days"] = dict(list(result["days"].items())[-MAX_DIARY_DAYS:])
+    letters = raw.get("letters")
+    if isinstance(letters, dict):
+        for key, value in sorted(letters.items()):
+            if isinstance(value, dict):
+                result["letters"][str(key)] = value
+        result["letters"] = dict(list(result["letters"].items())[-MAX_DIARY_LETTERS:])
+    notes = raw.get("user_notes")
+    if isinstance(notes, dict):
+        for key, value in sorted(notes.items()):
+            if not isinstance(value, dict):
+                continue
+            text = str(value.get("text") or "").strip()
+            if not text:
+                continue
+            result["user_notes"][str(key)] = {
+                "date": str(value.get("date") or key),
+                "text": text[:120],
+                "at": str(value.get("at") or ""),
+            }
+        result["user_notes"] = dict(list(result["user_notes"].items())[-MAX_DIARY_DAYS:])
+    replies = raw.get("replies")
+    if isinstance(replies, list):
+        cleaned = []
+        for item in replies:
+            if not isinstance(item, dict):
+                continue
+            text = str(item.get("text") or "").strip()
+            if not text:
+                continue
+            cleaned.append({
+                "letter_key": str(item.get("letter_key") or ""),
+                "text": text[:160],
+                "date": str(item.get("date") or ""),
+                "at": str(item.get("at") or ""),
+                "replied_in": str(item.get("replied_in") or ""),
+            })
+        result["replies"] = cleaned[-MAX_DIARY_REPLIES:]
+    return result
 
 
 def _default_state(now: Optional[float] = None) -> Dict[str, Any]:
@@ -248,6 +381,9 @@ def _default_state(now: Optional[float] = None) -> Dict[str, Any]:
         "memories": [],
         "pending_events": [],
         "equipped": "",
+        "focus": None,
+        "focus_sessions": [],
+        "diary": {"days": {}, "letters": {}, "user_notes": {}, "replies": []},
     }
 
 
@@ -282,6 +418,43 @@ def _normalize_today(raw: Any, now: float) -> Dict[str, Any]:
         pass
     base["goal_done"] = bool(raw.get("goal_done", False))
     base["feed_used"] = bool(raw.get("feed_used", False))
+    base["first_word_at"] = str(raw.get("first_word_at") or "")
+    base["last_word_at"] = str(raw.get("last_word_at") or "")
+    base["daily_task_done"] = bool(raw.get("daily_task_done", False))
+    last_map = raw.get("last_interactions")
+    if isinstance(last_map, dict):
+        cleaned: Dict[str, float] = {}
+        for action, value in last_map.items():
+            try:
+                stamp = float(value or 0)
+            except (TypeError, ValueError):
+                continue
+            if stamp > 0:
+                cleaned[str(action)] = stamp
+        base["last_interactions"] = cleaned
+    opened = raw.get("opened_docs")
+    if isinstance(opened, list):
+        docs = []
+        for item in opened:
+            if not isinstance(item, dict):
+                continue
+            path = str(item.get("path") or "").strip()
+            if not path:
+                continue
+            docs.append({
+                "path": path,
+                "name": str(item.get("name") or Path(path).name),
+                "at": str(item.get("at") or ""),
+            })
+        base["opened_docs"] = docs[-20:]
+    written = raw.get("written_docs")
+    if isinstance(written, list):
+        paths: List[str] = []
+        for item in written:
+            path = str(item or "").strip()
+            if path and path not in paths:
+                paths.append(path)
+        base["written_docs"] = paths[-50:]
     return base
 
 
@@ -340,6 +513,9 @@ def _normalize_state(payload: Dict[str, Any], now: float) -> Dict[str, Any]:
         data["pending_events"] = [item for item in events if isinstance(item, dict)][-MAX_PENDING_EVENTS:]
     equipped = str(payload.get("equipped") or "")
     data["equipped"] = equipped if equipped in ACCESSORY_BY_ID else ""
+    data["focus"] = _normalize_focus(payload.get("focus"), now)
+    data["focus_sessions"] = _normalize_focus_sessions(payload.get("focus_sessions"))
+    data["diary"] = _normalize_diary(payload.get("diary"))
     return data
 
 
@@ -383,12 +559,33 @@ def _roll_day(data: Dict[str, Any], now: float) -> bool:
     if today.get("date") == key:
         return False
     old_date = str(today.get("date") or "")
-    if old_date and (today.get("xp") or today.get("word_gain") or today.get("active_seconds")):
+    has_activity = (
+        today.get("xp")
+        or today.get("word_gain")
+        or today.get("active_seconds")
+        or today.get("interactions")
+        or today.get("goal_done")
+    )
+    if old_date and has_activity:
+        focus_seconds = sum(
+            float(item.get("actual_seconds", 0) or 0)
+            for item in (data.get("focus_sessions") or [])
+            if isinstance(item, dict) and str(item.get("date") or "") == old_date
+        )
         data["history"].append({
             "date": old_date,
             "xp": int(today.get("xp", 0) or 0),
             "words": int(today.get("word_gain", 0) or 0),
             "minutes": round(float(today.get("active_seconds", 0) or 0) / 60.0, 1),
+            "interactions": int(today.get("interactions", 0) or 0),
+            "bond_gain": int(today.get("bond_gain", 0) or 0),
+            "goal_done": bool(today.get("goal_done", False)),
+            "focus_minutes": int(focus_seconds // 60),
+            "first_word_at": str(today.get("first_word_at") or ""),
+            "last_word_at": str(today.get("last_word_at") or ""),
+            "daily_task_done": bool(today.get("daily_task_done", False)),
+            "written_docs": list(today.get("written_docs") or [])[-50:],
+            "opened_docs": list(today.get("opened_docs") or [])[-20:],
         })
         data["history"] = data["history"][-HISTORY_DAYS:]
     data["today"] = _empty_today(key)
@@ -480,6 +677,363 @@ def _apply_stage_progress(data: Dict[str, Any], previous_total: int, now: float)
     data["stage_tick_quarter"] = use_quarter
 
 
+def _focus_elapsed(focus: Dict[str, Any], now: float) -> float:
+    try:
+        started = float(focus.get("started_at", 0) or 0)
+        paused_total = max(0.0, float(focus.get("paused_total", 0) or 0))
+        if focus.get("paused"):
+            end = float(focus.get("paused_at", started) or started)
+        else:
+            end = float(now)
+    except (TypeError, ValueError):
+        return 0.0
+    return max(0.0, end - started - paused_total)
+
+
+def _focus_snapshot(data: Dict[str, Any], now: float) -> Dict[str, Any]:
+    focus = data.get("focus") if isinstance(data.get("focus"), dict) else None
+    today_key = _day_key(now)
+    sessions = [
+        item for item in (data.get("focus_sessions") or [])
+        if isinstance(item, dict) and str(item.get("date") or "") == today_key
+    ]
+    today_seconds = sum(float(item.get("actual_seconds", 0) or 0) for item in sessions)
+    if focus:
+        planned = int(focus.get("planned_minutes", 25) or 25)
+        elapsed = _focus_elapsed(focus, now)
+        planned_seconds = max(1, planned * 60)
+        remaining = max(0.0, planned_seconds - elapsed)
+        info = {
+            "active": True,
+            "options": list(FOCUS_OPTIONS),
+            "planned_minutes": planned,
+            "started_at": float(focus.get("started_at", 0) or 0),
+            "paused": bool(focus.get("paused", False)),
+            "elapsed_seconds": round(elapsed, 1),
+            "remaining_seconds": round(remaining, 1),
+            "progress": max(0.0, min(1.0, elapsed / planned_seconds)),
+        }
+    else:
+        info = {
+            "active": False,
+            "options": list(FOCUS_OPTIONS),
+            "planned_minutes": 0,
+            "started_at": 0.0,
+            "paused": False,
+            "elapsed_seconds": 0.0,
+            "remaining_seconds": 0.0,
+            "progress": 1.0,
+        }
+    all_sessions = [item for item in (data.get("focus_sessions") or []) if isinstance(item, dict)]
+    info.update({
+        "today_minutes": int(today_seconds // 60),
+        "today_sessions": len(sessions),
+        "today_completed": sum(1 for item in sessions if item.get("completed")),
+        "today_fruit": sum(int(item.get("fruit_gain", 0) or 0) for item in sessions),
+        "last_session": all_sessions[-1] if all_sessions else None,
+        "generated_at": float(now),
+    })
+    return info
+
+
+def _words_for_day(data: Dict[str, Any], day: str, now: float) -> int:
+    if not day:
+        return 0
+    today = data.get("today") if isinstance(data.get("today"), dict) else {}
+    if day == str(today.get("date") or _day_key(now)):
+        return max(0, int(today.get("word_gain", 0) or 0))
+    for item in data.get("history") or []:
+        if isinstance(item, dict) and str(item.get("date") or "") == day:
+            return max(0, int(item.get("words", 0) or 0))
+    return 0
+
+
+def _streak_days_for(data: Dict[str, Any], day: str, words: int, now: float) -> int:
+    from .sprite_rules import compute_streak
+
+    try:
+        stamp = datetime.strptime(day, "%Y-%m-%d").replace(hour=12).timestamp()
+    except (TypeError, ValueError):
+        stamp = now
+    history = [
+        item for item in (data.get("history") or [])
+        if isinstance(item, dict)
+        and str(item.get("date") or "") <= day
+        and str(item.get("date") or "") != day
+    ]
+    return int(compute_streak(history, words, stamp).get("current", 0) or 0)
+
+
+def _achievement_titles_for_day(data: Dict[str, Any], day: str) -> List[str]:
+    titles = []
+    known = {str(item.get("id")): str(item.get("title") or "") for item in ACHIEVEMENTS}
+    for aid, when in (data.get("achievements") or {}).items():
+        if str(when or "")[:10] != day:
+            continue
+        title = known.get(str(aid))
+        if title and title not in titles:
+            titles.append(title)
+    return titles
+
+
+def _activity_for_day(data: Dict[str, Any], day: str, now: float) -> Dict[str, Any]:
+    today = data.get("today") if isinstance(data.get("today"), dict) else {}
+    today_key = str(today.get("date") or _day_key(now))
+    words = minutes = xp = interactions = bond_gain = 0
+    goal_done = False
+    daily_task_done = False
+    first_word_at = last_word_at = ""
+    if day == today_key:
+        words = max(0, int(today.get("word_gain", 0) or 0))
+        minutes = int(float(today.get("active_seconds", 0) or 0) // 60)
+        xp = max(0, int(today.get("xp", 0) or 0))
+        interactions = max(0, int(today.get("interactions", 0) or 0))
+        bond_gain = max(0, int(today.get("bond_gain", 0) or 0))
+        goal_done = bool(today.get("goal_done", False))
+        daily_task_done = bool(today.get("daily_task_done", False))
+        first_word_at = str(today.get("first_word_at") or "")
+        last_word_at = str(today.get("last_word_at") or "")
+    else:
+        for item in data.get("history") or []:
+            if not isinstance(item, dict) or str(item.get("date") or "") != day:
+                continue
+            words = max(0, int(item.get("words", 0) or 0))
+            minutes = max(0, int(round(float(item.get("minutes", 0) or 0))))
+            xp = max(0, int(item.get("xp", 0) or 0))
+            interactions = max(0, int(item.get("interactions", 0) or 0))
+            bond_gain = max(0, int(item.get("bond_gain", 0) or 0))
+            goal_done = bool(item.get("goal_done", False))
+            daily_task_done = bool(item.get("daily_task_done", False))
+            first_word_at = str(item.get("first_word_at") or "")
+            last_word_at = str(item.get("last_word_at") or "")
+            break
+    sessions = [
+        item for item in (data.get("focus_sessions") or [])
+        if isinstance(item, dict) and str(item.get("date") or "") == day
+    ]
+    focus_seconds = sum(float(item.get("actual_seconds", 0) or 0) for item in sessions)
+    focus_minutes = int(focus_seconds // 60)
+    if focus_minutes == 0:
+        for item in data.get("history") or []:
+            if isinstance(item, dict) and str(item.get("date") or "") == day:
+                focus_minutes = max(0, int(item.get("focus_minutes", 0) or 0))
+                break
+    memories = [
+        item for item in (data.get("memories") or [])
+        if isinstance(item, dict) and str(item.get("date", ""))[:10] == day
+    ]
+    achievements = _achievement_titles_for_day(data, day)
+    try:
+        previous_day = (datetime.strptime(day, "%Y-%m-%d").date() - timedelta(days=1)).isoformat()
+    except (TypeError, ValueError):
+        previous_day = ""
+    previous_words = _words_for_day(data, previous_day, now) if previous_day else 0
+    earlier_words = any(
+        isinstance(item, dict)
+        and str(item.get("date") or "") < previous_day
+        and int(item.get("words", 0) or 0) > 0
+        for item in (data.get("history") or [])
+    )
+    returned = bool(words > 0 and previous_words <= 0 and earlier_words)
+    return {
+        "words": words,
+        "minutes": minutes,
+        "xp": xp,
+        "interactions": interactions,
+        "bond_gain": bond_gain,
+        "goal_done": goal_done,
+        "daily_task_done": daily_task_done,
+        "focus_minutes": focus_minutes,
+        "focus_sessions": len(sessions),
+        "memories": memories,
+        "achievements": achievements,
+        "streak_days": _streak_days_for(data, day, words, now),
+        "previous_words": previous_words,
+        "returned": returned,
+        "first_word_at": first_word_at,
+        "last_word_at": last_word_at,
+    }
+
+
+def _diary_entry_for_day(data: Dict[str, Any], day: str, now: float, stage_name: str) -> Dict[str, Any]:
+    activity = _activity_for_day(data, day, now)
+    note_text = ""
+    try:
+        previous_day = (datetime.strptime(day, "%Y-%m-%d").date() - timedelta(days=1)).isoformat()
+        diary = data.get("diary") if isinstance(data.get("diary"), dict) else {}
+        notes = diary.get("user_notes") if isinstance(diary.get("user_notes"), dict) else {}
+        note_entry = notes.get(previous_day)
+        if isinstance(note_entry, dict):
+            note_text = str(note_entry.get("text") or "")
+    except (TypeError, ValueError):
+        note_text = ""
+    event = daily_event_for_day(day, stage_name)
+    task = daily_task_for_day(day, stage_name)
+    return daily_entry(
+        date_text=day,
+        words=activity["words"],
+        minutes=activity["minutes"],
+        xp=activity["xp"],
+        bond_gain=activity["bond_gain"],
+        interactions=activity["interactions"],
+        goal_done=activity["goal_done"],
+        focus_minutes=activity["focus_minutes"],
+        focus_sessions=activity["focus_sessions"],
+        memories=activity["memories"][-3:],
+        stage_name=stage_name,
+        achievements=activity["achievements"],
+        streak_days=activity["streak_days"],
+        previous_words=activity["previous_words"],
+        returned=activity["returned"],
+        first_word_at=activity["first_word_at"],
+        last_word_at=activity["last_word_at"],
+        user_note=note_text,
+        daily_event=event,
+        daily_task=task,
+        task_done=bool(activity.get("daily_task_done", False)),
+    )
+
+
+def _daily_task_satisfied(data: Dict[str, Any], task_key: str, now: float) -> bool:
+    today = data.get("today") if isinstance(data.get("today"), dict) else {}
+    day = str(today.get("date") or _day_key(now))
+    if task_key == "words_200":
+        return int(today.get("word_gain", 0) or 0) >= 200
+    if task_key == "focus_25":
+        seconds = 0.0
+        for item in data.get("focus_sessions") or []:
+            if not isinstance(item, dict):
+                continue
+            if str(item.get("date") or "") != day or not item.get("completed"):
+                continue
+            seconds += float(item.get("actual_seconds", 0) or 0)
+        return seconds >= 25 * 60
+    if task_key == "open_yesterday":
+        try:
+            yesterday = (datetime.strptime(day, "%Y-%m-%d").date() - timedelta(days=1)).isoformat()
+        except (TypeError, ValueError):
+            return False
+        opened = {
+            _normalize_path(str(item.get("path") or ""))
+            for item in (today.get("opened_docs") or [])
+            if isinstance(item, dict) and str(item.get("path") or "").strip()
+        }
+        if not opened:
+            return False
+        yesterday_docs: List[str] = []
+        for item in data.get("history") or []:
+            if not isinstance(item, dict) or str(item.get("date") or "") != yesterday:
+                continue
+            yesterday_docs = [str(path) for path in (item.get("written_docs") or []) if str(path).strip()]
+            break
+        if yesterday_docs:
+            return bool(opened & {_normalize_path(path) for path in yesterday_docs})
+        # 刚启用记录功能的第一天，没有昨天的文件清单；打开一份已经在工具箱里的旧文档即可。
+        files = data.get("files") if isinstance(data.get("files"), dict) else {}
+        return any(path in files for path in opened)
+    return False
+
+
+def _evaluate_daily_task_locked(data: Dict[str, Any], now: float) -> bool:
+    today = data.get("today") if isinstance(data.get("today"), dict) else {}
+    if not today or today.get("daily_task_done"):
+        return False
+    today_key = str(today.get("date") or _day_key(now))
+    stage_name = str(stage_for_xp(int(data.get("total_xp", 0) or 0)).get("stage_name") or "")
+    task = daily_task_for_day(today_key, stage_name)
+    if not _daily_task_satisfied(data, str(task.get("key") or ""), now):
+        return False
+    today["daily_task_done"] = True
+    old_total = int(data.get("total_xp", 0) or 0)
+    data["total_xp"] = old_total + DAILY_TASK_XP
+    today["xp"] = max(0, int(today.get("xp", 0) or 0)) + DAILY_TASK_XP
+    data["mood"] = max(0, min(100, int(data.get("mood", DEFAULT_MOOD) or 0) + DAILY_TASK_MOOD))
+    _apply_stage_progress(data, old_total, now)
+    title = str(task.get("title") or "")
+    _append_event(data, {
+        "kind": "daily_task",
+        "at": float(now),
+        "task_key": str(task.get("key") or ""),
+        "title": title,
+        "xp": DAILY_TASK_XP,
+    })
+    _append_memory(data, "daily_task", f"完成每日小任务：{title}", f"「{title}」完成啦", now)
+    return True
+
+
+def _sync_diary_locked(data: Dict[str, Any], now: float) -> bool:
+    """把今天的日记和上周来信补齐并落盘到内存状态。"""
+    changed = _evaluate_daily_task_locked(data, now)
+    diary = data.get("diary")
+    if not isinstance(diary, dict):
+        diary = {"days": {}, "letters": {}, "user_notes": {}, "replies": []}
+    days = diary.get("days") if isinstance(diary.get("days"), dict) else {}
+    letters = diary.get("letters") if isinstance(diary.get("letters"), dict) else {}
+    if not isinstance(diary.get("user_notes"), dict):
+        diary["user_notes"] = {}
+        changed = True
+    if not isinstance(diary.get("replies"), list):
+        diary["replies"] = []
+        changed = True
+    if diary.get("days") is not days or diary.get("letters") is not letters:
+        changed = True
+    stage_name = str(stage_for_xp(int(data.get("total_xp", 0) or 0)).get("stage_name") or "")
+    today_key = _day_key(now)
+    today_entry = _diary_entry_for_day(data, today_key, now, stage_name)
+    if days.get(today_key) != today_entry:
+        days[today_key] = today_entry
+        changed = True
+    today_date = datetime.fromtimestamp(now).date()
+    monday = today_date - timedelta(days=today_date.weekday() + 7)
+    week_key = monday.isoformat()
+    if week_key not in letters:
+        week_days = []
+        for offset in range(7):
+            day = (monday + timedelta(days=offset)).isoformat()
+            stored = days.get(day)
+            if isinstance(stored, dict):
+                week_days.append(stored)
+            else:
+                week_days.append(_diary_entry_for_day(data, day, now, stage_name))
+        previous_week_key = (monday - timedelta(days=7)).isoformat()
+        reply_text = ""
+        for item in reversed(diary.get("replies") or []):
+            if not isinstance(item, dict):
+                continue
+            if str(item.get("replied_in") or ""):
+                continue
+            text = str(item.get("text") or "").strip()
+            if not text:
+                continue
+            reply_text = text
+            # 一封回信只交给下一封信回应，形成连续往来，而不是每封信重复同一句。
+            item["replied_in"] = week_key
+            changed = True
+            break
+        letters[week_key] = weekly_letter(
+            week_start=week_key,
+            days=week_days,
+            stage_name=stage_name,
+            user_reply=reply_text,
+        )
+        changed = True
+    # 只保留最近一段时间的日记与来信。
+    if len(days) > MAX_DIARY_DAYS:
+        keep = dict(sorted(days.items())[-MAX_DIARY_DAYS:])
+        days.clear()
+        days.update(keep)
+        changed = True
+    if len(letters) > MAX_DIARY_LETTERS:
+        keep = dict(sorted(letters.items())[-MAX_DIARY_LETTERS:])
+        letters.clear()
+        letters.update(keep)
+        changed = True
+    diary["days"] = days
+    diary["letters"] = letters
+    data["diary"] = diary
+    return changed
+
+
 class SpriteTracker:
     """读/写 sprite.json 并计算每次扫描的成长。"""
 
@@ -513,6 +1067,7 @@ class SpriteTracker:
             unlocked_accessories,
         )
 
+        _sync_diary_locked(data, now)
         active_docs: List[Dict[str, Any]] = []
         active = data.get("active")
         active_set = set(active) if isinstance(active, list) else None
@@ -553,6 +1108,50 @@ class SpriteTracker:
             for item in ACCESSORIES
         ]
         events = [item for item in (data.get("pending_events") or []) if isinstance(item, dict)]
+        diary_data = data.get("diary") if isinstance(data.get("diary"), dict) else {}
+        diary_days = diary_data.get("days") if isinstance(diary_data.get("days"), dict) else {}
+        diary_letters = diary_data.get("letters") if isinstance(diary_data.get("letters"), dict) else {}
+        diary_notes = diary_data.get("user_notes") if isinstance(diary_data.get("user_notes"), dict) else {}
+        diary_replies = diary_data.get("replies") if isinstance(diary_data.get("replies"), list) else []
+        diary_entries = sorted(
+            (item for item in diary_days.values() if isinstance(item, dict)),
+            key=lambda item: str(item.get("date") or ""),
+            reverse=True,
+        )[:14]
+        reply_by_letter: Dict[str, Dict[str, Any]] = {}
+        for item in diary_replies:
+            if isinstance(item, dict) and str(item.get("letter_key") or ""):
+                reply_by_letter[str(item.get("letter_key"))] = item
+        letters = sorted(
+            (
+                {**item, "reply": reply_by_letter.get(str(item.get("week_start") or ""), {})}
+                for item in diary_letters.values()
+                if isinstance(item, dict)
+            ),
+            key=lambda item: str(item.get("week_start") or ""),
+            reverse=True,
+        )[:6]
+        latest_reply = diary_replies[-1] if diary_replies else {}
+        today_key = _day_key(now)
+        stage_name = str(stage.get("stage_name") or "")
+        today_event = daily_event_for_day(today_key, stage_name)
+        today_task = daily_task_for_day(today_key, stage_name)
+        today_task = {**today_task, "done": bool(today.get("daily_task_done", False))}
+        today_note = diary_notes.get(today_key)
+        if not isinstance(today_note, dict):
+            today_note = {}
+        cooldowns: Dict[str, int] = {}
+        last_map = today.get("last_interactions")
+        if isinstance(last_map, dict):
+            for action, started in last_map.items():
+                try:
+                    left = float(INTERACTION_COOLDOWNS.get(str(action), 0.0) or 0.0) - (
+                        now - float(started or 0.0)
+                    )
+                except (TypeError, ValueError):
+                    left = 0.0
+                if left > 0:
+                    cooldowns[str(action)] = max(1, int(left + 0.999))
         return {
             "total_xp": int(data["total_xp"]),
             "word_xp": int(data["word_xp"]),
@@ -575,6 +1174,7 @@ class SpriteTracker:
             "today_feed_used": bool(today.get("feed_used", False)),
             "today_interactions": int(today.get("interactions", 0) or 0),
             "today_bond": int(today.get("bond_gain", 0) or 0),
+            "interaction_cooldowns": cooldowns,
             "goal": goal_progress(today_words, daily_goal),
             "daily_goal": int(goal_progress(today_words, daily_goal).get("goal", 0) or 0),
             "streak": streak,
@@ -584,6 +1184,19 @@ class SpriteTracker:
             "unlocked_accessories": unlocked_accessory_ids,
             "equipped": sanitize_equipped(data.get("equipped"), bond),
             "pending_events": events,
+            "focus": _focus_snapshot(data, now),
+            "daily_event": today_event,
+            "daily_task": today_task,
+            "diary": {
+                "today": diary_days.get(today_key)
+                or _diary_entry_for_day(data, today_key, now, stage_name),
+                "entries": diary_entries,
+                "letters": letters,
+                "user_notes": [notes for _, notes in sorted(diary_notes.items())[-30:]],
+                "replies": diary_replies[-20:],
+                "today_note": today_note,
+                "latest_reply": latest_reply,
+            },
         }
 
     def scan(
@@ -683,6 +1296,14 @@ class SpriteTracker:
                         today["word_gain"] += gain
                         today["xp"] += gain
                         gained_words += gain
+                        written_docs = today.get("written_docs")
+                        if not isinstance(written_docs, list):
+                            written_docs = []
+                            today["written_docs"] = written_docs
+                        doc_path = str(entry.get("path") or target)
+                        if all(_normalize_path(str(item)) != key for item in written_docs):
+                            written_docs.append(doc_path)
+                            today["written_docs"] = written_docs[-50:]
                     else:
                         entry["words"] = max(high_water, words)
                 entry["path"] = str(target)
@@ -714,6 +1335,9 @@ class SpriteTracker:
             if gained_words > 0:
                 data["mood"] = max(0, min(100, int(data.get("mood", DEFAULT_MOOD) or 0) + min(8, 1 + gained_words // 100)))
                 data["napping"] = False
+                if not str(today.get("first_word_at") or ""):
+                    today["first_word_at"] = _iso(now)
+                today["last_word_at"] = _iso(now)
 
             _apply_stage_progress(data, old_total, now)
 
@@ -762,6 +1386,7 @@ class SpriteTracker:
                 })
                 _append_memory(data, "achievement", str(item.get("title") or ""), str(item.get("desc") or ""), now)
 
+            _sync_diary_locked(data, now)
             self._save(data)
             snapshot = self._build_snapshot(data, now, daily_goal)
             snapshot["skipped"] = {
@@ -780,7 +1405,10 @@ class SpriteTracker:
         now = float(now if now is not None else datetime.now().timestamp())
         with _file_lock(self.path):
             data, _migrated = self._load_locked(now)
-            if _roll_day(data, now):
+            changed = _roll_day(data, now)
+            if _sync_diary_locked(data, now):
+                changed = True
+            if changed:
                 self._save(data)
             return self._build_snapshot(data, now, daily_goal)
 
@@ -790,7 +1418,7 @@ class SpriteTracker:
         now: Optional[float] = None,
         daily_goal: Any = DEFAULT_DAILY_GOAL,
     ) -> Dict[str, Any]:
-        """记录一次互动：摸头/陪玩/喂食/哄睡/叫醒/摆姿势。"""
+        """记录一次互动：摸头/陪玩/喂食/哄睡/叫醒/摆姿势/击掌/递橡皮/陪读。"""
         now = float(now if now is not None else time.time())
         action = str(action or "")
         if action not in INTERACTION_POINTS:
@@ -800,12 +1428,33 @@ class SpriteTracker:
             _roll_day(data, now)
             _migrate_silently(data, now)
             today = data["today"]
+            label = INTERACTION_LABELS.get(action, action)
             if action == "feed" and today.get("feed_used"):
                 return {
                     "ok": False,
                     "message": "今天已经喂过墨果啦",
                     "snapshot": self._build_snapshot(data, now, daily_goal),
                 }
+            last_map = today.get("last_interactions")
+            if not isinstance(last_map, dict):
+                last_map = {}
+            try:
+                last_at = float(last_map.get(action, 0) or 0)
+            except (TypeError, ValueError):
+                last_at = 0.0
+            cooldown = float(INTERACTION_COOLDOWNS.get(action, 0.0) or 0.0)
+            if last_at > 0 and cooldown > 0 and now - last_at < cooldown:
+                remaining = max(1, int(cooldown - (now - last_at) + 0.999))
+                _sync_diary_locked(data, now)
+                self._save(data)
+                return {
+                    "ok": False,
+                    "message": f"刚{label}过啦，{remaining} 秒后再来～",
+                    "cooldown": remaining,
+                    "snapshot": self._build_snapshot(data, now, daily_goal),
+                }
+            last_map[action] = float(now)
+            today["last_interactions"] = last_map
             old_mood = int(data.get("mood", DEFAULT_MOOD) or 0)
             mood_gain = INTERACTION_MOOD.get(action, 0)
             data["mood"] = max(0, min(100, old_mood + mood_gain))
@@ -832,14 +1481,402 @@ class SpriteTracker:
             today["interaction_points"] = int(today.get("interaction_points", 0) or 0) + applied
             today["bond_gain"] = int(today.get("bond_gain", 0) or 0) + applied
 
+            _sync_diary_locked(data, now)
             self._save(data)
             snapshot = self._build_snapshot(data, now, daily_goal)
-            label = INTERACTION_LABELS.get(action, action)
+            line = interaction_line(
+                action,
+                f"{_day_key(now)}|{action}|{int(today.get('interactions', 0) or 0)}",
+            )
             if applied > 0:
-                message = f"摸摸头～默契 +{applied}" if action == "pet" else f"{label}完成：默契 +{applied}，心情 +{mood_gain}"
+                message = f"{line or label}（默契 +{applied}，心情 +{mood_gain}）"
             else:
-                message = f"{label}完成：今天默契值已经拿满啦，明天再涨～心情 +{mood_gain}"
+                message = f"{line or label}（今天默契值已经拿满啦，明天再涨～心情 +{mood_gain}）"
             return {"ok": True, "message": message, "snapshot": snapshot}
+
+    def record_user_note(
+        self,
+        text: str,
+        now: Optional[float] = None,
+        daily_goal: Any = DEFAULT_DAILY_GOAL,
+    ) -> Dict[str, Any]:
+        """给今天的小精灵留一句话；明天生成的日记会引用它并给出反应。"""
+        now = float(now if now is not None else time.time())
+        text = str(text or "").strip()[:120]
+        if not text:
+            return {
+                "ok": False,
+                "message": "写一句话再留给它吧",
+                "snapshot": self.snapshot(now, daily_goal),
+            }
+        with _file_lock(self.path):
+            data, _migrated = self._load_locked(now)
+            _roll_day(data, now)
+            _migrate_silently(data, now)
+            diary = data.get("diary")
+            if not isinstance(diary, dict):
+                diary = {"days": {}, "letters": {}, "user_notes": {}, "replies": []}
+            notes = diary.get("user_notes")
+            if not isinstance(notes, dict):
+                notes = {}
+            day = _day_key(now)
+            notes[day] = {"date": day, "text": text, "at": _iso(now)}
+            diary["user_notes"] = dict(sorted(notes.items())[-MAX_DIARY_DAYS:])
+            data["diary"] = diary
+            _sync_diary_locked(data, now)
+            self._save(data)
+            snapshot = self._build_snapshot(data, now, daily_goal)
+            return {
+                "ok": True,
+                "message": "留好啦，明天它会认真读到这句话。",
+                "snapshot": snapshot,
+            }
+
+    def record_reply(
+        self,
+        text: str,
+        now: Optional[float] = None,
+        daily_goal: Any = DEFAULT_DAILY_GOAL,
+        letter_key: str = "",
+    ) -> Dict[str, Any]:
+        """回复一封周信；下一周生成的信里会回应这句话。"""
+        now = float(now if now is not None else time.time())
+        text = str(text or "").strip()[:160]
+        if not text:
+            return {
+                "ok": False,
+                "message": "写一句回信再发给它吧",
+                "snapshot": self.snapshot(now, daily_goal),
+            }
+        with _file_lock(self.path):
+            data, _migrated = self._load_locked(now)
+            _roll_day(data, now)
+            _migrate_silently(data, now)
+            diary = data.get("diary")
+            if not isinstance(diary, dict):
+                diary = {"days": {}, "letters": {}, "user_notes": {}, "replies": []}
+            letters = diary.get("letters") if isinstance(diary.get("letters"), dict) else {}
+            target_key = str(letter_key or "").strip()
+            if not target_key:
+                keys = sorted(str(key) for key, value in letters.items() if isinstance(value, dict))
+                if not keys:
+                    return {
+                        "ok": False,
+                        "message": "还没有来信可以回复",
+                        "snapshot": self._build_snapshot(data, now, daily_goal),
+                    }
+                target_key = keys[-1]
+            replies = diary.get("replies")
+            if not isinstance(replies, list):
+                replies = []
+            entry = {
+                "letter_key": target_key,
+                "text": text,
+                "date": _day_key(now),
+                "at": _iso(now),
+            }
+            # 同一封信只留一次回信；再写会替换尚未被下一封信引用的那条。
+            replaced = False
+            for index in range(len(replies) - 1, -1, -1):
+                item = replies[index]
+                if (
+                    isinstance(item, dict)
+                    and str(item.get("letter_key") or "") == target_key
+                    and not str(item.get("replied_in") or "")
+                ):
+                    replies[index] = entry
+                    replaced = True
+                    break
+            if not replaced:
+                replies.append(entry)
+            diary["replies"] = replies[-MAX_DIARY_REPLIES:]
+            data["diary"] = diary
+            _sync_diary_locked(data, now)
+            self._save(data)
+            snapshot = self._build_snapshot(data, now, daily_goal)
+            return {
+                "ok": True,
+                "message": "回信收好啦，下一封来信里它会回应你。",
+                "snapshot": snapshot,
+            }
+
+    def record_open(
+        self,
+        path: str,
+        now: Optional[float] = None,
+        daily_goal: Any = DEFAULT_DAILY_GOAL,
+    ) -> Dict[str, Any]:
+        """记下在工具箱里打开过的 Word 文档，用于“打开昨天的文档”每日小任务。"""
+        now = float(now if now is not None else time.time())
+        path = str(path or "").strip()
+        if not path:
+            return {
+                "ok": False,
+                "message": "没有可记录的文档",
+                "snapshot": self.snapshot(now, daily_goal),
+            }
+        with _file_lock(self.path):
+            data, _migrated = self._load_locked(now)
+            _roll_day(data, now)
+            _migrate_silently(data, now)
+            today = data["today"]
+            key = _normalize_path(path)
+            opened = today.get("opened_docs")
+            if not isinstance(opened, list):
+                opened = []
+            opened = [
+                item for item in opened
+                if not (isinstance(item, dict) and _normalize_path(str(item.get("path") or "")) == key)
+            ]
+            opened.append({
+                "path": path,
+                "name": Path(path).name,
+                "at": _iso(now),
+            })
+            today["opened_docs"] = opened[-20:]
+            _sync_diary_locked(data, now)
+            self._save(data)
+            snapshot = self._build_snapshot(data, now, daily_goal)
+            done = bool((snapshot.get("daily_task") or {}).get("done", False))
+            return {
+                "ok": True,
+                "message": "它看到你翻开了书页，开心地晃了晃叶子。" if done else "记下这次打开了。",
+                "task_done": done,
+                "snapshot": snapshot,
+            }
+
+    def _finish_focus_locked(
+        self, data: Dict[str, Any], now: float
+    ) -> tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
+        """在当前已持有的文件锁内结算一段专注，返回 (result, snapshot)。"""
+        focus = data.get("focus")
+        if not isinstance(focus, dict):
+            return {"ok": False, "message": "现在没有进行中的专注"}, None
+        planned = max(1, int(focus.get("planned_minutes", 25) or 25))
+        elapsed = _focus_elapsed(focus, now)
+        completed = elapsed >= planned * 60 - 0.5
+        recorded_seconds = float(planned * 60) if completed else elapsed
+        actual_minutes = planned if completed else int(elapsed // 60)
+        session = {
+            "id": str(focus.get("id") or f"focus-{int(float(focus.get('started_at', now)) * 1000)}"),
+            "started_at": float(focus.get("started_at", now) or now),
+            "ended_at": float(now),
+            "planned_minutes": planned,
+            "actual_seconds": round(recorded_seconds, 1),
+            "completed": bool(completed),
+            "date": _day_key(now),
+            "xp_gain": 0,
+            "bond_gain": 0,
+            "fruit_gain": 0,
+        }
+        data["focus"] = None
+        sessions = list(data.get("focus_sessions") or [])
+        sessions.append(session)
+        data["focus_sessions"] = sessions[-MAX_FOCUS_SESSIONS:]
+        today = data["today"]
+        if completed:
+            old_total = int(data["total_xp"])
+            before_bond = int(data.get("bond", 0) or 0)
+            after_bond = max(0, min(500, before_bond + FOCUS_BOND_REWARD))
+            applied_bond = after_bond - before_bond
+            data["bond"] = after_bond
+            today["bond_gain"] = int(today.get("bond_gain", 0) or 0) + applied_bond
+            data["total_xp"] = old_total + FOCUS_FRUIT_XP
+            today["xp"] = int(today.get("xp", 0) or 0) + FOCUS_FRUIT_XP
+            data["mood"] = max(0, min(100, int(data.get("mood", DEFAULT_MOOD) or 0) + 6))
+            data["napping"] = False
+            session["xp_gain"] = FOCUS_FRUIT_XP
+            session["bond_gain"] = applied_bond
+            session["fruit_gain"] = 1
+            data["focus_sessions"][-1] = session
+            _apply_stage_progress(data, old_total, now)
+            _append_event(data, {
+                "kind": "focus",
+                "at": float(now),
+                "minutes": planned,
+                "xp": FOCUS_FRUIT_XP,
+                "bond": applied_bond,
+                "fruit": 1,
+            })
+            _append_memory(
+                data,
+                "focus",
+                "完成一次专注写作",
+                f"专注了 {planned} 分钟，得到一颗墨果",
+                now,
+            )
+            message = f"专注完成！默契 +{applied_bond}，得到 1 颗墨果"
+        else:
+            message = f"专注提前结束：记录了 {actual_minutes} 分钟"
+        _sync_diary_locked(data, now)
+        snapshot = self._build_snapshot(data, now)
+        return {
+            "ok": True,
+            "message": message,
+            "completed": bool(completed),
+            "minutes": int(actual_minutes),
+            "snapshot": snapshot,
+        }, snapshot
+
+    def start_focus(
+        self,
+        minutes: int = FOCUS_OPTIONS[0],
+        now: Optional[float] = None,
+        daily_goal: Any = DEFAULT_DAILY_GOAL,
+    ) -> Dict[str, Any]:
+        """开始一段专注写作：25/45/60 分钟，期间小精灵切换为安静陪伴动作。"""
+        now = float(now if now is not None else time.time())
+        try:
+            planned = int(minutes)
+        except (TypeError, ValueError):
+            return {"ok": False, "message": "专注时长无效", "snapshot": self.snapshot(now, daily_goal)}
+        if planned not in FOCUS_OPTIONS:
+            return {
+                "ok": False,
+                "message": "专注时长只能是 25、45 或 60 分钟",
+                "snapshot": self.snapshot(now, daily_goal),
+            }
+        with _file_lock(self.path):
+            data, _migrated = self._load_locked(now)
+            _roll_day(data, now)
+            _migrate_silently(data, now)
+            if isinstance(data.get("focus"), dict):
+                return {
+                    "ok": False,
+                    "message": "已经有一段专注在进行啦",
+                    "snapshot": self._build_snapshot(data, now, daily_goal),
+                }
+            data["focus"] = {
+                "id": f"focus-{int(now * 1000)}",
+                "started_at": float(now),
+                "planned_minutes": planned,
+                "paused": False,
+                "paused_at": 0.0,
+                "paused_total": 0.0,
+            }
+            _sync_diary_locked(data, now)
+            self._save(data)
+            snapshot = self._build_snapshot(data, now, daily_goal)
+            return {
+                "ok": True,
+                "message": f"开始专注 {planned} 分钟，小精灵会安静地陪着你",
+                "snapshot": snapshot,
+                "completed": False,
+            }
+
+    def pause_focus(
+        self,
+        now: Optional[float] = None,
+        daily_goal: Any = DEFAULT_DAILY_GOAL,
+    ) -> Dict[str, Any]:
+        now = float(now if now is not None else time.time())
+        with _file_lock(self.path):
+            data, _migrated = self._load_locked(now)
+            _roll_day(data, now)
+            _migrate_silently(data, now)
+            focus = data.get("focus")
+            if not isinstance(focus, dict):
+                return {
+                    "ok": False,
+                    "message": "现在没有进行中的专注",
+                    "snapshot": self._build_snapshot(data, now, daily_goal),
+                }
+            if focus.get("paused"):
+                return {
+                    "ok": False,
+                    "message": "专注已经暂停了",
+                    "snapshot": self._build_snapshot(data, now, daily_goal),
+                }
+            focus["paused"] = True
+            focus["paused_at"] = float(now)
+            self._save(data)
+            snapshot = self._build_snapshot(data, now, daily_goal)
+            return {"ok": True, "message": "专注已暂停", "snapshot": snapshot, "completed": False}
+
+    def resume_focus(
+        self,
+        now: Optional[float] = None,
+        daily_goal: Any = DEFAULT_DAILY_GOAL,
+    ) -> Dict[str, Any]:
+        now = float(now if now is not None else time.time())
+        with _file_lock(self.path):
+            data, _migrated = self._load_locked(now)
+            _roll_day(data, now)
+            _migrate_silently(data, now)
+            focus = data.get("focus")
+            if not isinstance(focus, dict):
+                return {
+                    "ok": False,
+                    "message": "现在没有进行中的专注",
+                    "snapshot": self._build_snapshot(data, now, daily_goal),
+                }
+            if not focus.get("paused"):
+                return {
+                    "ok": False,
+                    "message": "专注正在进行中，不用继续",
+                    "snapshot": self._build_snapshot(data, now, daily_goal),
+                }
+            paused_at = float(focus.get("paused_at", now) or now)
+            focus["paused_total"] = max(0.0, float(focus.get("paused_total", 0) or 0) + max(0.0, now - paused_at))
+            focus["paused"] = False
+            focus["paused_at"] = 0.0
+            self._save(data)
+            snapshot = self._build_snapshot(data, now, daily_goal)
+            return {"ok": True, "message": "继续专注", "snapshot": snapshot, "completed": False}
+
+    def finish_focus(
+        self,
+        now: Optional[float] = None,
+        daily_goal: Any = DEFAULT_DAILY_GOAL,
+    ) -> Dict[str, Any]:
+        """手动结束专注；达到计划时长则结算奖励，否则只记录已专注时间。"""
+        now = float(now if now is not None else time.time())
+        with _file_lock(self.path):
+            data, _migrated = self._load_locked(now)
+            _roll_day(data, now)
+            _migrate_silently(data, now)
+            result, snapshot = self._finish_focus_locked(data, now)
+            if snapshot is None:
+                return {
+                    "ok": False,
+                    "message": result.get("message", "现在没有进行中的专注"),
+                    "snapshot": self._build_snapshot(data, now, daily_goal),
+                }
+            self._save(data)
+            result["snapshot"] = self._build_snapshot(data, now, daily_goal)
+            return result
+
+    def cancel_focus(
+        self,
+        now: Optional[float] = None,
+        daily_goal: Any = DEFAULT_DAILY_GOAL,
+    ) -> Dict[str, Any]:
+        result = self.finish_focus(now, daily_goal)
+        if result.get("ok") and not result.get("completed"):
+            result["message"] = f"已结束专注，本次记录 {int(result.get('minutes', 0))} 分钟"
+        return result
+
+    def finish_due_focus(
+        self,
+        now: Optional[float] = None,
+        daily_goal: Any = DEFAULT_DAILY_GOAL,
+    ) -> Optional[Dict[str, Any]]:
+        """后台到点自动结算：没有到点的专注或已暂停时返回 None。"""
+        now = float(now if now is not None else time.time())
+        with _file_lock(self.path):
+            data, _migrated = self._load_locked(now)
+            _roll_day(data, now)
+            _migrate_silently(data, now)
+            focus = data.get("focus")
+            if not isinstance(focus, dict) or focus.get("paused"):
+                return None
+            planned = max(1, int(focus.get("planned_minutes", 25) or 25))
+            if _focus_elapsed(focus, now) < planned * 60 - 0.5:
+                return None
+            result, _snapshot = self._finish_focus_locked(data, now)
+            self._save(data)
+            result["snapshot"] = self._build_snapshot(data, now, daily_goal)
+            return result
 
     def acknowledge_events(self, event_ids: Iterable[str]) -> None:
         ids = {str(item) for item in event_ids}

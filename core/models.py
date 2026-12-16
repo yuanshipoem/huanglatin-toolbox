@@ -20,7 +20,7 @@ from .state import StateStore
 from .storage import atomic_write_json, quarantine, read_json_object
 
 # 版本号：关于面板与标题栏读取同一处，避免多处手改不一致
-APP_VERSION = "1.5.1"
+APP_VERSION = "1.5.2"
 
 # 使用记录的容量上限：只留最近的明细，避免 user_tools.json 无限膨胀
 ACTIVITY_LIMIT = 800

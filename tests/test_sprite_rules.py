@@ -57,7 +57,7 @@ def test_interactions_raise_bond_cap_daily_points_and_feed_once(tmp_path: Path) 
     assert first["snapshot"]["bond"] == 3
     assert first["snapshot"]["mood"] == 65
     for index in range(10):
-        tracker.record_interaction("pet", now=now + 10 + index)
+        tracker.record_interaction("pet", now=now + 10 + index * 5)
     capped = tracker.snapshot(now=now + 100)
     assert capped["bond"] == 20  # 每日默契总上限 20
     assert capped["today_bond"] == 20

@@ -101,6 +101,7 @@ from .hardware_page import HardwarePage
 from .quit_dialog import QuitDialog
 from .session_focus import focus_session
 from .sound import SoundKit
+from .sprite_card import growth_card_image, postcard_image, save_image
 from .sprite_panel import SpritePanel
 from .sprite_watch import SpriteWatchThread
 from .weather_page import WeatherPage
@@ -1084,10 +1085,15 @@ class MainWindow(QWidget):
             ball.spriteRequested.connect(self._open_sprite_panel)
             ball.spriteInteracted.connect(self._on_sprite_interacted)
             ball.miniModeChanged.connect(self._on_ball_mini_mode)
+            ball.spriteFocusRequested.connect(self._on_sprite_focus_requested)
+            ball.spriteQuietChanged.connect(self._on_ball_sprite_quiet)
 
             ball.set_scale(float(self._ui_setting("ball_scale", art.DEFAULT_SCALE)))
             ball.set_mini_mode(self._ball_mini_mode())
             ball.set_sprite_snapshot(self._sprite_snapshot_with_name())
+            ball.set_sprite_preferences(
+                quiet=self._sprite_quiet(), animation=self._sprite_animation()
+            )
             ball.set_style(self._ball_style())
             ball.set_robot_skins(self._robot_skins())
             ball.set_shell_style(self._shell_style())
@@ -1125,6 +1131,13 @@ class MainWindow(QWidget):
     def _sprite_name(self) -> str:
         name = str(self._ui_setting("sprite_name", "小精灵") or "").strip()
         return name[:16] or "小精灵"
+
+    def _sprite_quiet(self) -> bool:
+        return bool(self._ui_setting("sprite_quiet", False))
+
+    def _sprite_animation(self) -> str:
+        value = str(self._ui_setting("sprite_animation", "normal"))
+        return value if value in ("calm", "normal", "lively") else "normal"
 
     def _sprite_state_path(self):
         return sprite_file_for_data_dir(self.catalog.user_path.parent)
@@ -1180,6 +1193,9 @@ class MainWindow(QWidget):
         if self._ball is not None:
             self._ball.set_mini_mode(self._ball_mini_mode())
             self._ball.set_sprite_snapshot(self._sprite_snapshot_with_name())
+            self._ball.set_sprite_preferences(
+                quiet=self._sprite_quiet(), animation=self._sprite_animation()
+            )
             self._ball.set_style(self._ball_style())
             self._ball.set_robot_skins(self._robot_skins())
             self._ball.set_shell_style(self._shell_style())
@@ -1347,6 +1363,49 @@ class MainWindow(QWidget):
         self._sync_sprite_watch()
         self._sync_ball()
 
+    def _on_ball_sprite_quiet(self, enabled: bool) -> None:
+        self._store_ui_settings({"sprite_quiet": bool(enabled)})
+        if self._ball is not None:
+            self._ball.set_sprite_preferences(
+                quiet=self._sprite_quiet(), animation=self._sprite_animation()
+            )
+
+    def _on_sprite_focus_requested(self, payload: str) -> None:
+        """悬浮球快捷菜单里的专注操作，交给监视线程落盘。"""
+        action = str(payload or "start")
+        minutes: Optional[int] = None
+        if action.startswith("start:"):
+            try:
+                minutes = int(action.split(":", 1)[1])
+            except (TypeError, ValueError):
+                minutes = 25
+            action = "start"
+        if self._sprite_thread is not None:
+            self._sprite_thread.request_focus(action, minutes)
+            return
+        try:
+            tracker = SpriteTracker(self._sprite_state_path())
+            goal = self._daily_goal()
+            if action == "start":
+                result = tracker.start_focus(minutes or 25, daily_goal=goal)
+            elif action == "pause":
+                result = tracker.pause_focus(daily_goal=goal)
+            elif action == "resume":
+                result = tracker.resume_focus(daily_goal=goal)
+            elif action == "finish":
+                result = tracker.finish_focus(daily_goal=goal)
+            else:
+                result = tracker.cancel_focus(daily_goal=goal)
+        except Exception:
+            return
+        self._on_sprite_interaction_result(f"focus_{action}", result)
+
+    def _on_sprite_panel_focus(self, action: str, minutes: Optional[int] = None) -> None:
+        if action == "start":
+            self._on_sprite_focus_requested(f"start:{int(minutes or 25)}")
+        else:
+            self._on_sprite_focus_requested(str(action))
+
     def _on_sprite_interacted(self, action: str) -> None:
         """单击小精灵或面板按钮触发的互动，交给监视线程统一落盘。"""
         if self._sprite_thread is not None:
@@ -1380,21 +1439,91 @@ class MainWindow(QWidget):
             },
         )
 
+    def _on_sprite_note(self, text: str) -> None:
+        """日记页给今天的小精灵留一句话。"""
+        if self._sprite_thread is not None:
+            self._sprite_thread.request_note(text)
+            return
+        try:
+            result = SpriteTracker(self._sprite_state_path()).record_user_note(
+                text, daily_goal=self._daily_goal()
+            )
+        except Exception:
+            return
+        self._on_sprite_interaction_result("note", result)
+
+    def _on_sprite_reply(self, text: str) -> None:
+        """回复一封周信，让下一周的来信可以接上这段对话。"""
+        if self._sprite_thread is not None:
+            self._sprite_thread.request_reply(text)
+            return
+        try:
+            result = SpriteTracker(self._sprite_state_path()).record_reply(
+                text, daily_goal=self._daily_goal()
+            )
+        except Exception:
+            return
+        self._on_sprite_interaction_result("reply", result)
+
+    def _on_sprite_open(self, path: str) -> None:
+        """记录从工具箱打开的 Word 文档，用于“打开昨天的文档”每日小任务。"""
+        path = str(path or "").strip()
+        if not path:
+            return
+        if self._sprite_thread is not None:
+            self._sprite_thread.request_open(path)
+            return
+        try:
+            result = SpriteTracker(self._sprite_state_path()).record_open(
+                path, daily_goal=self._daily_goal()
+            )
+        except Exception:
+            return
+        self._on_sprite_interaction_result("open", result)
+
     def _on_sprite_interaction_result(self, action: str, result: object) -> None:
         result = result if isinstance(result, dict) else {}
         ok = bool(result.get("ok", True))
+        previous_task = self._sprite_snapshot.get("daily_task") or {}
         snapshot = result.get("snapshot")
         if ok and isinstance(snapshot, dict):
             self._sprite_snapshot = dict(snapshot)
             self._publish_sprite_snapshot()
-        if ok and self._ball is not None and action in INTERACTION_LABELS:
-            self._ball.play_sprite_event(action)
+        quiet = self._sprite_quiet()
         message = str(result.get("message") or "")
         if not message:
             if action == "equip":
                 message = "已换上配饰" if ok else "这件配饰还没解锁"
+            elif action.startswith("focus_"):
+                message = "专注状态已更新" if ok else "专注操作没成功"
+            elif action == "note":
+                message = "留好啦，明天它会认真读到这句话。" if ok else "这句话没送到日记里"
+            elif action == "reply":
+                message = "回信收好啦，下一封来信里它会回应你。" if ok else "回信没送出去"
+            elif action == "open":
+                message = "记下这次打开了。" if ok else "这次打开没记上"
             else:
                 message = INTERACTION_LABELS.get(action, "互动") + ("完成" if ok else "没成功")
+        newly_done = bool((snapshot or {}).get("daily_task", {}).get("done")) if isinstance(
+            snapshot, dict
+        ) else False
+        newly_done = newly_done and not bool(previous_task.get("done"))
+        if self._ball is not None and not quiet:
+            if ok:
+                if action in INTERACTION_LABELS:
+                    self._ball.play_sprite_event(action)
+                elif action == "focus_start":
+                    self._ball.play_sprite_event("focus")
+                elif action == "focus_finish" and result.get("completed"):
+                    self._ball.play_sprite_event("celebrate")
+                if newly_done:
+                    self._ball.play_sprite_event("daily_task")
+                    message = message or "每日小任务完成啦，彩蛋已经写进今天的日记～"
+            # 冷却、空留言等也算一次回应，用台词气泡而不是只有一条报错提示。
+            if message:
+                self._ball.set_sprite_speech(message, 4.5)
+        if quiet:
+            return
         try:
             self.toast.show_message(message, ok)
         except Exception:
@@ -1411,6 +1540,10 @@ class MainWindow(QWidget):
                 on_rename=self._rename_sprite,
                 on_interact=self._on_sprite_interacted,
                 on_equip=self._on_sprite_equip,
+                on_focus=self._on_sprite_panel_focus,
+                on_export_card=self._on_sprite_export_card,
+                on_note=self._on_sprite_note,
+                on_reply=self._on_sprite_reply,
                 parent=self,
             )
         else:
@@ -1418,6 +1551,36 @@ class MainWindow(QWidget):
         self._sprite_panel.show()
         self._sprite_panel.raise_()
         self._sprite_panel.activateWindow()
+
+    def _on_sprite_export_card(self, kind: str, payload: object = None) -> None:
+        """导出成长卡或日记明信片到 PNG，文件选择交给用户。"""
+        if kind == "growth":
+            suggested = f"{self._sprite_name()}-成长卡.png"
+            image = growth_card_image(self._sprite_snapshot_with_name(), self._sprite_name())
+        elif kind == "postcard" and isinstance(payload, dict):
+            title = str(payload.get("title") or "小精灵明信片")
+            suggested = f"{title}-明信片.png"
+            image = postcard_image(payload, self._sprite_name())
+        else:
+            return
+        path, _selected = QFileDialog.getSaveFileName(
+            self,
+            "导出图片",
+            str(Path.home() / suggested),
+            "PNG 图片 (*.png)",
+        )
+        if not path:
+            return
+        target = Path(path)
+        if target.suffix.lower() != ".png":
+            target = target.with_suffix(".png")
+        ok = save_image(image, target)
+        toast = getattr(self, "toast", None)
+        if toast is not None:
+            toast.show_message(
+                f"已导出到 {target.name}" if ok else "导出失败，请换个位置再试",
+                ok,
+            )
 
     def _rename_sprite(self, name: str) -> None:
         """面板顶部改名后立即保存，并同步到小电脑屏幕、气泡与面板。"""
@@ -1436,10 +1599,12 @@ class MainWindow(QWidget):
         self.toast.show_message("小精灵成长已重置，将从当前字数重新开始", True)
 
     def _note_sprite_activity(self, tool) -> None:
-        if self._sprite_thread is None:
-            return
         try:
-            if Path(tool.path).suffix.lower() in WORD_SUFFIXES:
+            path = resolve_launch_path(tool.path) or tool.path
+            if Path(path).suffix.lower() not in WORD_SUFFIXES:
+                return
+            self._on_sprite_open(path)
+            if self._sprite_thread is not None:
                 self._sprite_thread.note_activity(time.time() + ACTIVITY_WINDOW_SECONDS)
         except Exception:
             pass
@@ -1863,6 +2028,13 @@ class MainWindow(QWidget):
                 str(values.get("sprite_name", self._ui_setting("sprite_name", "小精灵")) or "")
                 .strip()[:16]
                 or "小精灵"
+            ),
+            "sprite_quiet": bool(values.get("sprite_quiet", self._ui_setting("sprite_quiet", False))),
+            "sprite_animation": (
+                values.get("sprite_animation", self._ui_setting("sprite_animation", "normal"))
+                if values.get("sprite_animation", self._ui_setting("sprite_animation", "normal"))
+                in ("calm", "normal", "lively")
+                else "normal"
             ),
             "daily_goal": int(
                 daily_goal_value(
