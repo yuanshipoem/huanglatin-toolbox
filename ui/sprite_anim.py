@@ -12,8 +12,21 @@ from __future__ import annotations
 import math
 import random
 import time
+from functools import lru_cache
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+
+
+def pixel_frame_key(animator: "SpriteAnimator", frame: SpriteFrame) -> tuple:
+    """仅保留离散姿态、位移；柔和渐变和粒子时间留给画布逐帧绘制。"""
+    phase = frame.age / max(0.001, frame.duration)
+    pose = (
+        frame.sway, frame.arm, frame.wave, frame.bounce, frame.page, frame.glint,
+        frame.flutter, frame.halo_phase, frame.blink, frame.mood, frame.look,
+        frame.wink_side, frame.accessory,
+        round(frame.dx_cells, 1), round(frame.dy_cells, 1),
+        round(phase * 16) if frame.action in ("run", "read", "play", "halo") else 0,
+    )
+    return frame.action, pose
 
 
 @dataclass

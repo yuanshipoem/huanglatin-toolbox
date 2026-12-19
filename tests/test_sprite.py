@@ -306,3 +306,131 @@ def test_sprite_ball_celebrates_when_words_grow(qapp) -> None:
         assert ball._sprite_celebrate_at >= 0
     finally:
         ball.close()
+
+
+class _BallMouseEvent:
+    """测试用的最小鼠标事件：只提供 FloatingBall handler 用到的接口。"""
+
+    def __init__(self, x: float, y: float, button=None) -> None:
+        from PySide6.QtCore import QPointF
+        from PySide6.QtCore import Qt
+
+        self._pos = QPointF(x, y)
+        self._button = Qt.LeftButton if button is None else button
+        self.accepted = False
+
+    def button(self):
+        return self._button
+
+    def position(self):
+        return self._pos
+
+    def globalPosition(self):
+        return self._pos
+
+    def accept(self) -> None:
+        self.accepted = True
+
+    def ignore(self) -> None:
+        pass
+
+
+def _sprite_ball_with_hit(qapp):
+    from PySide6.QtCore import QRectF
+
+    from ui.floating_ball import FloatingBall
+
+    ball = FloatingBall("测试")
+    ball.set_mini_mode("sprite")
+    # 不依赖字体/平台的实时绘制结果：明确指定“精灵本体”命中区域。
+    ball._sprite_hit = QRectF(30, 30, 100, 100)
+    return ball
+
+
+def _say_click(ball, x: float, y: float) -> _BallMouseEvent:
+    from PySide6.QtWidgets import QApplication
+
+    press = _BallMouseEvent(x, y)
+    ball.mousePressEvent(press)
+    release = _BallMouseEvent(x, y)
+    ball.mouseReleaseEvent(release)
+    QApplication.processEvents()
+    return release
+
+
+def test_sprite_ball_click_on_sprite_pets_and_blank_opens_toolbox(qapp) -> None:
+    from PySide6.QtTest import QTest
+
+    ball = _sprite_ball_with_hit(qapp)
+    activated = []
+    interacted = []
+    requested = []
+    ball.activated.connect(lambda: activated.append(True))
+    ball.spriteInteracted.connect(interacted.append)
+    ball.spriteRequested.connect(lambda: requested.append(True))
+    try:
+        # 单击本体：先等过双击窗口，应互动而不是打开工具箱/精灵面板
+        _say_click(ball, 60, 60)
+        assert interacted == []
+        assert ball._sprite_click_timer.isActive() is True
+        QTest.qWait(520)
+        assert interacted == ["pet"]
+        assert activated == []
+        assert requested == []
+
+        # 单击屏幕空白（机壳）：立刻唤出工具箱，不触发互动
+        _say_click(ball, 6, 6)
+        assert activated == [True]
+        assert interacted == ["pet"]
+        assert requested == []
+    finally:
+        ball._sprite_click_timer.stop()
+        ball.close()
+
+
+def test_sprite_ball_double_click_on_sprite_opens_panel_without_petting(qapp) -> None:
+    from PySide6.QtTest import QTest
+
+    ball = _sprite_ball_with_hit(qapp)
+    activated = []
+    interacted = []
+    requested = []
+    ball.activated.connect(lambda: activated.append(True))
+    ball.spriteInteracted.connect(interacted.append)
+    ball.spriteRequested.connect(lambda: requested.append(True))
+    try:
+        _say_click(ball, 60, 60)
+        dbl = _BallMouseEvent(60, 60)
+        ball.mouseDoubleClickEvent(dbl)
+        assert dbl.accepted is True
+        assert requested == [True]
+        # 双击后的最后一次 release 不应补一次摸摸头
+        ball.mouseReleaseEvent(_BallMouseEvent(60, 60))
+        QTest.qWait(520)
+        assert interacted == []
+        assert activated == []
+        assert requested == [True]
+    finally:
+        ball._sprite_click_timer.stop()
+        ball.close()
+
+
+def test_sprite_ball_double_click_on_blank_does_not_open_sprite_panel(qapp) -> None:
+    from PySide6.QtTest import QTest
+
+    ball = _sprite_ball_with_hit(qapp)
+    requested = []
+    activated_count = []
+    ball.activated.connect(lambda: activated_count.append(True))
+    ball.spriteRequested.connect(lambda: requested.append(True))
+    try:
+        _say_click(ball, 6, 6)
+        dbl = _BallMouseEvent(6, 6)
+        ball.mouseDoubleClickEvent(dbl)
+        ball.mouseReleaseEvent(_BallMouseEvent(6, 6))
+        QTest.qWait(450)
+        assert requested == []
+        assert len(activated_count) == 1  # 首击唤出工具箱，双击不重复弹面板
+    finally:
+        ball._sprite_click_timer.stop()
+        ball.close()

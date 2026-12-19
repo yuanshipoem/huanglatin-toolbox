@@ -16,7 +16,9 @@ import math
 from typing import Any, Dict, Sequence, Tuple
 
 from PySide6.QtCore import QRectF, Qt
-from PySide6.QtGui import QColor, QPainter, QRadialGradient
+from functools import lru_cache
+
+from PySide6.QtGui import QColor, QImage, QPainter, QRadialGradient
 
 from . import agent_art as art
 
@@ -529,12 +531,14 @@ def _build_canvas(
 
 
 def _render_canvas(p: QPainter, ox: float, oy: float, u: float, c: _Canvas) -> None:
+    pixel_size = max(0.5, min(u, 4.0))
     for y in range(_GRID):
+        y0 = oy + y * u
         for x in range(_GRID):
             ch = c.cells[y][x]
             if ch == ".":
                 continue
-            p.fillRect(QRectF(ox + x * u, oy + y * u, u + 0.15, u + 0.15), _PALETTE[ch])
+            p.fillRect(QRectF(ox + x * u, y0, pixel_size, pixel_size), _PALETTE[ch])
 
 
 def _draw_blob(
@@ -870,6 +874,54 @@ def _draw_action_particles(
             _draw_pixel_z(p, zx, zy, unit, alpha)
 
 
+def _sprite_level_pose(
+    role: str, blink: bool, *, sway=0, arm=0, wave=0, bounce=0, page=0, glint=0,
+    flutter=0, halo_phase=0, mood="normal", look=0, wink_side=1, accessory="",
+) -> QImage:
+    """一张角色的原生格像素图，只随姿势/表情变化，不随墙钟重画。"""
+    image = QImage(_GRID, _GRID, QImage.Format_ARGB32_Premultiplied)
+    image.fill(Qt.transparent)
+    p = QPainter(image)
+    p.setRenderHint(QPainter.Antialiasing, False)
+    _render_canvas(p, 0.0, 0.0, 1.0, _build_canvas(
+        int(role), blink, sway=sway, arm=arm, wave=wave, bounce=bounce, page=page,
+        glint=glint, flutter=flutter, halo_phase=halo_phase, mood=mood,
+        look=look, wink_side=wink_side, accessory=accessory,
+    ))
+    p.end()
+    return image
+
+
+def _draw_cached_sprite(
+    painter: QPainter, level: int, blink: bool, x: float, y: float, unit: float,
+    now: float, *, poke_at: float, celebrate_at: float, hover: float,
+    animation: Any, grid_w: float, grid_h: float, level_pose_factory=None,
+) -> None:
+    from .sprite_anim import pixel_frame_key, SpriteAnimator, _sprite_motion
+    obj = animation if animation is not None else SpriteAnimator()
+    frame = obj.frame(level, now, napping=False, mood="calm", hover=hover)
+    phase = frame.age / max(0.001, frame.duration)
+    ident, *_ = pixel_frame_key(obj, frame)
+    pose = (
+        ident, frame.sway, frame.arm, frame.wave, frame.bounce, frame.page,
+        frame.glint, frame.flutter, frame.halo_phase, bool(frame.blink), frame.mood,
+        frame.look, frame.wink_side, frame.accessory,
+        round(phase * 16) if frame.action in ("run", "read", "play", "halo") else 0,
+    )
+    sprite = (level_pose_factory or _sprite_level_pose)(level, pose[9], *pose[1:9], pose[11], pose[12], pose[10])
+    poke = _pulse_since(now, poke_at, 1.4) if poke_at >= 0 else 0.0
+    celebrate = _decay_since(now, celebrate_at, 2.8) if celebrate_at >= 0 else 0.0
+    dx_cells, dy_cells = _sprite_motion(level, now, poke, celebrate, hover)
+    unit = max(1.0, round(unit, 1))
+    sized = sprite.scaled(round(_GRID * unit), round(_GRID * unit), Qt.IgnoreAspectRatio, Qt.FastTransformation)
+    p = painter
+    p.save()
+    p.setRenderHint(QPainter.SmoothPixmapTransform, False)
+    sy = int(math.floor(dy_cells + 0.5)) * unit
+    p.drawImage(QRectF(x + dx_cells * unit, y + sy, _GRID * unit, _GRID * unit), sized)
+    p.restore()
+
+
 def draw_sprite_screen(
     p: QPainter,
     content: QRectF,
@@ -898,7 +950,8 @@ def draw_sprite_screen(
 
     # 房间背景复用 agent 监视的像素地砖，保持同一只小电脑的气质。
     lod = 2 if content.width() >= 90 else (1 if content.width() >= 56 else 0)
-    art.draw_scene(p, content, now, False, lod, 18.0)
+    if not (isinstance(animation, dict) and animation.get("sprite_frame") is not None):
+        art.draw_scene(p, content, now, False, lod, 18.0)
 
     w = content.width()
     h = content.height()
@@ -931,6 +984,8 @@ def draw_sprite_screen(
     # 20×20 网格居中放在中段；外圈保留一格的空白，主体不贴屏幕边。
     sprite_box_h = max(20.0, h * 0.58)
     unit = max(1.0, min((w - pad * 2) / 22.0, sprite_box_h / 22.0))
+    if isinstance(animation, dict) and animation.get("sprite_frame") is not None:
+        unit = max(1.0, unit)
     grid_w = _GRID * unit
     grid_h = _GRID * unit
     base_ox = content.center().x() - grid_w / 2.0
@@ -1022,27 +1077,36 @@ def draw_sprite_screen(
     )
 
     _draw_ambient_particles(p, now, level, base_ox, base_oy, grid_w, grid_h, unit)
-    _draw_blob(
-        p,
-        ox,
-        oy,
-        unit,
-        level,
-        blink,
-        now,
-        sway=sway,
-        arm=arm,
-        wave=wave,
-        bounce=bounce,
-        page=page,
-        glint=glint,
-        flutter=flutter,
-        halo_phase=halo_phase,
-        mood=mood,
-        look=look,
-        wink_side=wink_side,
-        accessory=accessory,
+    _sprite_pose = dict(
+        sway=sway, arm=arm, wave=wave, bounce=bounce, page=page, glint=glint,
+        flutter=flutter, halo_phase=halo_phase, mood=mood, look=look,
+        wink_side=wink_side, accessory=accessory,
     )
+    if isinstance(anim, dict) and anim.get("sprite_frame") is not None:
+        sprite = anim["sprite_frame"]
+        sy = int(math.floor(dy / unit + 0.5)) * unit
+        p.save()
+        p.setRenderHint(QPainter.SmoothPixmapTransform, False)
+        p.drawImage(QRectF(ox, oy + sy, _GRID * unit, _GRID * unit), sprite)
+        p.restore()
+        # 通透的像素辉光叠在实心像素背后；坐标跟角色使用同一吸附位移。
+        if level >= 6:
+            phase = 0.35 * math.sin(now * 1.2) + 0.65 * poke - 0.45 * celebrate
+            glow_halo = QRadialGradient(
+                cx + phase, oy + sy + grid_h * 0.50, grid_w * 0.50
+            )
+            halo_alpha = max(0, min(255, int(46 + 18 * math.sin(now * 2.0) + 28 * celebrate)))
+            glow_halo.setColorAt(0.0, QColor(255, 221, 132, halo_alpha))
+            glow_halo.setColorAt(0.5, QColor(255, 204, 104, max(0, halo_alpha - 20)))
+            glow_halo.setColorAt(1.0, QColor(255, 204, 104, 0))
+            p.setPen(Qt.NoPen)
+            p.setBrush(glow_halo)
+            p.drawEllipse(
+                QRectF(cx - grid_w * 0.32 + phase, oy + sy + grid_h * 0.34,
+                       grid_w * 0.64, grid_h * 0.56),
+            )
+    else:
+        _draw_blob(p, ox, oy, unit, level, blink, now, **_sprite_pose)
     _draw_action_particles(
         p, now, effect, age, base_ox, base_oy, grid_w, grid_h, unit, intensity
     )
@@ -1053,31 +1117,6 @@ def draw_sprite_screen(
 
     p.setPen(Qt.NoPen)
     p.setBrush(_BAR_BG)
-    p.drawRoundedRect(QRectF(bar_x, bar_y, bar_w, bar_h), bar_h / 2.0, bar_h / 2.0)
-    fill = max(0.0, min(1.0, progress))
-    if fill > 0:
-        fill_w = bar_w * fill
-        p.setBrush(_BAR_FILL_MAX if level >= 6 else _BAR_FILL)
-        p.drawRoundedRect(QRectF(bar_x, bar_y, fill_w, bar_h), bar_h / 2.0, bar_h / 2.0)
-        # 进度条上的流光：小屏幕上也能感觉到“正在成长”。
-        p.save()
-        p.setClipRect(QRectF(bar_x, bar_y, fill_w, bar_h))
-        shimmer_x = bar_x + ((now * 0.22) % 1.0) * (fill_w + bar_w * 0.18) - bar_w * 0.12
-        p.fillRect(
-            QRectF(shimmer_x, bar_y, max(4.0, bar_w * 0.14), bar_h),
-            QColor(255, 246, 208, 46 + int(50 * celebrate)),
-        )
-        p.restore()
-        if celebrate > 0:
-            _draw_pixel_star(
-                p,
-                bar_x + fill_w,
-                bar_y + bar_h / 2.0,
-                max(1.0, unit * 0.35),
-                "#FFF1C9",
-                int(190 * celebrate),
-            )
-
     p.setFont(art._cjk(small_fs))
     p.setPen(_SUBTEXT)
     today = int(snap.get("today_words", 0) or 0)
@@ -1094,3 +1133,29 @@ def draw_sprite_screen(
         art.elide(line, *line_limit),
     )
     p.restore()
+
+
+@lru_cache(maxsize=128)
+def _pixel_canvas_sprite(
+    level: int, blink: bool, sway: int, arm: int, wave: int, bounce: int, page: int,
+    glint: int, flutter: int, halo_phase: int, mood: str, look: int, wink_side: int, accessory: str,
+) -> QImage:
+    """Integer-pixel sprite only; projection scale, gradients, particles stay live."""
+    image = QImage(_GRID, _GRID, QImage.Format_ARGB32_Premultiplied)
+    image.fill(Qt.transparent)
+    p = QPainter(image)
+    p.setRenderHint(QPainter.Antialiasing, False)
+    _render_canvas(p, 0.0, 0.0, 1.0, _build_canvas(
+        level, blink, sway=sway, arm=arm, wave=wave, bounce=bounce, page=page,
+        glint=glint, flutter=flutter, halo_phase=halo_phase, mood=mood,
+        look=look, wink_side=wink_side, accessory=accessory,
+    ))
+    p.end()
+    return image
+
+
+def pixel_canvas_image(level: int, unit: float, **pose) -> QImage:
+    """Scale a cached native pixel grid, without re-rasterising each motion tick."""
+    grid = _pixel_canvas_sprite(max(1, min(6, int(level))), **pose)
+    size = max(1, round(_GRID * unit))
+    return grid.scaled(max(_GRID, round(size)), max(_GRID, round(size)), Qt.IgnoreAspectRatio, Qt.FastTransformation)

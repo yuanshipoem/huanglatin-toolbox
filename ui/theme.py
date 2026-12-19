@@ -516,7 +516,7 @@ def category_tile_pixmap(value: str, color_name: str, logical_size: int) -> QPix
     """卡片图标底板：内置渐变矢量或自定义图片。"""
     kind, content = resolve_icon_value(value)
     if kind == "file" and content:
-        pixmap = QPixmap(content)
+        pixmap = QPixmap(content, "PNG,ICO,QOI")
         if not pixmap.isNull():
             return hidpi_pixmap(pixmap, logical_size)
     return category_icon_pixmap(content, color_name, logical_size)

@@ -3,9 +3,19 @@ from __future__ import annotations
 from PySide6.QtCore import QMimeData, QPointF
 from PySide6.QtWidgets import QMessageBox
 
-from core.models import Category, Tool
+from core.models import Catalog, Category, Tool
+from core.storage import atomic_write_json
 from ui.main_window import favorite_first
-from ui.widgets import CATEGORY_MIME, TOOL_MIME, CategoryButton, CategoryDialog, ToolCard, ToolDialog
+from ui.widgets import (
+    CATEGORY_MIME,
+    TOOL_MIME,
+    AddToolCard,
+    CategoryButton,
+    CategoryDialog,
+    SectionDropPanel,
+    ToolCard,
+    ToolDialog,
+)
 
 
 def test_tool_card_edit_badge_is_inside_card(qapp):
@@ -119,3 +129,112 @@ def test_favorite_first_keeps_relative_order(qapp):
     ]
     entries = [(category, tool) for tool in tools]
     assert [tool.id for _category, tool in favorite_first(entries)] == ["t1", "t3", "t2", "t4"]
+
+
+def test_tool_moves_between_categories_and_sections(tmp_path):
+    default = tmp_path / "tools.json"
+    atomic_write_json(default, {"version": 1, "categories": [{"id": "d", "name": "默认", "tools": []}]})
+    user = tmp_path / "user_tools.json"
+    atomic_write_json(
+        user,
+        {
+            "version": 1,
+            "categories": [
+                {"id": "c1", "name": "分类一", "tools": [
+                    {"id": "t1", "name": "A"},
+                    {"id": "t2", "name": "B"},
+                ]},
+                {"id": "c2", "name": "分类二", "sections": [
+                    {"id": "s1", "name": "栏一"},
+                    {"id": "s2", "name": "栏二"},
+                ], "tools": [
+                    {"id": "t3", "name": "C", "section_id": "s1"},
+                    {"id": "t4", "name": "D", "section_id": "s2"},
+                ]},
+            ],
+        },
+    )
+    catalog = Catalog(default, user, tmp_path / "state.json")
+
+    # 拖到左侧分类：进目标分类并归到它指定的分栏末尾
+    assert catalog.move_tool_to_category("t1", "c2", "s1") is True
+    assert [tool.id for tool in catalog.category("c2").tools] == ["t3", "t4", "t1"]
+    assert catalog.find_tool("t1")[1].section_id == "s1"
+    assert catalog.move_tool_to_category("t1", "c2") is False
+
+    # 拖到分栏空白：归入目标栏；同栏重复拖动不变
+    assert catalog.move_tool_to_section("t1", "c2", "s2") is True
+    assert catalog.find_tool("t1")[1].section_id == "s2"
+    assert catalog.move_tool_to_section("t1", "c2", "s2") is False
+    assert catalog.move_tool_to_section("t1", "c2", "unknown") is True
+    assert catalog.find_tool("t1")[1].section_id == ""
+
+    # 跨分类拖到某张卡片前后：跟着目标卡片的分类/分栏走
+    assert catalog.move_tool_to("t2", "t3", True) is True
+    assert catalog.find_tool("t2")[0].id == "c2"
+    assert catalog.find_tool("t2")[1].section_id == "s1"
+    assert [tool.id for tool in catalog.category("c2").tools] == ["t3", "t2", "t4", "t1"]
+    assert catalog.move_tool_to("t2", "t2", True) is False
+
+    reloaded = Catalog(default, user, tmp_path / "state.json")
+    assert [tool.id for tool in reloaded.category("c1").tools] == []
+    assert [tool.id for tool in reloaded.category("c2").tools] == ["t3", "t2", "t4", "t1"]
+    assert reloaded.find_tool("t2")[1].section_id == "s1"
+
+
+def test_tool_drop_targets_emit_tool_id(qapp):
+    category = Category(id="c2", name="目标分类")
+    button = CategoryButton(category, custom_mode=True)
+    dropped = []
+    button.toolDropRequested.connect(lambda *args: dropped.append(args))
+
+    mime = QMimeData()
+    mime.setData(TOOL_MIME, b"t1")
+    event = _DropEvent(mime, 20, 20)
+    button.dragMoveEvent(event)
+    assert button._tool_drop_hover is True
+    button.dropEvent(event)
+    assert event.accepted is True
+    assert dropped == [("t1", "c2")]
+    assert button._tool_drop_hover is False
+
+    add_card = AddToolCard(category_id="c2")
+    emitted = []
+    add_card.toolDropped.connect(lambda tool_id: emitted.append(tool_id))
+    add_event = _DropEvent(mime, 20, 20)
+    add_card.dragEnterEvent(add_event)
+    add_card.dragMoveEvent(add_event)
+    add_card.dropEvent(add_event)
+    assert add_event.accepted is True
+    assert emitted == ["t1"]
+
+    panel = SectionDropPanel("s2")
+    section_events = []
+    panel.toolDropped.connect(lambda *args: section_events.append(args))
+    section_event = _DropEvent(mime, 20, 20)
+    panel.dragEnterEvent(section_event)
+    panel.dragMoveEvent(section_event)
+    assert panel._drop_hover is True
+    panel.dropEvent(section_event)
+    assert section_event.accepted is True
+    assert section_events == [("t1", "s2")]
+    assert panel._drop_hover is False
+
+
+def test_tool_drop_targets_ignore_foreign_mime(qapp):
+    button = CategoryButton(Category(id="c1", name="分类"), custom_mode=True)
+    add_card = AddToolCard(category_id="c1")
+    panel = SectionDropPanel("s2")
+    mime = QMimeData()
+    mime.setData(TOOL_MIME, b"t1")
+    mime.setData(CATEGORY_MIME, b"c9")
+    # 分类 MIME 仍走分类排序；工具 MIME 外的对象不接
+    other = QMimeData()
+    other.setText("hello")
+    for widget in (add_card, panel):
+        event = _DropEvent(other, 10, 10)
+        widget.dragEnterEvent(event)
+        assert event.accepted is False
+    event = _DropEvent(other, 10, 10)
+    button.dragMoveEvent(event)
+    assert event.accepted is False

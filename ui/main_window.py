@@ -123,6 +123,7 @@ from .widgets import (
     CategoryButton,
     CategoryDialog,
     FlowLayout,
+    SectionDropPanel,
     Toast,
     ToolCard,
     ToolDialog,
@@ -210,6 +211,7 @@ class MainWindow(QWidget):
         self._search_results: list = []
         self._search_index = 0
         self._custom_mode = False
+        self._custom_base_category = ""
         self._unlock_clicks = 0
         self._hardware_scan_started = False
         self._smart_view: Optional[str] = None  # None / "recent" / "frequent"
@@ -533,30 +535,61 @@ class MainWindow(QWidget):
         self.usage_segment_host.hide()
         layout.addWidget(self.usage_segment_host)
 
-        # 自定义模式横幅：唯一的显性编辑入口说明
+        # 自定义模式工作台：说明 + 主要动作 + 完成编辑
         self.custom_banner = QFrame()
+        self.custom_banner.setObjectName("customBanner")
         banner_layout = QHBoxLayout(self.custom_banner)
-        banner_layout.setContentsMargins(14, 9, 10, 9)
-        banner_layout.setSpacing(10)
+        banner_layout.setContentsMargins(16, 12, 12, 12)
+        banner_layout.setSpacing(12)
+
         banner_icon = QLabel()
+        banner_icon.setObjectName("customBannerIcon")
+        banner_icon.setFixedSize(38, 38)
+        banner_icon.setAlignment(Qt.AlignCenter)
         banner_layout.addWidget(banner_icon)
         self.banner_icon = banner_icon
+
+        banner_text_col = QVBoxLayout()
+        banner_text_col.setSpacing(2)
+        banner_title_row = QHBoxLayout()
+        banner_title_row.setSpacing(8)
         banner_text = QLabel("自定义模式")
         banner_text.setToolTip("添加、导入、编辑与排序你的工具与分类")
         banner_font = QFont()
-        banner_font.setPixelSize(Theme.px(12))
+        banner_font.setPixelSize(Theme.px(14))
+        banner_font.setBold(True)
         banner_text.setFont(banner_font)
         self.banner_text = banner_text
-        banner_layout.addWidget(banner_text, 1)
+        banner_title_row.addWidget(banner_text)
+        self.banner_tag = QLabel("拖动整理")
+        self.banner_tag.setObjectName("customBannerTag")
+        self.banner_tag.setAlignment(Qt.AlignCenter)
+        banner_title_row.addWidget(self.banner_tag)
+        banner_title_row.addStretch()
+        banner_text_col.addLayout(banner_title_row)
+        self.banner_hint = QLabel("把卡片拖到左侧分类或分栏即可归类；拖到卡片上可调整顺序")
+        self.banner_hint.setObjectName("customBannerHint")
+        hint_font = QFont()
+        hint_font.setPixelSize(Theme.px(11))
+        self.banner_hint.setFont(hint_font)
+        # 窗口可以缩到 980 宽：提示语允许在中间列换行，不能挤掉右侧按钮。
+        self.banner_hint.setWordWrap(True)
+        self.banner_hint.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        banner_text_col.addWidget(self.banner_hint)
+        banner_layout.addLayout(banner_text_col, 1)
+
+        banner_actions = QHBoxLayout()
+        banner_actions.setSpacing(8)
 
         def _banner_button(text: str, tooltip: str, handler) -> QPushButton:
             button = QPushButton(text)
             button.setObjectName("ghost")
-            button.setFixedHeight(30)
+            button.setFixedHeight(32)
             button.setCursor(Qt.PointingHandCursor)
             button.setToolTip(tooltip)
             button.clicked.connect(handler)
-            banner_layout.addWidget(button)
+            button.setFocusPolicy(Qt.StrongFocus)
+            banner_actions.addWidget(button)
             return button
 
         self.add_tool_button = _banner_button(
@@ -576,12 +609,17 @@ class MainWindow(QWidget):
         )
         self.repair_button.hide()
         self.exit_custom_button = _banner_button(
-            "完成", "退出自定义模式", lambda: self.set_custom_mode(False)
+            "完成编辑", "退出自定义模式", lambda: self.set_custom_mode(False)
         )
         self.exit_custom_button.setObjectName("primary")
+        banner_layout.addLayout(banner_actions)
         self.custom_banner.hide()
-        layout.addWidget(self.custom_banner)
-
+        # The edit strip scrolls with the category instead of shrinking the workspace.
+        self.banner_wrap = QWidget()
+        banner_wrap_layout = QVBoxLayout(self.banner_wrap)
+        banner_wrap_layout.setContentsMargins(0, 0, 0, 4)
+        banner_wrap_layout.addWidget(self.custom_banner)
+        self.banner_wrap.hide()
         self.separator = QFrame()
         self.separator.setFrameShape(QFrame.HLine)
         self.separator.setFixedHeight(1)
@@ -624,6 +662,7 @@ class MainWindow(QWidget):
         self.usage_host.hide()
         self.scroll_layout.addWidget(self.usage_host)
 
+        self.scroll_layout.addWidget(self.banner_wrap)
         self.grid = CardGrid()
         self.scroll_layout.addWidget(self.grid)
         self.section_host = QWidget()
@@ -703,14 +742,33 @@ class MainWindow(QWidget):
 
     def set_custom_mode(self, enabled: bool) -> None:
         self._custom_mode = enabled
+        if enabled:
+            self._custom_base_category = self.current_category_id
+            if self.search_edit.text():
+                self.search_edit.blockSignals(True)
+                self.search_edit.clear()
+                self.search_edit.blockSignals(False)
+            self._searching = False
+            self._search_results = []
+            self.search_action.setVisible(False)
+            self._clear_smart_state()
+            self._switch_page(self.tools_page)
+            self.hardware_nav.set_selected(False)
+            self.usage_nav.set_selected(False)
+            self.usage_segment_host.hide()
+            self._show_category(self.current_category_id)
+        elif self._custom_base_category:
+            self._show_category(self._custom_base_category)
+            self._custom_base_category = ""
         self.add_category_button.setVisible(enabled)
         # 顶栏标题必须保持居中，徽标会与它重叠；页面里的工具栏已说明当前模式
         self.title_bar.custom_badge.hide()
-        self.custom_banner.setVisible(enabled)
+        self.banner_wrap.setVisible(enabled)
         self.toast.show_message("自定义模式已开启" if enabled else "自定义模式已关闭", True)
         self._rebuild_sidebar()
         self._render_current_view()
         self._update_repair_button()
+        self._scroll_banner_into_view()
         self._apply_text_colors()
 
     def _start_hardware_scan(self) -> None:
@@ -1901,9 +1959,17 @@ class MainWindow(QWidget):
             pass
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
 
+    def _settings_stats(self) -> dict:
+        """数据页的统计摘要；只在用户第一次打开「数据」页时才调用。"""
+        report = self.catalog.activity_report("all")
+        return {
+            "launches": report.launches,
+            "tools_used": report.tools_used,
+            "seconds": report.seconds,
+        }
+
     def open_app_settings(self) -> None:
         """设置面板：外观、交互、活动记录与清单，改动即时生效。"""
-        report = self.catalog.activity_report("all")
         # 打开面板前顺一次启动路径：整个文件夹被搬走时命令行会失效，
         # 这时状态行写的是"将自动修正"——那就真的修，别让文案空承诺
         autostart.repair_command()
@@ -1912,11 +1978,9 @@ class MainWindow(QWidget):
             self.catalog.app_name,
             self.catalog.subtitle,
             ui=self._ui_settings(),
-            stats={
-                "launches": report.launches,
-                "tools_used": report.tools_used,
-                "seconds": report.seconds,
-            },
+            # 设置分页懒构建；统计与备份状态等真正点开「数据」页再查询，
+            # 打开面板只同步读一次很轻的注册表状态。
+            stats_provider=self._settings_stats,
             on_clear_activity=self._clear_activity,
             parent=self,
             autostart={
@@ -1930,7 +1994,7 @@ class MainWindow(QWidget):
             on_backup=self._backup_data,
             on_import_backup=self._import_backup,
             on_open_backups=self._open_backups_dir,
-            backup_status=self._backup_status_text(),
+            backup_status_provider=self._backup_status_text,
         )
         dialog.set_clip_clear_callback(self._clear_clipboard_history)
         # 面板里每改一项就地预览：桌面上的小电脑当场上色/换壳/改大小
@@ -2127,12 +2191,10 @@ class MainWindow(QWidget):
         return {"ok": ok, "enabled": bool(state["enabled"]), "summary": summary}
 
     def _on_settings_preview(self, values: dict) -> None:
-        """设置面板的实时预览入口：换主题时连面板自己一起重建。"""
+        """设置面板的实时预览入口：保留表单位置，只刷新相关外观。"""
         self.preview_ui_settings(values)
         if any(k in values for k in ("light_theme", "dark_theme", "theme_mode", "dark", "font_size")) and self._settings_dialog is not None:
-            # 重建会销毁刚发出信号的那个控件，必须等这一轮事件走完
-            dialog = self._settings_dialog
-            QTimer.singleShot(0, dialog.refresh_theme)
+            self._settings_dialog.refresh_theme()
 
     def restore_ui_settings(self) -> None:
         """面板取消：丢掉预览覆盖层，界面退回保存过的那套（主题也会退回来）。"""
@@ -2251,8 +2313,11 @@ class MainWindow(QWidget):
         for category in self.catalog.categories:
             button = CategoryButton(category, custom_mode=self._custom_mode)
             button.clicked.connect(self._show_category)
-            button.contextRequested.connect(self._show_category_menu)
+            button.contextRequested.connect(
+                lambda cid, pos, b=button: self._show_category_menu(cid, b.mapToGlobal(pos))
+            )
             button.reorderRequested.connect(self._on_reorder_category)
+            button.toolDropRequested.connect(self._on_tool_drop_on_category)
             self.category_layout.insertWidget(self.category_layout.count() - 1, button)
             self.category_buttons[category.id] = button
 
@@ -2423,6 +2488,8 @@ class MainWindow(QWidget):
         self._update_search_status()
         self._render_cards(results, show_add_card=False)
         self._apply_search_selection()
+        if self._custom_mode:
+            self._scroll_banner_into_view()
 
     def _update_search_status(self) -> None:
         """搜索态文案：结果数 / 当前选中位置 / 键盘提示。"""
@@ -2436,6 +2503,10 @@ class MainWindow(QWidget):
         self.header_subtitle.setText(f"关键词：{keyword} · ↑↓ 选择 · Enter 启动 · Esc 返回")
         self.count_label.setText(f"{self._search_index + 1} / {total}")
 
+    def _scroll_banner_into_view(self) -> None:
+        if self._custom_mode and self.banner_wrap.isVisible():
+            self.scroll_area.verticalScrollBar().setValue(self.banner_wrap.y() - 8)
+
     def _apply_search_selection(self) -> None:
         """把键盘选中态落到卡片上，并保证它在可视区域内。"""
         cards = [card for card in self.card_widgets if isinstance(card, ToolCard)]
@@ -2445,7 +2516,10 @@ class MainWindow(QWidget):
             if index == self._search_index:
                 target = card
         if target is not None:
-            self.scroll_area.ensureWidgetVisible(target, 24, 16)
+            if not self._custom_mode:
+                self.scroll_area.ensureWidgetVisible(target, 24, 16)
+        elif self._custom_mode and self.card_widgets:
+            self.count_label.setText(f"编辑中 · {len(self.card_widgets) - 1} 个工具")
 
     def _move_search_selection(self, delta: int) -> None:
         if not self._searching or not self.search_edit.text().strip():
@@ -2513,6 +2587,7 @@ class MainWindow(QWidget):
             custom_mode=self._custom_mode,
             list_mode=self._tool_view() == "list",
             card_size=self._card_size(),
+            categories=self.catalog.categories if self._custom_mode else None,
         )
         card.set_extra_icon(self._tool_icon(tool, category))
         card.set_usage(self.catalog.usage_entry(tool.id))
@@ -2611,7 +2686,9 @@ class MainWindow(QWidget):
         card_size = self._card_size()
         self.section_layout.setSpacing(18)
         for section, section_entries in groups:
-            panel = QWidget()
+            section_id = section.id if section is not None else ""
+            panel = SectionDropPanel(section_id)
+            panel.toolDropped.connect(self._on_tool_drop_on_section)
             panel_layout = QVBoxLayout(panel)
             panel_layout.setContentsMargins(0, 0, 0, 0)
             panel_layout.setSpacing(0)
@@ -2623,16 +2700,23 @@ class MainWindow(QWidget):
             grid = CardGrid()
             grid.flow.set_single_column(list_mode)
             for cat, tool in section_entries:
-                grid.flow.addWidget(self._make_card(cat, tool))
+                card = self._make_card(cat, tool)
+                card.setToolTip("拖动卡片到另一分栏、分类，或拖到卡片左侧 / 右侧调整位置" if self._custom_mode else "")
+                grid.flow.addWidget(card)
             if self._custom_mode:
-                section_id = section.id if section is not None else ""
                 add_card = AddToolCard(
-                    list_mode=list_mode, card_size=card_size, section_id=section_id
+                    list_mode=list_mode,
+                    card_size=card_size,
+                    section_id=section_id,
+                    category_id=self.current_category_id,
                 )
                 add_card.clicked.connect(
                     lambda _checked=False, sid=section_id: self.open_tool_dialog(
                         None, self.current_category_id, sid
                     )
+                )
+                add_card.toolDropped.connect(
+                    lambda tool_id, sid=section_id: self._on_tool_drop_on_section(tool_id, sid)
                 )
                 grid.flow.addWidget(add_card)
             panel_layout.addWidget(grid)
@@ -2668,9 +2752,12 @@ class MainWindow(QWidget):
 
         if show_add_card:
             add_card = AddToolCard(
-                list_mode=self._tool_view() == "list", card_size=self._card_size()
+                list_mode=self._tool_view() == "list",
+                card_size=self._card_size(),
+                category_id=self.current_category_id,
             )
             add_card.clicked.connect(lambda: self.open_tool_dialog(None, self.current_category_id))
+            add_card.toolDropped.connect(self._on_tool_drop_on_add_card)
             self.grid.flow.addWidget(add_card)
             self.card_widgets.append(add_card)
 
@@ -2756,7 +2843,8 @@ class MainWindow(QWidget):
         )
         delete_action = menu.addAction(glyph_icon("trash", 15, p.text), "删除分类", lambda: self._on_remove_category(category_id))
         delete_action.setIcon(glyph_icon("trash", 15, "#E8605A"))
-        menu.exec(self.mapToGlobal(position))
+        # 调用方传入的已经是按钮映射后的屏幕坐标，直接在鼠标处弹出。
+        menu.exec(position)
 
     def open_category_dialog(self, category_id: Optional[str]) -> None:
         if not self._custom_mode:
@@ -2935,7 +3023,13 @@ class MainWindow(QWidget):
         button.setVisible(self._custom_mode and count > 0)
         button.setText(f"修复失效路径 · {count}")
 
-    def _on_move_tool(self, tool_id: str, delta: int) -> None:
+    def _on_move_tool(self, tool_id: str, delta) -> None:
+        if isinstance(delta, tuple) and len(delta) == 2:
+            found = self.catalog.find_tool(tool_id)
+            if found is not None:
+                _source, tool = found
+                self._on_tool_drop_on_section(tool_id, delta[0], delta[1])
+            return
         if self.catalog.move_tool(tool_id, delta):
             self._render_current_view()
 
@@ -2943,6 +3037,106 @@ class MainWindow(QWidget):
         if self.catalog.move_tool_to(tool_id, target_id, after):
             self._render_current_view()
             self.toast.show_message("工具顺序已更新", True)
+
+    def _on_tool_drop_on_category(self, tool_id: str, target_category_id: str) -> None:
+        """把卡片拖到左侧分类按钮：跨分类移到目标末尾。"""
+        if not self._custom_mode:
+            return
+        found = self.catalog.find_tool(tool_id)
+        target = self.catalog.category(target_category_id)
+        if found is None or target is None:
+            return
+        source, tool = found
+        if source.id == target.id:
+            self.toast.show_message("已经在这个分类里了，拖到某张卡片上可以调整顺序", True)
+            return
+        if self.catalog.move_tool_to_category(tool_id, target_category_id):
+            self._rebuild_sidebar()
+            self._render_current_view()
+            self.toast.show_message(f"已把「{tool.name}」移到「{target.name}」", True)
+
+    def _on_tool_drop_on_section(self, tool_id: str, section_id: str, category_id: str = "") -> None:
+        """把卡片拖到分栏/未分栏的空白区域或「添加工具」卡：放到该栏末尾。"""
+        if not self._custom_mode:
+            return
+        category = self.catalog.category(category_id or self.current_category_id)
+        if category is None:
+            return
+        found = self.catalog.find_tool(tool_id)
+        if found is None:
+            return
+        tool = found[1]
+        section = next((item for item in category.sections if item.id == section_id), None)
+        label = f"{category.name} · {section.name if section is not None else '未分栏'}"
+        if not self.catalog.move_tool_to_section(tool_id, category.id, section_id):
+            self.toast.show_message(f"「{tool.name}」已经在「{label}」里了", True)
+            return
+        self._rebuild_sidebar()
+        self._render_current_view()
+        self.toast.show_message(f"已把「{tool.name}」移到「{label}」", True)
+
+    def _ensure_custom_drop_targets(self) -> None:
+        """搜索、常用和最近使用里也能接收卡片，不必先手动切回分类。"""
+        if not self._custom_mode:
+            return
+        for grid in (self.grid, self.frequent_grid, self.recent_grid):
+            if grid.property("customDropTarget"):
+                continue
+            grid.setProperty("customDropTarget", True)
+            grid.setAcceptDrops(True)
+            grid.installEventFilter(self)
+
+    def eventFilter(self, obj, event) -> bool:
+        if self._custom_mode and obj.property("customDropTarget") and event.type() in (
+            QEvent.DragEnter, QEvent.DragMove, QEvent.Drop, QEvent.DragLeave,
+        ):
+            from ui.widgets import _mime_text, TOOL_MIME
+            if event.type() == QEvent.DragLeave:
+                return False
+            tool_id = _mime_text(event.mimeData(), TOOL_MIME)
+            if not tool_id:
+                event.ignore()
+                return True
+            if event.type() == QEvent.Drop:
+                category = self.catalog.category(self.current_category_id)
+                if category is None:
+                    event.ignore()
+                    return True
+                if category.sections:
+                    valid = {section.id for section in category.sections}
+                    found = self.catalog.find_tool(tool_id)
+                    section = found[1].section_id if found is not None and found[0].id == category.id and found[1].section_id in valid else ""
+                    self._on_tool_drop_on_section(tool_id, section, category.id)
+                else:
+                    self._on_tool_drop_on_add_card(tool_id)
+            event.acceptProposedAction()
+            return True
+        return super().eventFilter(obj, event)
+
+    def _on_tool_drop_on_add_card(self, tool_id: str) -> None:
+        """没有分栏的分类里，拖到「添加工具」卡 = 移到当前分类末尾。"""
+        if not self._custom_mode:
+            return
+        category = self.catalog.category(self.current_category_id)
+        if category is None or not category.tools:
+            return
+        found = self.catalog.find_tool(tool_id)
+        if found is None:
+            return
+        tool = found[1]
+        if found[0].id == category.id:
+            last_id = category.tools[-1].id
+            if last_id == tool_id:
+                self.toast.show_message(f"「{tool.name}」已经在末尾了", True)
+                return
+            if self.catalog.move_tool_to(tool_id, last_id, True):
+                self._render_current_view()
+                self.toast.show_message(f"已把「{tool.name}」移到末尾", True)
+            return
+        if self.catalog.move_tool_to_category(tool_id, category.id):
+            self._rebuild_sidebar()
+            self._render_current_view()
+            self.toast.show_message(f"已把「{tool.name}」移到「{category.name}」末尾", True)
 
     def _on_toggle_favorite(self, tool_id: str) -> None:
         found = self.catalog.find_tool(tool_id)
@@ -3024,6 +3218,7 @@ class MainWindow(QWidget):
         self.toast.show_message(message, True)
 
     def _render_current_view(self) -> None:
+        self._ensure_custom_drop_targets()
         if self._ball_mini_mode() == "sprite":
             self._sync_sprite_watch()
         if self._searching:
@@ -3691,9 +3886,38 @@ class MainWindow(QWidget):
         return pixmap
 
     def _apply_theme(self) -> None:
-        """重刷所有自绘控件与样式表——切换主题、改设置后都走这里。"""
-        QApplication.instance().setStyleSheet(stylesheet())
-        # logo 换了也要跟着刷：侧边栏品牌图标、托盘、窗口图标
+        """重刷已创建的自绘控件与样式表——切换主题、改设置后都走这里。
+
+        预览只刷新当前页和弹窗承担外观更新的控件；不打断页面日志输入、
+        滚动位置，也不为每个相关设置重建未显示的硬件/活动页面。
+        """
+        sheet = stylesheet()
+        # 日志/剪贴板等内嵌控件的行样式从 QApplication 继承，这里变化会波及
+        # 它们；主窗只重放自有面板的 QSS，不重置整个应用的全部内联样式。
+        changed = getattr(self, "_theme_sheet", None) != sheet
+        self._theme_sheet = sheet
+        if changed:
+            self.setStyleSheet(sheet)
+        self._refresh_theme_chrome()
+        if changed:
+            # 仅处理已建好的自绘页面；尚未打开的数据无需为预览造一份。
+            for page in (self.hardware_page, self.activity_page, self.weather_page):
+                if page.isVisible():
+                    page.refresh()
+            if self.hydration_page.isVisible():
+                self.hydration_page.refresh_theme()
+            for button in self.category_buttons.values():
+                button.refresh()
+        self._shadow_cache = None  # 换主题要重算投影（明暗两套 alpha 差一倍）
+        self._shadow_key = None
+        if self._ball is not None:
+            self._ball.update()
+        if changed:
+            self._refresh_visible_shell(rebuild=True)
+        self.update()
+
+    def _refresh_theme_chrome(self) -> None:
+        """更换品牌图标的路径不替代画笔、外壳和页签的换色。"""
         self.brand_icon.setPixmap(app_icon(42))
         if self._tray is not None:
             self._tray.setIcon(QIcon(app_icon(64)))
@@ -3702,18 +3926,22 @@ class MainWindow(QWidget):
         self._apply_text_colors()
         self.hardware_nav.update()
         self.usage_nav.update()
-        self.hardware_page.refresh()
-        self.activity_page.refresh()
-        self.weather_page.refresh()
-        self.hydration_page.refresh_theme()
-        for button in self.category_buttons.values():
-            button.refresh()
-        self._shadow_cache = None  # 换主题要重算投影（明暗两套 alpha 差一倍）
-        self._shadow_key = None
-        if self._ball is not None:
-            self._ball.update()
-        self._render_current_view()
-        self.update()
+
+    def _refresh_visible_shell(self, *, rebuild: bool) -> None:
+        """在当前页重绘换色内容；保留搜索输入、列表结构与控件状态。"""
+        if not rebuild:
+            return
+        if self._searching:
+            previous = self._search_index
+            self._on_search(self.search_edit.text())
+            if self._search_results:
+                self._search_index = max(0, min(previous, len(self._search_results) - 1))
+                self._apply_search_selection()
+                self.count_label.setText(f"{self._search_index + 1} / {len(self._search_results)}")
+        elif self._smart_view == "usage":
+            self._render_usage()
+        elif self.current_category_id:
+            self._show_category(self.current_category_id)
 
     def _apply_text_colors(self) -> None:
         p = Theme.palette()
@@ -3729,20 +3957,55 @@ class MainWindow(QWidget):
         self.empty_label.setStyleSheet(f"color:{p.text_secondary}; background:transparent;")
         self.separator.setStyleSheet(f"background:{p.separator}; border:none;")
         self.custom_banner.setStyleSheet(
-            f"QFrame#customBanner {{ background:{p.accent_soft}; border:1px solid {p.border}; "
-            f"border-radius:10px; }} QLabel {{ background:transparent; }}"
+            f"QFrame#customBanner {{ background:{p.surface}; border:1px solid {p.border}; "
+            f"border-radius:12px; }}"
+            f"QLabel#customBannerIcon {{ background:{p.accent_soft}; border-radius:10px; }}"
+            f"QLabel#customBannerHint {{ color:{p.text_secondary}; background:transparent; }}"
+            f"QLabel#customBannerTag {{ color:{p.accent}; background:{p.accent_soft}; "
+            f"border-radius:8px; padding:2px 8px; font-size:{Theme.px(10)}px; font-weight:600; }}"
         )
-        self.custom_banner.setObjectName("customBanner")
-        self.banner_text.setStyleSheet(f"color:{p.accent}; background:transparent; font-weight:600;")
-        self.banner_icon.setPixmap(icon_pixmap(glyph_icon("edit", 14, p.accent), 14))
+        self.banner_text.setStyleSheet(
+            f"color:{p.text}; background:transparent; font-weight:700;"
+        )
+        self.banner_hint.setStyleSheet(f"color:{p.text_secondary}; background:transparent;")
+        self.banner_icon.setPixmap(icon_pixmap(glyph_icon("edit", 18, p.accent), 18))
         self.add_category_button.setIcon(glyph_icon("plus", 15, p.text_secondary))
-        for button, icon_name in (
-            (self.add_tool_button, "plus"),
-            (self.new_category_button, "folder"),
-            (self.import_button, "arrow"),
-            (self.repair_button, "wrench"),
+
+        secondary_button = (
+            f"QPushButton {{ background:{p.surface_alt}; color:{p.text_secondary}; "
+            f"border:1px solid {p.border}; border-radius:8px; padding:0 12px; "
+            f"font-size:{Theme.px(12)}px; font-weight:500; }}"
+            f"QPushButton:hover {{ background:{p.surface}; color:{p.text}; border-color:{p.accent}; }}"
+            f"QPushButton:pressed {{ background:{p.accent_soft}; color:{p.accent}; }}"
+        )
+        primary_button = (
+            f"QPushButton {{ background:{p.accent}; color:{p.accent_text}; border:1px solid {p.accent}; "
+            f"border-radius:8px; padding:0 13px; font-size:{Theme.px(12)}px; font-weight:600; }}"
+            f"QPushButton:hover {{ background:{mix_color(QColor(p.accent), QColor(p.text), 0.12).name()}; }}"
+            f"QPushButton:pressed {{ background:{p.accent}; color:{p.accent_text}; }}"
+        )
+        done_button = (
+            f"QPushButton {{ background:{p.accent_soft}; color:{p.accent}; "
+            f"border:1px solid {p.accent}; border-radius:8px; padding:0 13px; "
+            f"font-size:{Theme.px(12)}px; font-weight:600; }}"
+            f"QPushButton:hover {{ background:{p.accent}; color:{p.accent_text}; }}"
+            f"QPushButton:pressed {{ background:{p.accent}; color:{p.accent_text}; }}"
+        )
+        self.add_tool_button.setStyleSheet(primary_button)
+        self.exit_custom_button.setStyleSheet(done_button)
+        for button in (
+            self.new_category_button,
+            self.import_button,
+            self.repair_button,
         ):
-            button.setIcon(glyph_icon(icon_name, 14, p.text_secondary))
+            button.setStyleSheet(secondary_button)
+        for button, icon_name, color in (
+            (self.add_tool_button, "plus", p.accent_text),
+            (self.new_category_button, "folder", p.text_secondary),
+            (self.import_button, "arrow", p.text_secondary),
+            (self.repair_button, "wrench", p.text_secondary),
+        ):
+            button.setIcon(glyph_icon(icon_name, 14, color))
             button.setIconSize(QSize(14, 14))
         self.exit_custom_button.setIconSize(QSize(14, 14))
 

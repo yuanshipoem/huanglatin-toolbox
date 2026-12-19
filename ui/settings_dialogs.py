@@ -93,6 +93,8 @@ class AppSettingsDialog(_DialogBase):
         on_import_backup=None,
         on_open_backups=None,
         backup_status: str = "",
+        stats_provider=None,
+        backup_status_provider=None,
     ):
         super().__init__("设置", "改动会保存在本机数据目录（state.json / user_tools.json），不联网、不上传。", parent, width=560)
         self.reset_requested = False
@@ -103,11 +105,15 @@ class AppSettingsDialog(_DialogBase):
         self._on_import_backup = on_import_backup
         self._on_open_backups = on_open_backups
         self._backup_status = str(backup_status or "")
+        self._backup_status_provider = backup_status_provider
+        self._backup_status_loaded = backup_status_provider is None or bool(backup_status)
         self._backup_include_clipboard = False
         self._hydration = dict(hydration or {})
         self._on_water_record = on_water_record
         self._ui = dict(ui or {})
         self._stats = dict(stats or {})
+        self._stats_provider = stats_provider
+        self._stats_loaded = stats is not None
         # 开机自启不在 state.json 里，唯一真相是注册表：面板只负责展示 + 转发开关，
         # 状态文案由主窗口回读后传回来（"已开启"必须等于"真的会启动"）
         self._autostart = dict(autostart or {})
@@ -137,50 +143,96 @@ class AppSettingsDialog(_DialogBase):
         self.root.addWidget(tab_rule)
 
         self.stack = None
+        self._built_pages: set[int] = set()
+        self._theme_builders: list = []
         self._stack_index = self.root.count()
         self._build_pages()
 
         self.add_buttons()
 
-    def _build_pages(self) -> None:
-        """三页内容按当前 palette 建出来；换主题时整段重跑一次（见 refresh_theme）。"""
+    def _build_pages(self, built: Optional[set[int]] = None) -> None:
+        """建立页面容器与占位页，只构建已经需要的页面。
+
+        打开设置时默认只造「通用」页；其余页面第一次点开时才由 `_ensure_page` 构建。
+        换主题时（见 refresh_theme）传入 built，只重建用户已经打开过的页面。
+        """
         self.stack = QStackedWidget()
         self.root.insertWidget(self._stack_index, self.stack)
-        for build in (self._build_general, self._build_ball, self._build_clipboard, self._build_data):
-            page = QWidget()
-            page_layout = QVBoxLayout(page)
-            page_layout.setContentsMargins(0, 10, 8, 0)
-            page_layout.setSpacing(10)
-            build(page_layout)
-            # 页面比可视区短时，余量全留在底部：不然会被各段均分，行距忽宽忽窄
-            page_layout.addStretch(1)
-            holder = QScrollArea()
-            holder.setWidgetResizable(True)
-            holder.setFrameShape(QFrame.NoFrame)
-            holder.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-            holder.setWidget(page)
-            self.stack.addWidget(holder)
+        self._built_pages = set()
+        self._theme_builders = []
+        for _ in self.TABS:
+            # 先占位，保证标签下标与 stack 下标始终一致
+            self.stack.addWidget(QWidget())
+        if built is None:
+            self._ensure_page(self.tab_bar.current())
+        else:
+            for index in sorted(i for i in built if 0 <= i < len(self.TABS)):
+                self._ensure_page(index)
         self.stack.setCurrentIndex(self.tab_bar.current())
         self._style_side_labels()
 
-    def refresh_theme(self) -> None:
-        """换主题后重建面板：配色是建控件时烤进样式表的，不重建会黑字黑底。
-
-        先把当前控件的值取回来（result 就是面板的全部状态），重建后再填回去，
-        用户刚改的设置不会丢。
-        """
-        if self.stack is None:
+    def _ensure_page(self, index: int) -> None:
+        """第一次进入某个标签时才创建它的内容，并替换占位页。"""
+        if not (0 <= index < len(self.TABS)) or index in self._built_pages:
             return
-        snapshot = self.result()
-        self._ui = {**self._ui, **snapshot}
-        current = self.tab_bar.current()
-        self.root.removeWidget(self.stack)
-        self.stack.setParent(None)
-        self.stack.deleteLater()
-        self._build_pages()
-        self.tab_bar.set_current(current)
-        self._apply_dialog_sheet()
-        self.update()
+        if index == 3:
+            # 统计与备份状态只在真正打开数据页时查询，不拖慢打开设置
+            self._load_data_snapshot()
+        builders = (self._build_general, self._build_ball, self._build_clipboard, self._build_data)
+        page = QWidget()
+        self._theme_builders.append(page)
+        page_layout = QVBoxLayout(page)
+        page_layout.setContentsMargins(0, 10, 8, 0)
+        page_layout.setSpacing(10)
+        builders[index](page_layout)
+        # 页面比可视区短时，余量全留在底部：不然会被各段均分，行距忽宽忽窄
+        page_layout.addStretch(1)
+        holder = QScrollArea()
+        holder.setWidgetResizable(True)
+        holder.setFrameShape(QFrame.NoFrame)
+        holder.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        holder.setWidget(page)
+        placeholder = self.stack.widget(index)
+        self.stack.insertWidget(index, holder)
+        if placeholder is not None:
+            self.stack.removeWidget(placeholder)
+            placeholder.deleteLater()
+        self._built_pages.add(index)
+
+    def _load_data_snapshot(self) -> None:
+        """数据页的统计/备份状态等只读查询延迟到第一次打开数据页。"""
+        if not self._stats_loaded and self._stats_provider is not None:
+            self._stats_loaded = True
+            try:
+                self._stats = dict(self._stats_provider() or {})
+            except Exception:
+                self._stats = {}
+        if not self._backup_status_loaded and self._backup_status_provider is not None:
+            self._backup_status_loaded = True
+            try:
+                self._backup_status = str(self._backup_status_provider() or "")
+            except Exception:
+                pass
+
+    def refresh_theme(self) -> None:
+        """原地重刷样式：保留已填写的设置、焦点、页签与滚动位置，不查询数据。"""
+        if self.stack is not None:
+            self._apply_dialog_sheet()
+            # 切换页签时其余 built 页不一定在 isVisible 范围内；全都重刷，
+            # 才能保证回来时内置 QSS 和自绘控件都已经是新配色。
+            self._repolish_pages()
+            self.tab_bar.refresh_theme()
+            self.update()
+
+    def _repolish_pages(self) -> None:
+        for page in self._theme_builders:
+            for widget in [page, *page.findChildren(QWidget)]:
+                style = widget.style()
+                style.unpolish(widget)
+                style.polish(widget)
+                widget.update()
+            page.updateGeometry()
+        self._style_side_labels()
 
     def _style_side_labels(self) -> None:
         """面板里几处常驻说明（统计行、恢复提示、尺寸读数）跟着主题重上色。"""
@@ -1304,6 +1356,8 @@ class AppSettingsDialog(_DialogBase):
     # ---------- 标签切换 ----------
 
     def _on_tab_changed(self, index: int) -> None:
+        # 懒加载：页面在这一刻才真正创建，之后切换只是换 stack 页
+        self._ensure_page(index)
         self.stack.setCurrentIndex(index)
 
     def _emit_live(self, values: dict) -> None:
@@ -1522,64 +1576,159 @@ class AppSettingsDialog(_DialogBase):
         self.reset_requested = True
         self.reject()
 
-    def result(self) -> dict:
-        theme = self.theme_picker.current()
+    def _result_from_ui(self) -> dict:
+        """未构建页面的返回值：沿用打开时读到的 ui，按控件的规则归一化。
+
+        只是把未触碰过的页面值原样带回去；只要用户点开过某页，result() 就会用
+        该页控件的当前值覆盖这里的值，所以不会发生"没打开就不保存"。
+        """
+        ui = self._ui
+        skins = self._skins_from(ui)
+        idle_fps = int(ui.get("idle_fps", 8))
+        if idle_fps not in (8, 12, 24):
+            idle_fps = 8
+        ball_scale = round(
+            int(round(float(ui.get("ball_scale", DEFAULT_SCALE)) * 100)) / 100.0, 2
+        )
+        current_kb = clamp_image_max_kb(ui.get("clip_image_max_kb", DEFAULT_IMAGE_MAX_KB))
+        choice_kb = current_kb if current_kb in IMAGE_MAX_CHOICES_KB else DEFAULT_IMAGE_MAX_KB
+        interval = int(ui.get("weather_interval", 30) or 30)
+        if interval not in (15, 30, 60):
+            interval = 30
+        animation = str(ui.get("sprite_animation", "normal"))
+        if animation not in ("calm", "normal", "lively"):
+            animation = "normal"
         return {
-            "name": self.name_edit.text().strip() or "黄拉丁工具箱",
-            "subtitle": self.subtitle_edit.text().strip() or "TOOLS & RESEARCH",
-            "light_theme": theme["light_theme"],
-            "dark_theme": theme["dark_theme"],
-            "theme_mode": theme["theme_mode"],
-            "dark": theme["dark"],
-            "water_enabled": self.water_switch.isChecked(),
-            "font_size": ("compact", "normal", "large")[self.font_segment.current()],
-            "tool_view": "list" if self.tool_view_segment.current() == 1 else "grid",
-            "card_size": ("small", "medium", "large")[self.card_size_segment.current()],
-            "logo": "retro" if self.logo_segment.current() == 1 else "default",
-            "show_tips": self.tips_switch.isChecked(),
-            "hide_after_launch": self.hide_switch.isChecked(),
-            "close_to_tray": self.tray_switch.isChecked(),
-            "floating_ball": self.ball_switch.isChecked(),
-            "start_view": ("window", "ball", "tray")[self.start_view_segment.current()],
-            "start_delay": int(self.start_delay_slider.value()),
-            "watch_agents": self.watch_switch.isChecked(),
-            "ball_always_on_top": self.on_top_switch.isChecked(),
-            "ball_idle_dim": self.idle_dim_switch.isChecked(),
-            "ball_click_action": "weather" if self.ball_click_segment.current() == 1 else "toolbox",
-            "ball_screen": "primary" if self.ball_screen_segment.current() == 1 else "last",
-            "weather_interval": (15, 30, 60)[self.weather_interval_segment.current()],
-            "ball_style": "crt" if self.ball_style_segment.current() == 0 else "orb",
-            "mini_mode": "sprite" if self.mini_mode_segment.current() == 1 else "agent",
-            "daily_goal": DAILY_GOAL_OPTIONS[self.daily_goal_segment.current()],
-            "sprite_name": self.sprite_name_edit.text().strip() or "小精灵",
-            "sprite_quiet": self.sprite_quiet_switch.isChecked(),
-            "sprite_animation": ("calm", "normal", "lively")[
-                self.sprite_animation_segment.current()
-            ],
-            "shell_style": self.shell_picker.current(),
-            "robot_skins": dict(self._skins),
-            "robot_skin": self._skins["workbuddy"],
-            "ball_scale": round(self.ball_scale_slider.value() / 100.0, 2),
-            "snap_to_edge": self.snap_switch.isChecked(),
-            "danmaku": self.danmaku_switch.isChecked(),
-            "idle_fps": (8, 12, 24)[self.idle_fps_segment.current()],
-            "battery_saver": self.battery_saver_switch.isChecked(),
-            "agent_sound": self.sound_switch.isChecked(),
-            "sound_done": self.chime_switch.isChecked(),
-            "sound_nudge": self.nudge_switch.isChecked(),
-            "sound_tap": self.tap_switch.isChecked(),
-            "sound_night": self.night_switch.isChecked(),
-            "sound_volume": "soft" if self.sound_volume_segment.current() == 0 else "normal",
-            "workbuddy_dir": self._path_edits.get("workbuddy_dir").text().strip() if self._path_edits.get("workbuddy_dir") else "",
-            "harness_dir": self._path_edits.get("harness_dir").text().strip() if self._path_edits.get("harness_dir") else "",
-            "clip_enabled": self.clip_switch.isChecked(),
-            "clip_hotkey": self.clip_hotkey_edit.text().strip() or "alt+`",
-            "clip_max_items": int(self.clip_max_slider.value()),
-            "clip_exclude_apps": self.clip_exclude_edit.text().strip(),
-            "clip_clear_on_exit": self.clip_clear_switch.isChecked(),
-            "clip_images": self.clip_images_switch.isChecked(),
-            "clip_image_max_kb": int(IMAGE_MAX_CHOICES_KB[self.clip_image_segment.current()]),
+            "name": str(self._app_name).strip() or "黄拉丁工具箱",
+            "subtitle": str(self._subtitle).strip() or "TOOLS & RESEARCH",
+            "weather_interval": interval,
+            "watch_agents": bool(ui.get("watch_agents", True)),
+            "ball_always_on_top": bool(ui.get("ball_always_on_top", True)),
+            "ball_idle_dim": bool(ui.get("ball_idle_dim", False)),
+            "ball_click_action": "weather" if ui.get("ball_click_action") == "weather" else "toolbox",
+            "ball_screen": "primary" if ui.get("ball_screen") == "primary" else "last",
+            "ball_style": "crt" if ui.get("ball_style", "crt") == "crt" else "orb",
+            "mini_mode": "sprite" if ui.get("mini_mode") == "sprite" else "agent",
+            "daily_goal": int(daily_goal_value(ui.get("daily_goal", DEFAULT_DAILY_GOAL))),
+            "sprite_name": str(ui.get("sprite_name", "小精灵")).strip() or "小精灵",
+            "sprite_quiet": bool(ui.get("sprite_quiet", False)),
+            "sprite_animation": animation,
+            "shell_style": art.shell_style(ui.get("shell_style", art.DEFAULT_SHELL)),
+            "robot_skins": dict(skins),
+            "robot_skin": skins["workbuddy"],
+            "ball_scale": ball_scale,
+            "snap_to_edge": bool(ui.get("snap_to_edge", True)),
+            "danmaku": bool(ui.get("danmaku", True)),
+            "idle_fps": idle_fps,
+            "battery_saver": bool(ui.get("battery_saver", True)),
+            "agent_sound": bool(ui.get("agent_sound", True)),
+            "sound_done": bool(ui.get("sound_done", True)),
+            "sound_nudge": bool(ui.get("sound_nudge", True)),
+            "sound_tap": bool(ui.get("sound_tap", False)),
+            "sound_night": bool(ui.get("sound_night", True)),
+            "sound_volume": "soft" if ui.get("sound_volume", "normal") == "soft" else "normal",
+            "workbuddy_dir": str(ui.get("workbuddy_dir") or "").strip(),
+            "harness_dir": str(ui.get("harness_dir") or "").strip(),
+            "clip_enabled": bool(ui.get("clip_enabled", True)),
+            "clip_hotkey": str(ui.get("clip_hotkey", "alt+`")).strip() or "alt+`",
+            "clip_max_items": max(10, min(300, int(ui.get("clip_max_items", 100)))),
+            "clip_exclude_apps": str(ui.get("clip_exclude_apps", DEFAULT_EXCLUDE_TEXT)).strip(),
+            "clip_clear_on_exit": bool(ui.get("clip_clear_on_exit", False)),
+            "clip_images": bool(ui.get("clip_images", False)),
+            "clip_image_max_kb": int(choice_kb),
         }
+
+    def result(self) -> dict:
+        """返回全部 52 个设置值。
+
+        只读取已经构建的页面控件；没有打开过的页面用打开时的 ui 值补齐，
+        因此取消/保存时不会丢掉从未展示过的设置，也不会为了读取它们去构建重型页面。
+        """
+        values = self._result_from_ui()
+        if 0 in self._built_pages:
+            theme = self.theme_picker.current()
+            values.update(
+                {
+                    "light_theme": theme["light_theme"],
+                    "dark_theme": theme["dark_theme"],
+                    "theme_mode": theme["theme_mode"],
+                    "dark": theme["dark"],
+                    "water_enabled": self.water_switch.isChecked(),
+                    "font_size": ("compact", "normal", "large")[self.font_segment.current()],
+                    "tool_view": "list" if self.tool_view_segment.current() == 1 else "grid",
+                    "card_size": ("small", "medium", "large")[self.card_size_segment.current()],
+                    "logo": "retro" if self.logo_segment.current() == 1 else "default",
+                    "show_tips": self.tips_switch.isChecked(),
+                    "hide_after_launch": self.hide_switch.isChecked(),
+                    "close_to_tray": self.tray_switch.isChecked(),
+                    "floating_ball": self.ball_switch.isChecked(),
+                    "start_view": ("window", "ball", "tray")[self.start_view_segment.current()],
+                    "start_delay": int(self.start_delay_slider.value()),
+                }
+            )
+        if 1 in self._built_pages:
+            values.update(
+                {
+                    "watch_agents": self.watch_switch.isChecked(),
+                    "ball_always_on_top": self.on_top_switch.isChecked(),
+                    "ball_idle_dim": self.idle_dim_switch.isChecked(),
+                    "ball_click_action": "weather" if self.ball_click_segment.current() == 1 else "toolbox",
+                    "ball_screen": "primary" if self.ball_screen_segment.current() == 1 else "last",
+                    "ball_style": "crt" if self.ball_style_segment.current() == 0 else "orb",
+                    "mini_mode": "sprite" if self.mini_mode_segment.current() == 1 else "agent",
+                    "daily_goal": DAILY_GOAL_OPTIONS[self.daily_goal_segment.current()],
+                    "sprite_name": self.sprite_name_edit.text().strip() or "小精灵",
+                    "sprite_quiet": self.sprite_quiet_switch.isChecked(),
+                    "sprite_animation": ("calm", "normal", "lively")[
+                        self.sprite_animation_segment.current()
+                    ],
+                    "shell_style": self.shell_picker.current(),
+                    "robot_skins": dict(self._skins),
+                    "robot_skin": self._skins["workbuddy"],
+                    "ball_scale": round(self.ball_scale_slider.value() / 100.0, 2),
+                    "snap_to_edge": self.snap_switch.isChecked(),
+                    "danmaku": self.danmaku_switch.isChecked(),
+                    "idle_fps": (8, 12, 24)[self.idle_fps_segment.current()],
+                    "battery_saver": self.battery_saver_switch.isChecked(),
+                    "agent_sound": self.sound_switch.isChecked(),
+                    "sound_done": self.chime_switch.isChecked(),
+                    "sound_nudge": self.nudge_switch.isChecked(),
+                    "sound_tap": self.tap_switch.isChecked(),
+                    "sound_night": self.night_switch.isChecked(),
+                    "sound_volume": "soft" if self.sound_volume_segment.current() == 0 else "normal",
+                    "workbuddy_dir": (
+                        self._path_edits.get("workbuddy_dir").text().strip()
+                        if self._path_edits.get("workbuddy_dir")
+                        else ""
+                    ),
+                    "harness_dir": (
+                        self._path_edits.get("harness_dir").text().strip()
+                        if self._path_edits.get("harness_dir")
+                        else ""
+                    ),
+                }
+            )
+        if 2 in self._built_pages:
+            values.update(
+                {
+                    "clip_enabled": self.clip_switch.isChecked(),
+                    "clip_hotkey": self.clip_hotkey_edit.text().strip() or "alt+`",
+                    "clip_max_items": int(self.clip_max_slider.value()),
+                    "clip_exclude_apps": self.clip_exclude_edit.text().strip(),
+                    "clip_clear_on_exit": self.clip_clear_switch.isChecked(),
+                    "clip_images": self.clip_images_switch.isChecked(),
+                    "clip_image_max_kb": int(IMAGE_MAX_CHOICES_KB[self.clip_image_segment.current()]),
+                }
+            )
+        if 3 in self._built_pages:
+            values.update(
+                {
+                    "name": self.name_edit.text().strip() or "黄拉丁工具箱",
+                    "subtitle": self.subtitle_edit.text().strip() or "TOOLS & RESEARCH",
+                    "weather_interval": (15, 30, 60)[self.weather_interval_segment.current()],
+                }
+            )
+        return values
 
 
 class BackupImportDialog(_DialogBase):

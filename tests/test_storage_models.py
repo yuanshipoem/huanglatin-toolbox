@@ -117,7 +117,10 @@ def test_tool_favorite_roundtrip_and_reorder_persistence(tmp_path: Path):
     assert [t.id for t in reloaded.category("c1").tools] == ["t3", "t1", "t2"]
     assert reloaded.move_tool_to("t3", "t2", True) is True
     assert [t.id for t in reloaded.category("c1").tools] == ["t1", "t2", "t3"]
-    assert reloaded.move_tool_to("t1", "t4", False) is False
+    # 跨分类拖到另一张卡片：跟到目标卡片前面并同步分类
+    assert reloaded.move_tool_to("t1", "t4", False) is True
+    assert [t.id for t in reloaded.category("c2").tools] == ["t1", "t4"]
+    assert reloaded.find_tool("t1")[0].id == "c2"
     assert reloaded.move_tool_to("t1", "t1", True) is False
 
     assert reloaded.move_category_to("c2", "c1", False) is True

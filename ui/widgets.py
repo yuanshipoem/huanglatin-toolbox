@@ -107,6 +107,17 @@ CATEGORY_MIME = "application/x-huanglatin-category-id"
 TOOL_MIME = "application/x-huanglatin-tool-id"
 
 
+def _mime_text(mime: Optional[QMimeData], fmt: str) -> Optional[str]:
+    """读取内部拖放 MIME 的 UTF-8 文本；不是这种格式或解码失败返回 None。"""
+    if mime is None or not mime.hasFormat(fmt):
+        return None
+    try:
+        value = bytes(mime.data(fmt)).decode("utf-8")
+    except (UnicodeDecodeError, TypeError):
+        return None
+    return value or None
+
+
 # 危险色：路径失效、删除等破坏性状态统一用它
 _DANGER = "#E8605A"
 
@@ -244,6 +255,8 @@ class CategoryButton(_MotionMixin, QFrame):
     clicked = Signal(str)
     contextRequested = Signal(str, QPoint)
     reorderRequested = Signal(str, str, bool)
+    # 工具卡片拖到分类按钮上：工具 id、目标分类 id
+    toolDropRequested = Signal(str, str)
 
     def __init__(
         self,
@@ -260,6 +273,7 @@ class CategoryButton(_MotionMixin, QFrame):
         self._press_pos: Optional[QPoint] = None
         self._drop_hover = False
         self._drop_after = True
+        self._tool_drop_hover = False
         self._setup_motion()
         self.setFixedHeight(42)
         self.setCursor(Qt.PointingHandCursor)
@@ -337,14 +351,13 @@ class CategoryButton(_MotionMixin, QFrame):
     def _drag_source(self, event) -> Optional[str]:
         if not self.custom_mode:
             return None
-        mime = event.mimeData()
-        if not mime.hasFormat(CATEGORY_MIME):
-            return None
-        try:
-            source = bytes(mime.data(CATEGORY_MIME)).decode("utf-8")
-        except (UnicodeDecodeError, TypeError):
-            return None
+        source = _mime_text(event.mimeData(), CATEGORY_MIME)
         return None if source == self.category.id else source
+
+    def _tool_drag_source(self, event) -> Optional[str]:
+        if not self.custom_mode:
+            return None
+        return _mime_text(event.mimeData(), TOOL_MIME)
 
     def _set_drop_hint(self, after: Optional[bool]) -> None:
         if after is None:
@@ -354,34 +367,53 @@ class CategoryButton(_MotionMixin, QFrame):
             self._drop_after = after
         self.update()
 
+    def _set_tool_drop_hint(self, active: bool) -> None:
+        if self._tool_drop_hover != active:
+            self._tool_drop_hover = active
+            self.update()
+
     def dragEnterEvent(self, event) -> None:  # noqa: N802
-        if self._drag_source(event) is not None:
+        if self._drag_source(event) is not None or self._tool_drag_source(event) is not None:
             event.acceptProposedAction()
         else:
             event.ignore()
 
     def dragMoveEvent(self, event) -> None:  # noqa: N802
         if self._drag_source(event) is not None:
+            self._set_tool_drop_hint(False)
             point = event.position().toPoint()
             self._set_drop_hint(point.y() >= self.height() // 2)
             event.acceptProposedAction()
+        elif self._tool_drag_source(event) is not None:
+            # 工具悬在分类上：整行高亮提示「松手放进这个分类」。
+            self._set_drop_hint(None)
+            self._set_tool_drop_hint(True)
+            event.acceptProposedAction()
         else:
             self._set_drop_hint(None)
+            self._set_tool_drop_hint(False)
             event.ignore()
 
     def dragLeaveEvent(self, event) -> None:  # noqa: N802
         self._set_drop_hint(None)
+        self._set_tool_drop_hint(False)
         super().dragLeaveEvent(event)
 
     def dropEvent(self, event) -> None:  # noqa: N802
         source = self._drag_source(event)
+        tool_source = self._tool_drag_source(event)
         after = self._drop_after
         self._set_drop_hint(None)
-        if source is None:
-            event.ignore()
+        self._set_tool_drop_hint(False)
+        if source is not None:
+            self.reorderRequested.emit(source, self.category.id, after)
+            event.acceptProposedAction()
             return
-        self.reorderRequested.emit(source, self.category.id, after)
-        event.acceptProposedAction()
+        if tool_source is not None:
+            self.toolDropRequested.emit(tool_source, self.category.id)
+            event.acceptProposedAction()
+            return
+        event.ignore()
 
     def focusInEvent(self, event) -> None:  # noqa: N802
         self._focused = True
@@ -437,18 +469,30 @@ class CategoryButton(_MotionMixin, QFrame):
         painter.setPen(mix_color(QColor(p.text), QColor(p.accent), sel))
         painter.drawText(43, 27, self.category.name)
 
-        count_text = str(len(self.category.tools))
+        count_text = "移入" if self._tool_drop_hover else str(len(self.category.tools))
         count_font = QFont()
         count_font.setPixelSize(Theme.px(12))
         painter.setFont(count_font)
         metrics = QFontMetrics(count_font)
         count_width = metrics.horizontalAdvance(count_text)
         badge_rect = QRect(self.width() - count_width - 24, 13, count_width + 13, 18)
-        painter.setBrush(mix_color(QColor(p.surface_alt), QColor(p.surface), sel))
-        painter.setPen(Qt.NoPen)
-        painter.drawRoundedRect(badge_rect, 9, 9)
-        painter.setPen(mix_color(QColor(p.text_tertiary), QColor(p.accent), sel))
+        if self._tool_drop_hover:
+            painter.setBrush(QColor(p.accent))
+            painter.setPen(Qt.NoPen)
+            painter.drawRoundedRect(badge_rect, 9, 9)
+            painter.setPen(QColor(p.accent_text))
+        else:
+            painter.setBrush(mix_color(QColor(p.surface_alt), QColor(p.surface), sel))
+            painter.setPen(Qt.NoPen)
+            painter.drawRoundedRect(badge_rect, 9, 9)
+            painter.setPen(mix_color(QColor(p.text_tertiary), QColor(p.accent), sel))
         painter.drawText(badge_rect, Qt.AlignCenter, count_text)
+        if self._tool_drop_hover:
+            wash = QColor(p.accent)
+            wash.setAlpha(26)
+            painter.setBrush(wash)
+            painter.setPen(QPen(QColor(p.accent), 2))
+            painter.drawRoundedRect(rect.adjusted(1, 1, -1, -1), 8, 8)
 
         # 键盘焦点：Tab 过来时能一眼看到落点（QSS 全局关掉了原生 outline）
         if self._focused:
@@ -504,9 +548,10 @@ def _tip_tile(icon: Optional[QIcon], tint: QColor, size: int = 44) -> QPixmap:
 
     # 只有没有真正图标时才画淡色底 + 兜底字形；分类纸面方片和程序图标
     # 本身就自带完整造型，再套一层底板会显得重复、发脏。
-    sample = max(1, int(round(side * 0.56)))
+    # 先取高分辨率图标，按实际比例缩放后再居中；放大采样不会因原图留白偏到卡片左侧。
+    sample = max(4, int(round(side * 0.56)))
     if icon is not None and not icon.isNull():
-        drawn = icon.pixmap(sample, sample)
+        drawn = icon.pixmap(icon.actualSize(QSize(sample, sample)))
     else:
         background = QColor(tint)
         background.setAlpha(30 if not Theme.dark else 46)
@@ -520,10 +565,9 @@ def _tip_tile(icon: Optional[QIcon], tint: QColor, size: int = 44) -> QPixmap:
         pixmap.setDevicePixelRatio(ratio)
         return pixmap
 
-    # 用真实宽高比缩放：接近正方形的图标占 56%，长条 / 矮宽图放大到 68% 才不会显小
+    # 在同一个方框内适配：非正方形图标沿较短轴居中，不硬凑到框的满高满宽。
     gw, gh = drawn.width(), drawn.height()
-    aspect = gw / gh if gh else 1.0
-    box = side * (0.56 if 0.72 <= aspect <= 1.38 else 0.68)
+    box = side * (0.56 if icon is not None and not icon.isNull() else 0.68)
     if gw >= gh:
         draw_w, draw_h = box, box * gh / gw
     else:
@@ -771,7 +815,7 @@ class CardTip(QFrame):
         x, y = anchor.x(), anchor.y()
         if available is not None:
             if x + self.width() > available.right() - 8:
-                x = available.right() - self.width() - 8
+                x = min(anchor.x() - self.width() - 10, available.right() - self.width() - 8)
             y = min(y, available.bottom() - self.height() - 8)
             x = max(x, available.left() + 8)
             y = max(y, available.top() + 8)
@@ -830,7 +874,7 @@ class ToolCard(QFrame):
     editRequested = Signal(str)
     removeRequested = Signal(str)
     revealRequested = Signal(str)
-    moveRequested = Signal(str, int)
+    moveRequested = Signal(str, object)
     relocateRequested = Signal(str)
     favoriteRequested = Signal(str)
     reorderRequested = Signal(str, str, bool)
@@ -848,10 +892,12 @@ class ToolCard(QFrame):
         parent: Optional[QWidget] = None,
         list_mode: bool = False,
         card_size: str = "medium",
+        categories: Optional[list] = None,
     ):
         super().__init__(parent)
         self.tool = tool
         self.category = category
+        self._categories = list(categories) if categories is not None else [category]
         self.custom_mode = custom_mode
         self.list_mode = bool(list_mode)
         self.card_size = card_size if card_size in self.CARD_SCALES else "medium"
@@ -1102,6 +1148,8 @@ class ToolCard(QFrame):
         p = Theme.palette()
         menu = QMenu(self)
         menu.setStyleSheet(menu_style())
+        self._context_menu = menu
+        menu.aboutToHide.connect(lambda: setattr(self, "_context_menu", None))
         fav_text = "取消收藏置顶" if self.tool.favorite else "收藏置顶"
         fav_icon = glyph_icon("star", 15, p.accent if self.tool.favorite else p.text)
 
@@ -1133,6 +1181,24 @@ class ToolCard(QFrame):
         add_favorite()
         if self.custom_mode:
             menu.addSeparator()
+            move_menu = menu.addMenu("移到分类 / 分栏")
+            for category in self._categories:
+                if category.sections:
+                    sub = move_menu.addMenu(category.name)
+                    for section in category.sections:
+                        sub.addAction(
+                            section.name,
+                            lambda cid=category.id, sid=section.id: self.moveRequested.emit(self.tool.id, (cid, sid)),
+                        )
+                    sub.addAction(
+                        "未分栏",
+                        lambda cid=category.id: self.moveRequested.emit(self.tool.id, (cid, "")),
+                    )
+                else:
+                    move_menu.addAction(
+                        category.name,
+                        lambda cid=category.id: self.moveRequested.emit(self.tool.id, (cid, "")),
+                    )
             menu.addAction(glyph_icon("up", 15, p.text), "上移", lambda: self.moveRequested.emit(self.tool.id, -1))
             menu.addAction(glyph_icon("down", 15, p.text), "下移", lambda: self.moveRequested.emit(self.tool.id, 1))
             menu.addAction(glyph_icon("edit", 15, p.text), "编辑…", lambda: self.editRequested.emit(self.tool.id))
@@ -1342,6 +1408,7 @@ class AddToolCard(QFrame):
     """网格末尾的“添加工具”入口。"""
 
     clicked = Signal()
+    toolDropped = Signal(str)
 
     def __init__(
         self,
@@ -1349,14 +1416,18 @@ class AddToolCard(QFrame):
         list_mode: bool = False,
         card_size: str = "medium",
         section_id: str = "",
+        category_id: str = "",
     ):
         super().__init__(parent)
         self.list_mode = bool(list_mode)
         self.card_size = card_size if card_size in ToolCard.CARD_SCALES else "medium"
         self.scale = 1.0 if self.list_mode else ToolCard.CARD_SCALES[self.card_size]
         self.section_id = section_id
+        self.category_id = category_id
         self.hovered = False
         self._focused = False
+        self._drop_hover = False
+        self.setAcceptDrops(bool(category_id))
         if self.list_mode:
             self.setFixedHeight(56)
             self.setMinimumWidth(320)
@@ -1385,6 +1456,44 @@ class AddToolCard(QFrame):
         if event.button() == Qt.LeftButton:
             self.clicked.emit()
 
+    def _drop_source(self, event) -> Optional[str]:
+        if not self.category_id:
+            return None
+        return _mime_text(event.mimeData(), TOOL_MIME)
+
+    def _set_drop_hover(self, active: bool) -> None:
+        if self._drop_hover != active:
+            self._drop_hover = active
+            self.update()
+
+    def dragEnterEvent(self, event) -> None:  # noqa: N802
+        if self._drop_source(event) is not None:
+            self._set_drop_hover(True)
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event) -> None:  # noqa: N802
+        if self._drop_source(event) is not None:
+            self._set_drop_hover(True)
+            event.acceptProposedAction()
+        else:
+            self._set_drop_hover(False)
+            event.ignore()
+
+    def dragLeaveEvent(self, event) -> None:  # noqa: N802
+        self._set_drop_hover(False)
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event) -> None:  # noqa: N802
+        source = self._drop_source(event)
+        self._set_drop_hover(False)
+        if source is None:
+            event.ignore()
+            return
+        self.toolDropped.emit(source)
+        event.acceptProposedAction()
+
     def focusInEvent(self, event) -> None:  # noqa: N802
         self._focused = True
         self.update()
@@ -1409,11 +1518,15 @@ class AddToolCard(QFrame):
         p = Theme.palette()
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
-        active = self.hovered or self._focused
+        active = self.hovered or self._focused or self._drop_hover
         rect = QRect(1, 1, self.width() - 3, self.height() - 3)
         painter.setBrush(QColor(p.surface if active else Qt.transparent))
         painter.setPen(
-            QPen(QColor(p.accent if active else p.border), 2 if self._focused else 1, Qt.DashLine)
+            QPen(
+                QColor(p.accent if active else p.border),
+                2 if (self._focused or self._drop_hover) else 1,
+                Qt.SolidLine if self._drop_hover else Qt.DashLine,
+            )
         )
         painter.drawRoundedRect(rect, 12, 12)
         font = QFont()
@@ -1440,9 +1553,71 @@ class AddToolCard(QFrame):
         painter.drawText(
             QRect(14, 116, width - 28, 20),
             Qt.AlignHCenter | Qt.AlignTop,
-            "拖入程序或文件夹也可以",
+            "松手移到这里" if self._drop_hover else "拖入程序或文件夹也可以",
         )
         painter.restore()
+        painter.end()
+
+
+class SectionDropPanel(QFrame):
+    """可接收工具卡片的分栏容器：把卡片拖到栏内空白处即可移动进来。"""
+
+    toolDropped = Signal(str, str)
+
+    def __init__(self, section_id: str = "", parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.section_id = section_id
+        self._drop_hover = False
+        self.setAcceptDrops(True)
+
+    def _drop_source(self, event) -> Optional[str]:
+        return _mime_text(event.mimeData(), TOOL_MIME)
+
+    def _set_drop_hover(self, active: bool) -> None:
+        if self._drop_hover != active:
+            self._drop_hover = active
+            self.update()
+
+    def dragEnterEvent(self, event) -> None:  # noqa: N802
+        if self._drop_source(event) is not None:
+            self._set_drop_hover(True)
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event) -> None:  # noqa: N802
+        if self._drop_source(event) is not None:
+            self._set_drop_hover(True)
+            event.acceptProposedAction()
+        else:
+            self._set_drop_hover(False)
+            event.ignore()
+
+    def dragLeaveEvent(self, event) -> None:  # noqa: N802
+        self._set_drop_hover(False)
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event) -> None:  # noqa: N802
+        source = self._drop_source(event)
+        self._set_drop_hover(False)
+        if source is None:
+            event.ignore()
+            return
+        self.toolDropped.emit(source, self.section_id)
+        event.acceptProposedAction()
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        if not self._drop_hover:
+            return
+        p = Theme.palette()
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        wash = QColor(p.accent)
+        wash.setAlpha(18)
+        painter.setBrush(wash)
+        painter.setPen(QPen(QColor(p.accent), 2, Qt.DashLine))
+        painter.drawRoundedRect(QRectF(1, 1, self.width() - 2, self.height() - 2), 12, 12)
         painter.end()
 
 
@@ -1452,6 +1627,7 @@ class AddToolCard(QFrame):
 
 
 class FlowLayout(QLayout):
+    """均匀铺满每行的工具卡片；“添加工具”占满剩余位置。"""
     """自动换行的卡片布局。"""
 
     def __init__(
@@ -1519,6 +1695,7 @@ class FlowLayout(QLayout):
         line_height = 0
         margins = self.contentsMargins()
         effective_right = rect.right() - margins.right()
+        rows: List[List[tuple]] = []
         if self._single_column:
             width = max(0, rect.width() - margins.left() - margins.right())
             row_x = rect.x() + margins.left()
@@ -1546,8 +1723,26 @@ class FlowLayout(QLayout):
                 line_height = 0
             if not test_only:
                 item.setGeometry(QRect(QPoint(x, y), item_size))
+                if item.widget() in getattr(self.parentWidget(), "_card_widgets", ()):
+                    if not rows or line_height == 0:
+                        rows.append([])
+                    rows[-1].append((item.widget(), item_size, x))
             x = next_x
             line_height = max(line_height, item_size.height())
+        # Keep a constant minimum gap between cards. Tracking is not part of
+        # each item's size hint, so the ordinary Qt addStretch route would
+        # swallow every spare pixel; give that space to the widgets instead.
+        if not test_only and rows:
+            line_x = rect.x() + margins.left()
+            for row_items in rows:
+                room = max(1, effective_right - line_x + 1)
+                total = sum(item_size.width() for _, item_size, _ in row_items)
+                gap = (room - total) / len(row_items)
+                for widget, item_size, original_x in row_items:
+                    box = widget.geometry()
+                    box.setWidth(item_size.width() + round(gap))
+                    box.moveLeft(round((original_x - rect.x() - margins.left()) * room / max(1, total + self._spacing * (len(row_items) - 1))) + line_x)
+                    widget.setGeometry(box)
         return y + line_height - rect.y() + margins.bottom()
 
 
@@ -3189,7 +3384,16 @@ class _TabBar(QWidget):
             self._buttons.append(button)
         row.addStretch(1)
         self._current = -1
+        self._was_focused = False
         self.set_current(current)
+
+    def refresh_theme(self) -> None:
+        """Repolish in place without refurbishing checked buttons or losing focus."""
+        for button in self._buttons:
+            style = button.style()
+            style.unpolish(button)
+            style.polish(button)
+            button.update()
 
     def current(self) -> int:
         return self._current

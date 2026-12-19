@@ -20,7 +20,7 @@ from .state import StateStore
 from .storage import atomic_write_json, quarantine, read_json_object
 
 # 版本号：关于面板与标题栏读取同一处，避免多处手改不一致
-APP_VERSION = "1.5.2"
+APP_VERSION = "1.5.3"
 
 # 使用记录的容量上限：只留最近的明细，避免 user_tools.json 无限膨胀
 ACTIVITY_LIMIT = 800
@@ -606,21 +606,95 @@ class Catalog:
         return True
 
     def move_tool_to(self, tool_id: str, target_id: str, after: bool = False) -> bool:
-        """拖拽排序：把工具插到同分类目标工具前 / 后。"""
+        """拖拽排序：把工具插到目标工具前 / 后（目标可在另一分类）。"""
         if tool_id == target_id:
             return False
         found = self.find_tool(tool_id)
-        if found is None:
+        target_found = self.find_tool(target_id)
+        if found is None or target_found is None:
             return False
         category, tool = found
-        target = next((item for item in category.tools if item.id == target_id), None)
-        if target is None:
+        target_category, target = target_found
+        category.tools.remove(tool)
+        target_index = target_category.tools.index(target)
+        target_category.tools.insert(target_index + (1 if after else 0), tool)
+        # 跨分类时分类与分栏都要跟着目标走；分栏分类里把工具拖到另一栏
+        # 的卡片上，也顺手归入那一栏。
+        tool.category_id = target_category.id
+        if target_category.sections:
+            tool.section_id = target.section_id
+        elif target_category is not category or category.sections:
+            tool.section_id = ""
+        self.save()
+        return True
+
+    def place_tool(
+        self, tool_id: str, target_category_id: str, section_id: str = "",
+        before_id: Optional[str] = None,
+    ) -> Optional[Tool]:
+        """移动或重排工具；跨分类清空失效分栏，目标为空时保留本分类原分栏。"""
+        found = self.find_tool(tool_id)
+        target = self.category(target_category_id)
+        if found is None or target is None or tool_id == before_id:
+            return None
+        category, tool = found
+        if before_id is not None and self.find_tool(before_id) is None:
+            return None
+        valid = {item.id for item in target.sections}
+        section = section_id if section_id in valid else ""
+        if category is target:
+            if section_id == "" and tool.section_id in valid:
+                section = tool.section_id
+            elif section_id and not valid:
+                return None
+        if category is target and tool.section_id == section and before_id is None:
+            return None
+        category.tools.remove(tool)
+        index = next(
+            (i for i, item in enumerate(target.tools) if item.id == before_id),
+            len(target.tools),
+        )
+        target.tools.insert(index, tool)
+        tool.category_id = target.id
+        tool.section_id = section
+        self.save()
+        return tool
+
+    def move_tool_to_category(
+        self, tool_id: str, target_category_id: str, section_id: str = ""
+    ) -> bool:
+        """把工具放进另一个分类的末尾（拖到左侧分类按钮 / 空分栏上）。"""
+        found = self.find_tool(tool_id)
+        target = self.category(target_category_id)
+        if found is None or target is None:
+            return False
+        category, tool = found
+        if category is target:
+            return False
+        valid_sections = {section.id for section in target.sections}
+        category.tools.remove(tool)
+        tool.category_id = target.id
+        tool.section_id = section_id if section_id in valid_sections else ""
+        target.tools.append(tool)
+        self.save()
+        return True
+
+    def move_tool_to_section(
+        self, tool_id: str, target_category_id: str, section_id: str
+    ) -> bool:
+        """把工具放进指定分类 / 分栏的末尾；同分类同栏时不变。"""
+        found = self.find_tool(tool_id)
+        target = self.category(target_category_id)
+        if found is None or target is None:
+            return False
+        category, tool = found
+        valid_sections = {section.id for section in target.sections}
+        target_section = section_id if section_id in valid_sections else ""
+        if category is target and tool.section_id == target_section:
             return False
         category.tools.remove(tool)
-        target_index = category.tools.index(target)
-        category.tools.insert(target_index + (1 if after else 0), tool)
-        # 分栏分类里把工具拖到另一栏的卡片上，就顺手归入那一栏
-        if category.sections:
-            tool.section_id = target.section_id
+        tool.category_id = target.id
+        tool.section_id = target_section
+        target.tools.append(tool)
         self.save()
         return True
