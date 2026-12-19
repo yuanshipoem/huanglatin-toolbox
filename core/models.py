@@ -20,7 +20,7 @@ from .state import StateStore
 from .storage import atomic_write_json, quarantine, read_json_object
 
 # 版本号：关于面板与标题栏读取同一处，避免多处手改不一致
-APP_VERSION = "1.5.3"
+APP_VERSION = "1.5.4"
 
 # 使用记录的容量上限：只留最近的明细，避免 user_tools.json 无限膨胀
 ACTIVITY_LIMIT = 800
@@ -627,6 +627,32 @@ class Catalog:
             tool.section_id = ""
         self.save()
         return True
+
+    def export_layout(self) -> Dict[str, Any]:
+        """轻量快照：保留现有 JSON 字段，用于一次编辑会话内撤销。"""
+        return {
+            "appName": self.app_name,
+            "subtitle": self.subtitle,
+            "version": self.version,
+            "settings": dict(self.settings),
+            "categories": [cat.to_dict() for cat in self.categories],
+        }
+
+    def restore_layout(self, snapshot: Dict[str, Any]) -> bool:
+        """仅用于本会话撤销到先前状态；不读取外部文件。"""
+        categories = []
+        for raw in snapshot.get("categories", []):
+            if not isinstance(raw, dict):
+                return False
+            categories.append(Category.from_dict(raw))
+        self.app_name = str(snapshot.get("appName", ""))
+        self.subtitle = str(snapshot.get("subtitle", ""))
+        self.version = int(snapshot.get("version", self.version) or self.version)
+        settings = snapshot.get("settings")
+        if isinstance(settings, dict):
+            self.settings = dict(settings)
+        self.categories = categories
+        return self.save()
 
     def place_tool(
         self, tool_id: str, target_category_id: str, section_id: str = "",

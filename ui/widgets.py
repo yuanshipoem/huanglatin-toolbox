@@ -373,6 +373,8 @@ class CategoryButton(_MotionMixin, QFrame):
             self.update()
 
     def dragEnterEvent(self, event) -> None:  # noqa: N802
+        self._drag_has_hint = False
+        self._tool_drag_active = self._tool_drag_source(event) is not None
         if self._drag_source(event) is not None or self._tool_drag_source(event) is not None:
             event.acceptProposedAction()
         else:
@@ -382,12 +384,16 @@ class CategoryButton(_MotionMixin, QFrame):
         if self._drag_source(event) is not None:
             self._set_tool_drop_hint(False)
             point = event.position().toPoint()
+            self._drag_has_hint = True
             self._set_drop_hint(point.y() >= self.height() // 2)
             event.acceptProposedAction()
         elif self._tool_drag_source(event) is not None:
             # 工具悬在分类上：整行高亮提示「松手放进这个分类」。
             self._set_drop_hint(None)
+            self._tool_drag_active = True
             self._set_tool_drop_hint(True)
+            self.setProperty("dropLabel", "将放入这里" if self.category.sections else "松手放入此分类")
+            self.update()
             event.acceptProposedAction()
         else:
             self._set_drop_hint(None)
@@ -395,14 +401,23 @@ class CategoryButton(_MotionMixin, QFrame):
             event.ignore()
 
     def dragLeaveEvent(self, event) -> None:  # noqa: N802
+        self._drag_has_hint = False
+        self._tool_drag_active = False
         self._set_drop_hint(None)
         self._set_tool_drop_hint(False)
+        self.setProperty("dropLabel", "")
+        self.update()
         super().dragLeaveEvent(event)
 
     def dropEvent(self, event) -> None:  # noqa: N802
         source = self._drag_source(event)
         tool_source = self._tool_drag_source(event)
         after = self._drop_after
+        if source is not None and not getattr(self, "_drag_has_hint", False):
+            after = True
+        self._drag_has_hint = False
+        self._tool_drag_active = False
+        self.setProperty("dropLabel", "")
         self._set_drop_hint(None)
         self._set_tool_drop_hint(False)
         if source is not None:
@@ -469,7 +484,31 @@ class CategoryButton(_MotionMixin, QFrame):
         painter.setPen(mix_color(QColor(p.text), QColor(p.accent), sel))
         painter.drawText(43, 27, self.category.name)
 
-        count_text = "移入" if self._tool_drop_hover else str(len(self.category.tools))
+        preview = str(self.property("dragPreview") or "")
+        is_source = preview == "源工具"
+        is_target = preview == "目标分类"
+        if is_source:
+            painter.save()
+            tint = QColor(p.text_secondary)
+            tint.setAlpha(32)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(tint)
+            painter.drawRoundedRect(rect, 8, 8)
+            painter.setPen(QColor(p.text_secondary))
+            badge_text = "原处"
+            painter.restore()
+        elif is_target:
+            wash = QColor(p.accent)
+            wash.setAlpha(28)
+            painter.save()
+            painter.setBrush(wash)
+            painter.setPen(QPen(QColor(p.accent), 2))
+            painter.drawRoundedRect(rect.adjusted(1, 1, -1, -1), 8, 8)
+            painter.restore()
+            badge_text = "目标"
+        else:
+            badge_text = None
+        count_text = "移入" if self._tool_drop_hover else (badge_text or str(len(self.category.tools)))
         count_font = QFont()
         count_font.setPixelSize(Theme.px(12))
         painter.setFont(count_font)
@@ -477,10 +516,14 @@ class CategoryButton(_MotionMixin, QFrame):
         count_width = metrics.horizontalAdvance(count_text)
         badge_rect = QRect(self.width() - count_width - 24, 13, count_width + 13, 18)
         if self._tool_drop_hover:
+            target_text = self.property("dropLabel") or "移入"
+            target_width = metrics.horizontalAdvance(target_text) + 13
+            badge_rect = QRect(self.width() - target_width - 8, 13, target_width, 18)
             painter.setBrush(QColor(p.accent))
             painter.setPen(Qt.NoPen)
             painter.drawRoundedRect(badge_rect, 9, 9)
             painter.setPen(QColor(p.accent_text))
+            count_text = target_text
         else:
             painter.setBrush(mix_color(QColor(p.surface_alt), QColor(p.surface), sel))
             painter.setPen(Qt.NoPen)
@@ -1086,12 +1129,18 @@ class ToolCard(QFrame):
     def _set_drop_hint(self, after: Optional[bool]) -> None:
         if after is None:
             self._drop_hover = False
+            if getattr(self, "_line", None) is not None:
+                self._line.hide()
         else:
             self._drop_hover = True
             self._drop_after = after
+            if getattr(self, "_line", None) is None:
+                self._line = _DropIndicator(self, Theme.palette().accent)
+            self._line.show_side(after)
         self.update()
 
     def dragEnterEvent(self, event) -> None:  # noqa: N802
+        self._last_drag_had_hint = False
         if self._drag_source(event) is not None:
             event.acceptProposedAction()
         else:
@@ -1100,6 +1149,7 @@ class ToolCard(QFrame):
     def dragMoveEvent(self, event) -> None:  # noqa: N802
         if self._drag_source(event) is not None:
             point = event.position().toPoint()
+            self._last_drag_had_hint = True
             self._set_drop_hint(point.x() >= self.width() // 2)
             event.acceptProposedAction()
         else:
@@ -1107,12 +1157,16 @@ class ToolCard(QFrame):
             event.ignore()
 
     def dragLeaveEvent(self, event) -> None:  # noqa: N802
+        # Qt can skip DragLeave when a real drag ends without entering another widget.
+        # No drop may use a hint left over from an earlier drag that passed here.
+        self._last_drag_had_hint = False
         self._set_drop_hint(None)
         super().dragLeaveEvent(event)
 
     def dropEvent(self, event) -> None:  # noqa: N802
         source = self._drag_source(event)
-        after = self._drop_after
+        after = self._drop_after if getattr(self, "_last_drag_had_hint", False) else True
+        self._last_drag_had_hint = False
         self._set_drop_hint(None)
         if source is None:
             event.ignore()
@@ -1213,6 +1267,11 @@ class ToolCard(QFrame):
         if state == "missing":
             return "路径失效", QColor(232, 96, 90, 32), QColor(_DANGER)
         return "待绑定", QColor(p.surface_alt), QColor(p.text_secondary)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        if getattr(self, "_line", None) is not None and self._drop_hover:
+            self._line.show_side(self._drop_after)
 
     def paintEvent(self, event) -> None:
         p = Theme.palette()
@@ -1402,6 +1461,7 @@ class ToolCard(QFrame):
             painter.setPen(QPen(QColor(p.accent), 3))
             y = 6 if not self._drop_after else height - 7
             painter.drawLine(12, y, width - 12, y)
+        painter.end()
 
 
 class AddToolCard(QFrame):
@@ -1465,6 +1525,11 @@ class AddToolCard(QFrame):
         if self._drop_hover != active:
             self._drop_hover = active
             self.update()
+
+    def update_constraints(self, section_name: str) -> None:
+        self._section_name = section_name
+        self.setAccessibleDescription(f"松手放到「{section_name}」末尾；这里只接收工具卡片")
+        self.update()
 
     def dragEnterEvent(self, event) -> None:  # noqa: N802
         if self._drop_source(event) is not None:
@@ -1559,6 +1624,35 @@ class AddToolCard(QFrame):
         painter.end()
 
 
+class _DropIndicator(QWidget):
+    """不抢占拖放命中的卡片落点指示线。before 时沿左缘，after 时沿右缘。"""
+
+    def __init__(self, parent: QWidget, accent: str):
+        super().__init__(parent)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self._accent = QColor(accent)
+        self._after = True
+        self.hide()
+
+    def show_side(self, after: bool) -> None:
+        self._after = after
+        if self.parentWidget() is not None:
+            w = max(4, min(6, self.parentWidget().width()))
+            self.setGeometry(self.parentWidget().width() - w if after else 0, 8, w, max(0, self.parentWidget().height() - 16))
+        self.show()
+        self.raise_()
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.setBrush(self._accent)
+        painter.setPen(Qt.NoPen)
+        painter.drawRoundedRect(QRectF(self.rect()), self.width() / 2, self.width() / 2)
+        painter.end()
+
+
 class SectionDropPanel(QFrame):
     """可接收工具卡片的分栏容器：把卡片拖到栏内空白处即可移动进来。"""
 
@@ -1610,14 +1704,29 @@ class SectionDropPanel(QFrame):
         super().paintEvent(event)
         if not self._drop_hover:
             return
-        p = Theme.palette()
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
-        wash = QColor(p.accent)
-        wash.setAlpha(18)
+        paint = Theme.palette()
+        wash = QColor(paint.accent)
+        wash.setAlpha(24)
         painter.setBrush(wash)
-        painter.setPen(QPen(QColor(p.accent), 2, Qt.DashLine))
+        painter.setPen(QPen(QColor(paint.accent), 2, Qt.DashLine))
         painter.drawRoundedRect(QRectF(1, 1, self.width() - 2, self.height() - 2), 12, 12)
+        if self.width() > 132:
+            text = f"放到「{getattr(self, '_section_name', self.section_id or '未分栏')}」末尾"
+            font = painter.font()
+            font.setPixelSize(max(10, Theme.px(11)))
+            painter.setFont(font)
+            metrics = QFontMetrics(font)
+            box_w = metrics.horizontalAdvance(text) + 16
+            box_h = metrics.height() + 8
+            x = max(10, self.width() - box_w - 12)
+            box = QRectF(x, 5, box_w, box_h)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(paint.accent))
+            painter.drawRoundedRect(box, 7, 7)
+            painter.setPen(QColor(paint.accent_text))
+            painter.drawText(box, Qt.AlignVCenter | Qt.AlignHCenter, text)
         painter.end()
 
 

@@ -35,6 +35,7 @@ from .sprite_rules import (
     INTERACTION_LABELS,
     INTERACTION_MOOD,
     INTERACTION_POINTS,
+    daily_goal_value,
 )
 from .sprite_journal import (
     daily_entry,
@@ -384,6 +385,12 @@ def _default_state(now: Optional[float] = None) -> Dict[str, Any]:
         "focus": None,
         "focus_sessions": [],
         "diary": {"days": {}, "letters": {}, "user_notes": {}, "replies": []},
+        "daily_goal": DEFAULT_DAILY_GOAL,
+        "counters": {},
+        "moments": {},
+        "medal_facts": {},
+        "achievement_baseline": {},
+        "recent_medals": [],
     }
 
 
@@ -432,6 +439,20 @@ def _normalize_today(raw: Any, now: float) -> Dict[str, Any]:
             if stamp > 0:
                 cleaned[str(action)] = stamp
         base["last_interactions"] = cleaned
+    events = raw.get("events")
+    if isinstance(events, dict):
+        base["events"] = {
+            str(k): str(v) for k, v in events.items() if isinstance(v, (str, int)) and str(k) and len(str(k)) <= 24
+        }
+    for key in ("daily_task_rewarded", "daily_task_skipped", "task_done_at"):
+        if key in raw:
+            base[key] = bool(raw.get(key, False))
+    try:
+        goal = daily_goal_value(raw.get("daily_goal", DEFAULT_DAILY_GOAL))
+        if goal:
+            base["daily_goal"] = goal
+    except Exception:
+        pass
     opened = raw.get("opened_docs")
     if isinstance(opened, list):
         docs = []
@@ -475,6 +496,21 @@ def _normalize_state(payload: Dict[str, Any], now: float) -> Dict[str, Any]:
         except (TypeError, ValueError):
             data[key] = 0
     data["today"] = _normalize_today(payload.get("today"), now)
+    # 旧账本没有日目标字段；默认 300 不应影响历史测试。保存用户实际设过的目标，避免次日回退。
+    if "daily_goal" in payload:
+        try:
+            goal = daily_goal_value(payload.get("daily_goal"))
+            if goal:
+                data["daily_goal"] = goal
+                data["today"]["daily_goal"] = goal
+        except Exception:
+            pass
+    for name in ("counters", "moments", "medal_facts", "achievement_baseline"):
+        raw_map = payload.get(name)
+        if isinstance(raw_map, dict):
+            data[name] = dict(raw_map)
+    if isinstance(payload.get("recent_medals"), list):
+        data["recent_medals"] = [item for item in payload["recent_medals"] if isinstance(item, dict)][-30:]
     history = payload.get("history")
     if isinstance(history, list):
         data["history"] = [item for item in history if isinstance(item, dict)][-HISTORY_DAYS:]
@@ -584,11 +620,20 @@ def _roll_day(data: Dict[str, Any], now: float) -> bool:
             "first_word_at": str(today.get("first_word_at") or ""),
             "last_word_at": str(today.get("last_word_at") or ""),
             "daily_task_done": bool(today.get("daily_task_done", False)),
+            "daily_goal": int(today.get("daily_goal", data.get("daily_goal", DEFAULT_DAILY_GOAL)) or DEFAULT_DAILY_GOAL),
+            "events": dict(today.get("events") or {}),
             "written_docs": list(today.get("written_docs") or [])[-50:],
             "opened_docs": list(today.get("opened_docs") or [])[-20:],
         })
         data["history"] = data["history"][-HISTORY_DAYS:]
     data["today"] = _empty_today(key)
+    goal = data.get("daily_goal")
+    try:
+        goal = daily_goal_value(goal)
+        if goal:
+            data["today"]["daily_goal"] = goal
+    except Exception:
+        pass
     return True
 
 
@@ -600,10 +645,22 @@ def _migrate_silently(data: Dict[str, Any], now: float) -> bool:
         stage = stage_for_xp(data["total_xp"])
         data["stage_tick_level"] = int(stage["level"])
         data["stage_tick_quarter"] = _stage_quarter(stage)
-        streak = _streak_for(data, now)
-        for item in _satisfied_achievements(data, streak):
-            data["achievements"].setdefault(str(item["id"]), _iso(now))
+        _seed_legacy_achievements(data, _streak_for(data, now), now)
     return migrated
+
+
+def _seed_legacy_achievements(data: Dict[str, Any], streak: Dict[str, Any], now: float) -> None:
+    """升级前的账本只补四枚旧成就；新花样从今天记录之后才诞生。"""
+    from .sprite_rules import _LEGACY_ACHIEVEMENT_IDS
+    files = data.get("files") or {}
+    best = max((int(row.get("gain_words", 0) or 0) for row in files.values() if isinstance(row, dict)), default=0)
+    values = {
+        "first_word": int(data.get("word_xp", 0) or 0), "thousand_words": int(data.get("word_xp", 0) or 0),
+        "ten_thousand_words": int(data.get("word_xp", 0) or 0), "one_book": best,
+    }
+    for old, new in _LEGACY_ACHIEVEMENT_IDS.items():
+        if values[old] >= (10000 if old == "ten_thousand_words" else 1000 if old in ("thousand_words", "one_book") else 1):
+            data["achievements"].setdefault(new, _iso(now))
 
 
 def _streak_for(data: Dict[str, Any], now: float) -> Dict[str, Any]:
@@ -615,7 +672,8 @@ def _streak_for(data: Dict[str, Any], now: float) -> Dict[str, Any]:
 def _satisfied_achievements(data: Dict[str, Any], streak: Dict[str, Any]) -> List[Dict[str, Any]]:
     from .sprite_rules import satisfied_achievements
 
-    return satisfied_achievements(data, streak)
+    now = time.time()
+    return satisfied_achievements(data, streak, _medal_metrics(data, now, data.get("daily_goal", DEFAULT_DAILY_GOAL)))
 
 
 def _apply_stage_progress(data: Dict[str, Any], previous_total: int, now: float) -> None:
@@ -961,6 +1019,85 @@ def _evaluate_daily_task_locked(data: Dict[str, Any], now: float) -> bool:
     return True
 
 
+_MEDAL_CHECKPOINTS = (10, 50, 100, 200)
+
+
+def _medal_metrics(data: Dict[str, Any], now: float, daily_goal: Any = DEFAULT_DAILY_GOAL) -> Dict[str, Any]:
+    """从已有账本输出勋章所需的小计数；不读文档正文，也不按会话/帧数计枚。"""
+    today = data.get("today") or _empty_today(_day_key(now))
+    history = [row for row in (data.get("history") or []) if isinstance(row, dict)]
+    facts = data.get("medal_facts") or {}
+    totals = {**dict(data.get("achievement_baseline") or {}), **dict(data.get("counters") or {})}
+    counts = {**dict(facts), **dict(data.get("moments") or {})}
+    counts = {str(k): v for k, v in counts.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
+    hours: set[int] = set(facts.get("hours") or [])
+    days: set[str] = set(facts.get("days") or [])
+    first_hours: set[int] = set(facts.get("first_hours") or [])
+    focus_hours: set[int] = set(facts.get("focus_hours") or [])
+    word_hours: set[int] = set(facts.get("word_hours") or [])
+    # 旧账本只在 history 中记录日常写作：从 same-day 目标值和专注会话补回最低限度事实。
+    for row in history:
+        words = int(row.get("words", 0) or 0)
+        day = str(row.get("date") or "")
+        if words > 0:
+            days.add(day)
+            if row.get("first_word_at"):
+                try:
+                    hour = datetime.fromisoformat(str(row.get("first_word_at"))).hour
+                    first_hours.add(hour)
+                    word_hours.add(hour)
+                except (TypeError, ValueError):
+                    pass
+        if int(row.get("focus_minutes", 0) or 0) > 0 and row.get("focus_hour") is not None:
+            try:
+                focus_hours.add(int(row.get("focus_hour")))
+            except (TypeError, ValueError):
+                pass
+    for session in (data.get("focus_sessions") or []):
+        if isinstance(session, dict) and session.get("completed"):
+            try:
+                focus_hours.add(datetime.fromtimestamp(float(session.get("started_at", 0))).hour)
+            except (TypeError, ValueError):
+                pass
+    if int(today.get("word_gain", 0) or 0) > 0:
+        days.add(str(today.get("date") or _day_key(now)))
+        if today.get("first_word_at"):
+            try:
+                hour = datetime.fromisoformat(str(today.get("first_word_at"))).hour
+                first_hours.add(hour)
+                word_hours.add(hour)
+            except (TypeError, ValueError):
+                pass
+    counts["writing_days"] = len(days)
+    counts["writing_hours"] = len(set(hours) | first_hours | word_hours)
+    for hour in first_hours:
+        if 5 <= hour <= 8:
+            counts[f"hour_first:{hour}"] = 1
+    for hour in word_hours:
+        counts[f"hour_words:{hour}"] = 1
+    for hour in focus_hours:
+        if 9 <= hour <= 11:
+            counts[f"hour_focus:{hour}"] = 1
+    if totals:
+        for key, value in totals.items():
+            if key.startswith("direct:"):
+                counts[key[len("direct:"):]] = value
+    goal_now = daily_goal_value(daily_goal)
+    if goal_now:
+        counts["daily_goal"] = goal_now
+    for goal in (200, 300, 500, 1000):
+        count = 0
+        for row in history:
+            if row.get("daily_goal") == goal and int(row.get("words", 0) or 0) >= goal * 0.6 and int(row.get("words", 0) or 0) < goal and not row.get("goal_done"):
+                count += 1
+        if goal == goal_now and today.get("daily_goal") == goal and int(today.get("word_gain", 0) or 0) >= goal * 0.6 and int(today.get("word_gain", 0) or 0) < goal and not today.get("goal_done"):
+            count += 1
+        if count:
+            counts[f"just_short_days:{goal}"] = count
+    return counts
+
+
+
 def _sync_diary_locked(data: Dict[str, Any], now: float) -> bool:
     """把今天的日记和上周来信补齐并落盘到内存状态。"""
     changed = _evaluate_daily_task_locked(data, now)
@@ -1098,6 +1235,26 @@ class SpriteTracker:
             }
             for item in ACHIEVEMENTS
         ]
+        from .sprite_rules import _LEGACY_ACHIEVEMENT_IDS, achievement_progress
+        legacy_entries = {
+            "first_word": "最开始的一粒新字", "thousand_words": "写到第一千字",
+            "ten_thousand_words": "写到第一万字", "one_book": "写完一本书",
+        }
+        for old in _LEGACY_ACHIEVEMENT_IDS:
+            achievement_list.append({"id": old, "title": legacy_entries.get(old, old), "desc": "", "kind": "legacy", "value": 1, "unlocked": True, "at": str(achievements_map.get(old, ""))})
+        done_ids = {item["id"] for item in achievement_list if item["unlocked"]}
+        for old, new in _LEGACY_ACHIEVEMENT_IDS.items():
+            if old in achievements_map and new not in done_ids:
+                for item in achievement_list:
+                    if item["id"] == old:
+                        item.update({"unlocked": True, "at": str(achievements_map[old])})
+        progress_metrics = _medal_metrics(data, now, daily_goal)
+        progress_metrics["today_words"] = int(today.get("word_gain", 0) or 0)
+        progress_metrics["word_xp"] = int(data.get("word_xp", 0) or 0)
+        progress_metrics["single_doc"] = max((int(row.get("gain_words", 0) or 0) for row in (data.get("files") or {}).values() if isinstance(row, dict)), default=0)
+        progress_metrics["docs_500"] = sum(1 for row in (data.get("files") or {}).values() if isinstance(row, dict) and int(row.get("gain_words", 0) or 0) >= 500)
+        for row in achievement_list:
+            row["progress"] = achievement_progress(row, data, progress_metrics, bool(row["unlocked"]))
         unlocked_accessory_ids = unlocked_accessories(bond)
         accessories = [
             {
@@ -1373,18 +1530,18 @@ class SpriteTracker:
 
             streak = _streak_for(data, now)
             for item in _satisfied_achievements(data, streak):
-                aid = str(item["id"])
-                if aid in data["achievements"]:
-                    continue
-                data["achievements"][aid] = _iso(now)
-                _append_event(data, {
-                    "kind": "achievement",
-                    "at": float(now),
-                    "achievement_id": aid,
-                    "title": str(item.get("title") or ""),
-                    "detail": str(item.get("desc") or ""),
-                })
-                _append_memory(data, "achievement", str(item.get("title") or ""), str(item.get("desc") or ""), now)
+                for aid, subitem in [(str(item["id"]), item)]:
+                    if aid in data["achievements"]:
+                        continue
+                    data["achievements"][aid] = _iso(now)
+                    _append_event(data, {
+                        "kind": "achievement",
+                        "at": float(now),
+                        "achievement_id": aid,
+                        "title": str(subitem.get("title") or ""),
+                        "detail": str(subitem.get("desc") or ""),
+                    })
+                    _append_memory(data, "achievement", str(subitem.get("title") or ""), str(subitem.get("desc") or ""), now)
 
             _sync_diary_locked(data, now)
             self._save(data)
@@ -1973,4 +2130,3 @@ def reset_progress_file(path: str | Path) -> None:
     target = Path(path)
     with _file_lock(target):
         atomic_write_json(target, _default_state(time.time()))
-

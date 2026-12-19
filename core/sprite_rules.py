@@ -75,16 +75,61 @@ DEFAULT_MOOD = 60.0
 LOW_MOOD = 35.0
 HIGH_MOOD = 70.0
 
-ACHIEVEMENTS: Tuple[Dict[str, Any], ...] = (
-    {"id": "first_word", "title": "初次落笔", "desc": "写下第一段新文字", "kind": "word_xp", "value": 1},
-    {"id": "thousand_words", "title": "千字小树", "desc": "累计写作 1,000 字", "kind": "word_xp", "value": 1000},
-    {"id": "ten_thousand_words", "title": "万字森林", "desc": "累计写作 10,000 字", "kind": "word_xp", "value": 10000},
-    {"id": "one_book", "title": "一本书的朋友", "desc": "单份文档累计新增 1,000 字", "kind": "single_doc", "value": 1000},
-    {"id": "streak_3", "title": "三日不断", "desc": "连续 3 天写作不少于 50 字", "kind": "streak", "value": 3},
-    {"id": "streak_7", "title": "七日笔耕", "desc": "连续 7 天写作不少于 50 字", "kind": "streak", "value": 7},
-    {"id": "streak_14", "title": "半月成章", "desc": "连续 14 天写作不少于 50 字", "kind": "streak", "value": 14},
-    {"id": "streak_30", "title": "满月长篇", "desc": "连续 30 天写作不少于 50 字", "kind": "streak", "value": 30},
-)
+# 旧版 id 留作账本迁移钥匙；已有记录原样保留，不把历史改成新的获得日期。
+_LEGACY_ACHIEVEMENT_IDS = {
+    "first_word": "first_dot", "thousand_words": "thousand_seed",
+    "ten_thousand_words": "ten_thousand_forest", "one_book": "chapter_companion",
+}
+_RULE_ALIASES = {"word_xp": "first_word", "single_doc": "one_book"}
+_MEDAL_REQUIREMENTS = {
+    "first_dot": ("word_xp", 1, "累计新增 1 字"),
+    "first_page": ("today_words", 1, "今天新增 1 字"),
+    "first_hundred": ("word_xp", 100, "累计新增 100 字"),
+    "first_saved": ("daily_checkpoints", 2, "今天在两次不同的字数驿站各有新字"),
+    "first_finish": ("focus_completed", 1, "完成 1 次完整专注"),
+    "first_inkdrop": ("focus_fruit", 1, "完成专注并收到 1 颗墨果"),
+    "thousand_seed": ("word_xp", 1000, "累计新增 1,000 字"),
+    "ten_thousand_forest": ("word_xp", 10000, "累计新增 10,000 字"),
+    "chapter_companion": ("single_doc", 1000, "单份文档累计新增 1,000 字"),
+    "two_books": ("docs_500", 2, "2 份不同文档各累计新增 500 字"),
+    "gentle_goal": ("just_short_days", 1, "任一已记录日子的新增字达到所选目标的 60%，未达成当天目标"),
+    "returned_ink": ("returned_docs", 1, "第 2 个不同日期继续增写同一份文档"),
+    "dawn_ink": ("hour_first:5-8", 1, "5–8 点写下当天的第一段新字"),
+    "morning_window": ("hour_focus:9-11", 1, "9–11 点完整完成 1 次专注"),
+    "afternoon_page": ("hour_first:12-17", 1, "12–17 点写下当天的第一段新字"),
+    "dusk_drop": ("hour_words:18-21", 1, "18–21 点写下新字"),
+    "night_lamp": ("hour_words:22-23", 1, "22–23 点写下新字"),
+    "last_page": ("hour_words:0-4", 1, "0–4 点写下新字"),
+    "streak_3": ("streak", 3, "连续 3 天每天新增至少 50 字"),
+    "streak_7": ("streak", 7, "连续 7 天每天新增至少 50 字"),
+    "streak_14": ("streak", 14, "连续 14 天每天新增至少 50 字"),
+    "streak_30": ("streak", 30, "连续 30 天每天新增至少 50 字"),
+    "another_hour": ("writing_hours", 2, "2 个不同钟点各有新字记录"),
+    "another_day": ("writing_days", 3, "3 个不同日期各有新字记录"),
+    "first_pet": ("interactions:pet", 1, "摸头 1 次"),
+    "first_handshake": ("interactions:highfive", 1, "击掌 1 次"),
+    "first_errand": ("interactions:eraser", 1, "递橡皮 1 次"),
+    "first_reading": ("interactions:read", 1, "陪读 1 次"),
+    "first_note": ("interactions:note", 1, "给今天的精灵留 1 句话"),
+    "first_reply": ("interactions:reply", 1, "回复 1 封周信"),
+    "first_feed": ("interactions:feed", 1, "喂 1 次墨果"),
+    "first_nap": ("interactions:nap", 1, "哄睡 1 次"),
+    "first_highfive": ("day_handshakes", 2, "同一天隔着冷却完成 2 次击掌"),
+    "ten_games": ("interactions:play", 10, "累计一起玩 10 次"),
+    "ten_rests": ("interactions:nap", 10, "累计哄睡 10 次"),
+    "ten_erasers": ("interactions:eraser", 10, "累计递橡皮 10 次"),
+}
+
+from .sprite_medals import BOOK_BY_ID, MEDALS, MEDAL_BY_ID
+
+ACHIEVEMENTS: Tuple[Dict[str, Any], ...] = tuple({
+    **item,
+    "name": item["title"],
+    "rank": 2 if item["book"] in ("windows", "keepsakes") else 1,
+    "kind": _MEDAL_REQUIREMENTS[item["id"]][0],
+    "value": _MEDAL_REQUIREMENTS[item["id"]][1],
+    "condition": _MEDAL_REQUIREMENTS[item["id"]][2],
+} for item in MEDALS)
 ACHIEVEMENT_BY_ID: Dict[str, Dict[str, Any]] = {item["id"]: item for item in ACHIEVEMENTS}
 
 ACCESSORIES: Tuple[Dict[str, Any], ...] = (
@@ -266,23 +311,122 @@ def goal_progress(today_words: Any, goal: Any) -> Dict[str, Any]:
 def satisfied_achievements(
     data: Dict[str, Any],
     streak: Dict[str, Any],
+    metrics: Dict[str, Any] | None = None,
 ) -> List[Dict[str, Any]]:
-    """返回此刻满足条件的成就定义（不关心是否已经发过）。"""
+    """返回此刻满足条件的勋章（一次性事件看账本有没有记录，累计值看进度）。"""
     files = data.get("files") or {}
     best_doc = 0
+    qualifying_docs = 0
     for entry in files.values():
         if isinstance(entry, dict):
             try:
-                best_doc = max(best_doc, int(entry.get("gain_words", 0) or 0))
+                gain = int(entry.get("gain_words", 0) or 0)
+                best_doc = max(best_doc, gain)
+                qualifying_docs += int(gain >= 500)
             except (TypeError, ValueError):
                 continue
-    values = {
+    counters = data.get("counters") or {}
+    moments = data.get("moments") or {}
+    metrics = metrics or {}
+    values: Dict[str, Any] = {
+        "first_word": int(data.get("word_xp", 0) or 0),
         "word_xp": int(data.get("word_xp", 0) or 0),
+        "today_words": int((data.get("today") or {}).get("word_gain", 0) or 0),
         "single_doc": best_doc,
+        "one_book": best_doc,
+        "docs_500": qualifying_docs,
         "streak": int(streak.get("current", 0) or 0),
+        "focus_completed": sum(1 for row in data.get("focus_sessions") or [] if isinstance(row, dict) and row.get("completed")),
+        "focus_fruit": sum(max(0, int(row.get("fruit_gain", 0) or 0)) for row in data.get("focus_sessions") or [] if isinstance(row, dict)),
     }
+    counters = data.get("counters") or {}
+    moments = data.get("moments") or {}
+    values.update(metrics)
+    values.update(counters)
+    values.update(moments)
+    unlocked = set((data.get("achievements") or {}).keys()) | set(_LEGACY_ACHIEVEMENT_IDS.keys())
+    # 旧勋章 id 会被归一化成新 id；如果旧账本的 timeline 仍保留，则视为同一枚。
+    legacy_to_new = _LEGACY_ACHIEVEMENT_IDS
+    for old, new in legacy_to_new.items():
+        if old in unlocked:
+            unlocked.add(new)
+    def rule_value(kind: str) -> Any:
+        if kind in values:
+            return values[kind]
+        alias = _RULE_ALIASES.get(kind)
+        if alias and alias in values:
+            return values[alias]
+        if ":" in kind:
+            base, _, arg = kind.partition(":")
+            if base in ("hour_first", "hour_words", "hour_focus") and arg:
+                try:
+                    lo, _, hi = arg.partition("-")
+                    low = int(lo); high = int(hi or lo)
+                except ValueError:
+                    return 0
+                return sum(1 for key, got in values.items() if key.startswith(kind + ":") and got)
+        return values.get(kind, 0)
+
+    # 同一天两人完成两次击掌：只数当日的第二次尝试，冷却由 record_interaction 强制。
+    if not metrics.get("day_handshakes") and int((counters.get("interactions:highfive") or 0)) >= 2:
+        values["day_handshakes"] = max(0, int((counters.get("interactions:highfive") or 0)) - 1)
     result = []
     for item in ACHIEVEMENTS:
-        if values.get(str(item["kind"]), 0) >= int(item["value"]):
+        key = str(item["id"])
+        target = int(item["value"])
+        matched = key in unlocked
+        if not matched and ":" in key:
+            # id 不是规则 key；仍以标准化规则为准。
+            pass
+        kind = str(item["kind"])
+        raw = rule_value(kind)
+        if not matched and isinstance(raw, (int, float)) and raw >= target:
+            matched = True
+        if matched:
             result.append(dict(item))
     return result
+
+
+def achievement_progress(
+    item: Dict[str, Any],
+    data: Dict[str, Any],
+    metrics: Dict[str, Any],
+    unlocked: bool,
+) -> Dict[str, Any]:
+    """给卡片一句可以直接行动的话，不把章节、日期这类一次性事件装进假进度条。"""
+    if unlocked:
+        return {"remaining": 0, "text": "已收进这册书页。", "current": 0, "target": 0}
+    key = str(item["id"])
+    kind = str(item.get("kind") or "")
+    target = int(item.get("value") or 0)
+    if ":" in kind:
+        alias = kind
+        current = int(metrics.get(alias, 4 if False else 0) or 0)
+    else:
+        current = int(metrics.get(kind, metrics.get(_RULE_ALIASES.get(kind, kind), 0)) or 0)
+    labels = {
+        "word_xp": ("累计新字", "字"),
+        "today_words": ("今天的第一次落笔", "字"),
+        "single_doc": ("同一份文档里的新字", "字"),
+        "docs_500": ("已攒够 500 字新字的书", "本"),
+        "streak": ("连续写作", "天"),
+        "focus_completed": ("完整的专注", "次"),
+        "interactions:play": ("一起玩", "次"),
+        "interactions:nap": ("被哄睡", "次"),
+        "interactions:eraser": ("递橡皮", "次"),
+        "writing_days": ("已有新字的日期", "天"),
+        "writing_hours": ("已有新字的钟点", "点"),
+    }
+    if kind in labels:
+        name, unit = labels[kind]
+        return {"remaining": max(0, target - current), "text": f"{name} {min(current, target)} / {target} {unit}。", "current": current, "target": target}
+    if kind == "daily_checkpoints":
+        return {"remaining": max(0, target - current), "text": f"今天已到 {min(current, target)} 个字数驿站，到下一个约有新字就多一枚纸角。", "current": current, "target": target}
+    if kind == "just_short_days":
+        goal = daily_goal_value(metrics.get("daily_goal", DEFAULT_DAILY_GOAL))
+        if goal <= 0:
+            return {"remaining": 1, "text": "在设置里选一个每日目标，走着走着就会遇到这一页。", "current": 0, "target": 1}
+        return {"remaining": 1, "text": f"选个目标（{goal} 字）的午后，往它的六成走去；我会替你记路。", "current": 0, "target": 1}
+    if kind == "day_handshakes":
+        return {"remaining": max(0, target - current), "text": f"今天手掌已经碰过 {min(current, target)} 次，再隔几秒打招呼吧。", "current": current, "target": target}
+    return {"remaining": 1, "text": str(item.get("desc") or ""), "current": 0, "target": 1}

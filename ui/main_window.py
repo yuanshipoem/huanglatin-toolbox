@@ -212,6 +212,8 @@ class MainWindow(QWidget):
         self._search_index = 0
         self._custom_mode = False
         self._custom_base_category = ""
+        self._last_move_history: list[dict] = []
+        self._pending_move_snapshot: Optional[dict] = None
         self._unlock_clicks = 0
         self._hardware_scan_started = False
         self._smart_view: Optional[str] = None  # None / "recent" / "frequent"
@@ -567,7 +569,7 @@ class MainWindow(QWidget):
         banner_title_row.addWidget(self.banner_tag)
         banner_title_row.addStretch()
         banner_text_col.addLayout(banner_title_row)
-        self.banner_hint = QLabel("把卡片拖到左侧分类或分栏即可归类；拖到卡片上可调整顺序")
+        self.banner_hint = QLabel("拖动卡片：左右决定前后，分栏空白放到末尾；松手前预览去向。")
         self.banner_hint.setObjectName("customBannerHint")
         hint_font = QFont()
         hint_font.setPixelSize(Theme.px(11))
@@ -616,6 +618,7 @@ class MainWindow(QWidget):
         self.custom_banner.hide()
         # The edit strip scrolls with the category instead of shrinking the workspace.
         self.banner_wrap = QWidget()
+        self.banner_wrap.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         banner_wrap_layout = QVBoxLayout(self.banner_wrap)
         banner_wrap_layout.setContentsMargins(0, 0, 0, 4)
         banner_wrap_layout.addWidget(self.custom_banner)
@@ -716,6 +719,8 @@ class MainWindow(QWidget):
         clear_shortcut.activated.connect(self._clear_search)
         custom_shortcut = QShortcut(QKeySequence("Ctrl+Shift+E"), self)
         custom_shortcut.activated.connect(lambda: self._try_unlock("shortcut"))
+        undo_shortcut = QShortcut(QKeySequence("Ctrl+Z"), self)
+        undo_shortcut.activated.connect(self._undo_move_from_shortcut)
 
     # ------------------------------------------------------------------
     # 自定义模式（隐藏入口）
@@ -2309,6 +2314,8 @@ class MainWindow(QWidget):
             self.category_layout.removeWidget(button)
             button.deleteLater()
         self.category_buttons.clear()
+        self._clear_drop_preview()
+        self._pending_move_snapshot = None
 
         for category in self.catalog.categories:
             button = CategoryButton(category, custom_mode=self._custom_mode)
@@ -2320,6 +2327,7 @@ class MainWindow(QWidget):
             button.toolDropRequested.connect(self._on_tool_drop_on_category)
             self.category_layout.insertWidget(self.category_layout.count() - 1, button)
             self.category_buttons[category.id] = button
+        self._refresh_section_titles()
 
         suffix = " · 自定义" if self._custom_mode else ""
         self.footer_label.setText(
@@ -2331,6 +2339,7 @@ class MainWindow(QWidget):
     def _show_category(self, category_id: str) -> None:
         if not category_id:
             return
+        self._clear_drop_preview()
         # 只有真的换了分类才做入场过渡；同一分类内的重渲染（启动后刷新等）保持安静
         changed = category_id != self.current_category_id or self._smart_view is not None
         self.current_category_id = category_id
@@ -2350,6 +2359,7 @@ class MainWindow(QWidget):
         self._sync_window_title()
         self.header_title.setText(category.name)
         self.header_subtitle.setText(category.description)
+        self._refresh_section_titles()
         self.count_label.setText(f"{len(category.tools)} 个工具")
         self.empty_label.setText("这里还没有工具。把 .exe、快捷方式或文件夹拖进窗口，或按 Ctrl+Shift+E 添加。")
         entries = [(category, tool) for tool in category.tools]
@@ -2466,6 +2476,8 @@ class MainWindow(QWidget):
         self.recent_grid.relayout()
 
     def _on_search(self, text: str) -> None:
+        # 搜索不是分类落点；否则主窗口会接走 Drop，把工具送回原分类。
+        self.setAcceptDrops(not self._custom_mode or not text.strip())
         self.search_action.setVisible(bool(text))
         if not text.strip():
             self._search_results = []
@@ -2475,6 +2487,7 @@ class MainWindow(QWidget):
             return
         self._clear_smart_state()
         self._searching = True
+        self._ensure_custom_drop_targets()
         self._switch_page(self.tools_page)
         self.hardware_nav.set_selected(False)
         self._update_selection_styles()
@@ -2571,6 +2584,7 @@ class MainWindow(QWidget):
     def _update_selection_styles(self) -> None:
         for category_id, button in self.category_buttons.items():
             button.set_selected(not self._searching and category_id == self.current_category_id)
+        self._clear_drop_preview()
 
     def _tool_view(self) -> str:
         return "list" if self._ui_setting("tool_view", "grid") == "list" else "grid"
@@ -2884,6 +2898,7 @@ class MainWindow(QWidget):
             self._render_current_view()
 
     def _on_reorder_category(self, category_id: str, target_id: str, after: bool) -> None:
+        self._clear_drop_preview()
         if self.catalog.move_category_to(category_id, target_id, after):
             self._rebuild_sidebar()
             self._render_current_view()
@@ -2908,6 +2923,51 @@ class MainWindow(QWidget):
             self._rebuild_sidebar()
             self._render_current_view()
             self.toast.show_message("已删除分类", True)
+
+    def _on_add_category(self) -> None:
+        if not self._custom_mode or self.catalog.customization_locked:
+            return
+        self.open_category_dialog(None)
+
+    def _sync_tool_count_label(self) -> None:
+        category = self.catalog.category(self.current_category_id)
+        if category is not None and not self._searching and self._smart_view != "usage":
+            self.count_label.setText(f"{len(category.tools)} 个工具")
+
+    def _refresh_section_titles(self) -> None:
+        for panel in self.findChildren(SectionDropPanel):
+            if not hasattr(panel, "update_constraints"):
+                continue
+            category = self.catalog.category(self.current_category_id)
+            if category is None:
+                return
+            valid = {section.id for section in category.sections}
+            label = next((s.name for s in category.sections if s.id == panel.section_id), "未分栏") if panel.section_id in valid else "未分栏"
+            panel.update_constraints(label)
+
+    def _update_drag_now_hint(self) -> None:
+        self._clear_drop_preview()
+
+    def undo_last_move(self) -> bool:
+        if not self._last_move_history:
+            self.toast.show_message("还没有可撤销的整理操作", False)
+            return False
+        before = self._last_move_history.pop()
+        if not self.catalog.restore_layout(before):
+            self._last_move_history.append(before)
+            self.toast.show_message("撤销没有保存成功，请稍后再试", False)
+            return False
+        category_ids = {cat.id for cat in self.catalog.categories}
+        if self.current_category_id not in category_ids:
+            self.current_category_id = self.catalog.categories[0].id if self.catalog.categories else ""
+        self._rebuild_sidebar()
+        self._render_current_view()
+        self.toast.show_message("已撤销上一步整理", True)
+        return True
+
+    def _undo_move_from_shortcut(self) -> None:
+        if self._custom_mode and QApplication.focusWidget() is not self.search_edit:
+            self.undo_last_move()
 
     # ------------------------------------------------------------------
     # 工具管理
@@ -3033,10 +3093,50 @@ class MainWindow(QWidget):
         if self.catalog.move_tool(tool_id, delta):
             self._render_current_view()
 
+    def _tool_dest_label(self, tool_id: str) -> str:
+        found = self.catalog.find_tool(tool_id)
+        if found is None:
+            return "工具已移动，目标不再可用"
+        category, tool = found
+        tool_section = next((sec for sec in category.sections if sec.id == tool.section_id), None)
+        return f"{category.name} › {tool_section.name if tool_section else '未分栏'}"
+
+    def _finish_after_move(self, tool_id: str) -> bool:
+        snapshot = self._pending_move_snapshot
+        self._pending_move_snapshot = None
+        self._rebuild_sidebar()
+        self._render_current_view()
+        if snapshot is not None:
+            self._last_move_history.append(snapshot)
+            del self._last_move_history[:-20]
+        self.toast.show_message(f"已移到「{self._tool_dest_label(tool_id)}」", True)
+        return True
+
     def _on_reorder_tool(self, tool_id: str, target_id: str, after: bool) -> None:
-        if self.catalog.move_tool_to(tool_id, target_id, after):
+        found = self.catalog.find_tool(tool_id)
+        target_found = self.catalog.find_tool(target_id)
+        if found is None or target_found is None:
             self._render_current_view()
-            self.toast.show_message("工具顺序已更新", True)
+            self.toast.show_message("工具或目标已变化，未移动；列表已刷新", False)
+            return
+        if target_id == tool_id:
+            self._render_current_view()
+            self.toast.show_message("已在原处，无需移动", False)
+            return
+        source, tool = found
+        target_category, target = target_found
+        target_section = next((sec.name for sec in target_category.sections if sec.id == target.section_id), "未分栏")
+        self._set_drag_preview(tool_id, f"松手移到「{target_category.name} · {target_section}」→「{target.name}」{'后' if after else '前'}", state="ready")
+        before = [(cat.id, t.id, t.section_id) for cat in self.catalog.categories for t in favorite_first([(cat, item) for item in cat.tools])]
+        self._pending_move_snapshot = self.catalog.export_layout()
+        self.catalog.move_tool_to(tool_id, target_id, after)
+        after_order = [(cat.id, t.id, t.section_id) for cat in self.catalog.categories for t in favorite_first([(cat, item) for item in cat.tools])]
+        if before == after_order:
+            self._pending_move_snapshot = None
+            self._render_current_view()
+            self.toast.show_message("已在原处，无需移动", False)
+            return
+        self._finish_after_move(tool_id)
 
     def _on_tool_drop_on_category(self, tool_id: str, target_category_id: str) -> None:
         """把卡片拖到左侧分类按钮：跨分类移到目标末尾。"""
@@ -3045,15 +3145,28 @@ class MainWindow(QWidget):
         found = self.catalog.find_tool(tool_id)
         target = self.catalog.category(target_category_id)
         if found is None or target is None:
+            self._clear_drop_preview()
+            self._render_current_view()
+            self.toast.show_message("目标已变化，未移动；列表已刷新", False)
             return
         source, tool = found
+        self._set_drag_preview(tool_id, f"松手移到「{target.name} · 未分栏」末尾", state="ready")
+        for button in self.category_buttons.values():
+            if button.category.id == target.id and source.id != target.id:
+                button.setProperty("dragPreview", "目标分类")
+                button.refresh()
         if source.id == target.id:
-            self.toast.show_message("已经在这个分类里了，拖到某张卡片上可以调整顺序", True)
-            return
-        if self.catalog.move_tool_to_category(tool_id, target_category_id):
-            self._rebuild_sidebar()
+            self._pending_move_snapshot = None
             self._render_current_view()
-            self.toast.show_message(f"已把「{tool.name}」移到「{target.name}」", True)
+            self.toast.show_message("已经在这个分类里了；要换栏，拖到目标分栏或卡片", False)
+            return
+        self._pending_move_snapshot = self.catalog.export_layout()
+        if self.catalog.move_tool_to_category(tool_id, target_category_id):
+            self._finish_after_move(tool_id)
+        else:
+            self._clear_drop_preview()
+            self._render_current_view()
+            self.toast.show_message("目标已变化，未移动；列表已刷新", False)
 
     def _on_tool_drop_on_section(self, tool_id: str, section_id: str, category_id: str = "") -> None:
         """把卡片拖到分栏/未分栏的空白区域或「添加工具」卡：放到该栏末尾。"""
@@ -3061,25 +3174,41 @@ class MainWindow(QWidget):
             return
         category = self.catalog.category(category_id or self.current_category_id)
         if category is None:
+            self._clear_drop_preview()
+            self._render_current_view()
+            self.toast.show_message("分栏已不可用，未移动；列表已刷新", False)
             return
         found = self.catalog.find_tool(tool_id)
         if found is None:
+            self._clear_drop_preview()
+            self._render_current_view()
+            self.toast.show_message("工具已变化，未移动；列表已刷新", False)
             return
         tool = found[1]
         section = next((item for item in category.sections if item.id == section_id), None)
         label = f"{category.name} · {section.name if section is not None else '未分栏'}"
-        if not self.catalog.move_tool_to_section(tool_id, category.id, section_id):
-            self.toast.show_message(f"「{tool.name}」已经在「{label}」里了", True)
+        valid_sections = {sec.id for sec in category.sections}
+        valid_section = section_id if section_id in valid_sections else ""
+        source_section = tool.section_id if found[0] is category and tool.section_id in valid_sections else ""
+        moves_to_end = not (found[0] is category and source_section == valid_section)
+        self._set_drag_preview(tool_id, f"松手放到「{label}」{'末尾' if moves_to_end else '（保持原位置）'}", state="ready")
+        if found[0] is category and (tool.section_id if tool.section_id in valid_sections else "") == (section_id if section_id in valid_sections else ""):
+            self._render_current_view()
+            self.toast.show_message(f"「{tool.name}」已经在「{label}」里了，无需移动", False)
             return
-        self._rebuild_sidebar()
-        self._render_current_view()
-        self.toast.show_message(f"已把「{tool.name}」移到「{label}」", True)
+        self._pending_move_snapshot = self.catalog.export_layout()
+        if not self.catalog.move_tool_to_section(tool_id, category.id, section_id):
+            self._pending_move_snapshot = None
+            self._render_current_view()
+            self.toast.show_message("目标已变化，未移动；列表已刷新", False)
+            return
+        self._finish_after_move(tool_id)
 
     def _ensure_custom_drop_targets(self) -> None:
-        """搜索、常用和最近使用里也能接收卡片，不必先手动切回分类。"""
+        """常用和最近使用里也能接收工具；搜索保持原来的用途。"""
         if not self._custom_mode:
             return
-        for grid in (self.grid, self.frequent_grid, self.recent_grid):
+        for grid in (self.frequent_grid, self.recent_grid):
             if grid.property("customDropTarget"):
                 continue
             grid.setProperty("customDropTarget", True)
@@ -3099,16 +3228,23 @@ class MainWindow(QWidget):
                 return True
             if event.type() == QEvent.Drop:
                 category = self.catalog.category(self.current_category_id)
-                if category is None:
+                found = self.catalog.find_tool(tool_id)
+                if category is None or found is None:
+                    self._clear_drop_preview()
+                    self._render_current_view()
+                    self.toast.show_message("目标或工具已变化，未移动；列表已刷新", False)
                     event.ignore()
                     return True
                 if category.sections:
-                    valid = {section.id for section in category.sections}
-                    found = self.catalog.find_tool(tool_id)
-                    section = found[1].section_id if found is not None and found[0].id == category.id and found[1].section_id in valid else ""
-                    self._on_tool_drop_on_section(tool_id, section, category.id)
+                    # 共享网格没有分栏落点，不把卡片塞进当前栏。
+                    self._clear_drop_preview()
+                    self.banner_hint.setText("这个视图没有分栏落点，未移动；请拖到目标分栏标题或卡片。")
+                    event.ignore()
+                    return True
                 else:
                     self._on_tool_drop_on_add_card(tool_id)
+                    self._clear_drop_preview()
+                    return True
             event.acceptProposedAction()
             return True
         return super().eventFilter(obj, event)
@@ -3119,15 +3255,21 @@ class MainWindow(QWidget):
             return
         category = self.catalog.category(self.current_category_id)
         if category is None or not category.tools:
+            self._clear_drop_preview()
             return
         found = self.catalog.find_tool(tool_id)
         if found is None:
+            self._render_current_view()
+            self.toast.show_message("工具已变化，未移动；列表已刷新", False)
             return
         tool = found[1]
+        self._set_drag_preview(tool_id, f"松手移到「{category.name}」末尾", state="ready")
         if found[0].id == category.id:
             last_id = category.tools[-1].id
             if last_id == tool_id:
-                self.toast.show_message(f"「{tool.name}」已经在末尾了", True)
+                self._render_current_view()
+                self._clear_drop_preview()
+                self.toast.show_message(f"「{tool.name}」已经在末尾了", False)
                 return
             if self.catalog.move_tool_to(tool_id, last_id, True):
                 self._render_current_view()
@@ -3233,6 +3375,30 @@ class MainWindow(QWidget):
             self._render_usage()
         else:
             self._show_category(self.current_category_id)
+        self._clear_drop_preview()
+
+    def _clear_drop_preview(self) -> None:
+        for button in self.category_buttons.values():
+            button.setProperty("dragPreview", "")
+            button.refresh()
+        if getattr(self, "_drag_hint", "") and hasattr(self, "custom_banner"):
+            self.custom_banner.setProperty("dragState", "")
+            self.custom_banner.style().unpolish(self.custom_banner)
+            self.custom_banner.style().polish(self.custom_banner)
+            self._drag_hint = ""
+            self.banner_hint.setText("拖动卡片：左右决定前后，分栏空白放到末尾；松手前预览去向。")
+
+    def _set_drag_preview(self, source: str, message: str, *, state: str = "") -> None:
+        if not self._custom_mode:
+            return
+        for button in self.category_buttons.values():
+            button.setProperty("dragPreview", "源工具" if button.category.id == source else "")
+            button.refresh()
+        self._drag_hint = message
+        self.custom_banner.setProperty("dragState", state)
+        self.custom_banner.style().unpolish(self.custom_banner)
+        self.custom_banner.style().polish(self.custom_banner)
+        self.banner_hint.setText(message)
 
     # ------------------------------------------------------------------
     # 拖拽导入
