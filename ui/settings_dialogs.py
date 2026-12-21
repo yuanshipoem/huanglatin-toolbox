@@ -10,11 +10,13 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
+import threading
+import uuid
 from pathlib import Path
 from typing import Optional, Tuple
 
-from PySide6.QtCore import QIODevice, QSaveFile, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QDesktopServices, QFont
+from PySide6.QtCore import QIODevice, QSaveFile, Qt, QTimer, QUrl, Signal, QEventLoop
+from PySide6.QtGui import QDesktopServices, QFont, QTextCursor
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -29,6 +31,8 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QSlider,
     QStackedWidget,
+    QTextBrowser,
+    QProgressBar,
     QVBoxLayout,
     QWidget,
 )
@@ -48,6 +52,11 @@ from . import agent_art as art
 from .agent_art import DEFAULT_SCALE, DEFAULT_SKIN
 from .theme import Theme, app_icon, glyph_icon, icon_pixmap
 from .update_service import UpdateService
+from .update_download import (
+    InstallerDownload, UpdateCancelled, UpdateFileError, check_expected, expected_size,
+    launch_after_exit, proof_report, safe_download_name, stage_installer, update_expected,
+)
+from core.update import checksum_for_file, normalize_sha256
 from .widgets import (
     SegmentBar,
     ToggleSwitch,
@@ -1824,6 +1833,8 @@ class AboutDialog(_DialogBase):
     """
 
     update_started = Signal()
+    restart_requested = Signal(str)
+    download_changed = Signal(object)
 
     def __init__(
         self,
@@ -1855,6 +1866,18 @@ class AboutDialog(_DialogBase):
         self._download_timer.setSingleShot(True)
         self._download_timer.setInterval(120000)
         self._download_timer.timeout.connect(self._on_download_timeout)
+        self._update_requested = False
+        self._update_result_serial = 0
+        self._installer_digest = ""
+        self._installer_verified = False
+        self._installer_receipt = ""
+        self._installer_task = None
+        self._verified_meta = {}
+        self._download_update_id = ""
+        self._download_result = None
+        self._download_cancel = None
+        self._download_thread = None
+        self._download_loop = None
         self.update_status = QLabel("")
         self.update_button = QPushButton("检查更新")
 
@@ -2018,8 +2041,48 @@ class AboutDialog(_DialogBase):
         close_button.setObjectName("primary")
         close_button.setAccessibleName("关闭关于窗口")
         close_button.setFixedHeight(32)
-        close_button.clicked.connect(self.accept)
+        close_button.clicked.connect(self.reject)
         self.footer.addWidget(close_button)
+
+        # 更新卡片：在版本变更时展开，保留原有「关于」信息，不让下载状态只剩一行提示。
+        self.update_card = QFrame()
+        self.update_card.setObjectName("updateCard")
+        self.update_card.setAttribute(Qt.WA_StyledBackground, True)
+        self.update_card.setStyleSheet(
+            f"QFrame#updateCard {{ background:{p.surface_alt}; border:1px solid {p.border}; border-radius:10px; }}"
+        )
+        update_layout = QVBoxLayout(self.update_card)
+        update_layout.setContentsMargins(14, 11, 14, 11)
+        update_layout.setSpacing(7)
+        self.update_title = QLabel("版本更新")
+        self.update_title.setStyleSheet(f"font-size:{Theme.px(13)}px;font-weight:700;color:{p.text};")
+        update_layout.addWidget(self.update_title)
+        self.update_meta = QLabel("")
+        self.update_meta.setWordWrap(True)
+        self.update_meta.setStyleSheet(f"font-size:{Theme.px(10)}px;color:{p.text_secondary};")
+        update_layout.addWidget(self.update_meta)
+        self.update_notes = QTextBrowser()
+        self.update_notes.setMaximumHeight(112)
+        self.update_notes.setOpenLinks(False)
+        self.update_notes.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.update_notes.setAccessibleName("版本更新说明")
+        self.update_notes.setStyleSheet(f"QTextBrowser {{ border:0; background:transparent; color:{p.text_secondary}; }}")
+        update_layout.addWidget(self.update_notes)
+        self.update_progress = QProgressBar()
+        self.update_progress.setRange(0, 100)
+        self.update_progress.setFormat("%v%")
+        self.update_progress.setFixedHeight(8)
+        self.update_progress.setTextVisible(False)
+        self.update_progress.hide()
+        update_layout.addWidget(self.update_progress)
+        self.update_recheck = QPushButton("重新检查")
+        self.update_recheck.setObjectName("small")
+        self.update_recheck.setToolTip("重新核实版本与下载链接；不会删除已下载的完整文件")
+        self.update_recheck.clicked.connect(self._check_update)
+        update_layout.addWidget(self.update_recheck, 0, Qt.AlignLeft)
+        self.update_card.hide()
+        self.root.addWidget(self.update_card)
+        self.root.addSpacing(8)
 
         cached = initial_update if initial_update is not None else self._update_service.info
         if cached is not None:
@@ -2038,221 +2101,339 @@ class AboutDialog(_DialogBase):
         self.update_status.setAccessibleDescription(tip or text)
 
     def _on_update_clicked(self) -> None:
-        if self._download_reply is not None:
+        if self._download_thread is not None:
             return
-        if self._downloaded_path and Path(self._downloaded_path).exists():
-            self._open_installer(self._downloaded_path)
+        if self._installer_verified and Path(self._downloaded_path).is_file():
+            self.restart_requested.emit(self._installer_task or self._downloaded_path)
             return
         if self._update_info is not None and self._update_info.status == "available":
-            if self._update_installer_url:
+            if self._download_thread is None and self.update_button.text() == "暂停下载":
+                self._pause_update_download()
+                return
+            if self._update_installer_url and self._update_info.can_download_installer():
                 self._start_update_download()
                 return
             if self._update_download_url:
                 QDesktopServices.openUrl(QUrl(self._update_download_url))
                 return
-        self._manual_update_check = True
-        self._check_update()
-
-    def _check_update(self) -> None:
-        if self._update_service.busy:
-            self.update_button.setEnabled(False)
-            self.update_button.setText("检查更新")
-            self._set_update_status("检查中…")
             return
+        self._check_update(recheck=True)
+
+    def _check_update(self, *, recheck: bool = False) -> None:
+        """刷新版本和清单；清掉临时已校验路径，不对旧版本发动新下载。"""
+        if self._download_thread is not None:
+            return
+        self._update_result_serial += 1
+        self._installer_verified = False
+        self._installer_digest = ""
+        self._installer_receipt = ""
+        self._installer_task = None
+        self._downloaded_path = ""
+        self._download_result = None
+        self._download_update_id = ""
+        self._verified_meta = {}
         self._update_installer_url = ""
         self._update_download_url = ""
+        self.update_progress.hide()
         self.update_button.setText("检查更新")
-        self.update_button.setEnabled(False)
         self._set_update_status("检查中…")
+        if self._update_service.busy:
+            self._update_requested = True
+            self.update_button.setEnabled(False)
+            return
+        self._update_requested = False
+        self._manual_update_check = recheck
+        self.update_button.setEnabled(False)
         self._update_service.check()
 
     def _on_update_service_checked(self, info) -> None:
-        auto_download = (
-            self._manual_update_check and info.status == "available" and bool(info.download_url)
-        )
-        self._manual_update_check = False
-        self._apply_update_info(info, auto_download=auto_download)
+        if self._update_requested or self._manual_update_check:
+            self._update_requested = False
+            self._manual_update_check = False
+            self._apply_update_info(info)
+            return
+        # 启动时的静默检查只更新红点，不打断已经打开的面板。
+        if info.status == "available":
+            self._update_info = info
+            self._manual_update_check = False
+            self._set_update_status(f"发现 v{info.latest}", accent=True, tip=info.message)
+
+    def _update_id(self, meta: dict) -> str:
+        return f"{meta.get('latest','')}:{self._update_result_serial}:{uuid.uuid4().hex[:10]}"
+
+    def _change_installer_plan(self) -> None:
+        if self._download_thread is not None or self._download_loop is not None:
+            return
+        meta = update_expected(vars(self._update_info))
+        if self._verified_meta == meta:
+            return
+        self._verified_meta = meta
+        self._installer_verified = False
+        self._installer_task = None
+        self._installer_digest = ""
+        self._installer_receipt = ""
+        self.download_changed.emit(None)
+        self._update_cache_hint()
+
+    def _update_cache_hint(self) -> None:
+        """已有完整且本次会话确认过的文件请「打开安装程序」，否则先下载。"""
+        path = Path(self._downloaded_path) if self._downloaded_path else None
+        if self._installer_verified and path is not None and path.is_file():
+            self.update_button.setText("退出并打开安装程序")
+            self._set_update_status(f"已校验 v{self._update_info.latest}；退出后打开安装", accent=True)
+        else:
+            self.update_button.setText("下载更新")
+            self._set_update_status(f"发现 v{self._update_info.latest} · 由你决定何时下载", accent=True, tip=self._update_info.message)
 
     def _apply_update_info(self, info, auto_download: bool = False) -> None:
+        # auto_download 保留兼容签名，但新流程从不自动下载或安装。
+        self._abort_download()
         self._update_info = info
+        self._update_result_serial += 1
+        self._verified_meta = {}
         self.update_button.setEnabled(True)
+        self.update_recheck.setEnabled(True)
+        self.update_recheck.setText("重新检查")
+        self.update_card.hide()
+        self.update_progress.hide()
+        self._update_installer_url = ""
+        self._update_download_url = info.url
+        self.update_button.setProperty("updateRole", "check")
         if info.status == "available":
-            download_url = getattr(info, "download_url", "") or ""
-            self._update_download_url = info.url
-            self._update_installer_url = download_url
-            self._download_name = getattr(info, "download_name", "") or ""
-            notes = info.notes.strip()
-            tip = f"{info.message}\n{notes}" if notes else info.message
-            if download_url:
-                self.update_button.setText("下载并安装")
-                self.update_button.setToolTip("自动下载安装包，下载完成后打开安装程序")
-                self._set_update_status(f"发现 v{info.latest}", accent=True, tip=tip)
-                if auto_download:
-                    QTimer.singleShot(0, self._start_update_download)
+            download_url = info.download_url or ""
+            if info.can_download_installer():
+                try:
+                    meta = update_expected(vars(info))
+                    check_expected(meta, info.current)
+                    safe_download_name(meta["download_name"], f"HuangLatinToolbox-Setup-{info.latest}.exe")
+                except (UpdateFileError, ValueError) as exc:
+                    # 旧/无效清单不派发请求，仍可回到官方发布页手动操作。
+                    self._update_download_url = info.url or ""
+                    self.update_button.setText("打开发布页")
+                    self._set_update_status("此更新包无法自动校验，请前往发布页", tip=str(exc))
+                    return
+                self._update_installer_url = download_url
+                self._download_name = meta["download_name"]
+                self.update_card.show()
+                self.update_title.setText(f"可用更新 · v{info.latest}")
+                self.update_meta.setText(f"当前 v{info.current}   →   v{meta['latest']}     "
+                                         + (f"{meta['download_size'] / (1024 * 1024):.1f} MB" if meta["download_size"] else "下载时计算大小")
+                                         + ("     · 预发布" if info.channel == "pre-release" else ""))
+                from html import escape
+                notes_lines = "</p><p>".join(escape(line) for line in info.notes.splitlines()) if info.notes else "这个版本没有附带更新说明。"
+                self.update_notes.setHtml(f"<p>{notes_lines}</p>")
+                self.update_recheck.setText("重新检查更新")
+                self.update_button.setToolTip("下载到工具箱的更新目录；校验通过后由你确认退出并打开安装程序")
+                self.update_button.setEnabled(True)
+                self._change_installer_plan()
             else:
+                self.update_card.hide()
                 self.update_button.setText("打开发布页")
                 self.update_button.setToolTip("打开更新清单提供的 HTTPS 发布页")
-                self._set_update_status(f"发现 v{info.latest}", accent=True, tip=tip)
+                self._set_update_status(f"发现 v{info.latest}", accent=True, tip=info.message)
         elif info.status == "latest":
-            self._update_installer_url = ""
-            self._update_download_url = ""
             self.update_button.setText("检查更新")
             self.update_button.setToolTip("只在点击时访问更新清单，不上报使用数据")
             self._set_update_status("已是最新版本", tip=info.message)
         elif info.status == "no-source":
-            self._update_installer_url = ""
-            self._update_download_url = ""
             self.update_button.setText("检查更新")
-            self._set_update_status(
-                "未配置更新源",
-                tip="设置环境变量 HUANGLATIN_UPDATE_URL 后重试",
-            )
+            self._set_update_status("未配置更新源", tip="设置环境变量 HUANGLATIN_UPDATE_URL 后重试")
         else:
-            self._update_installer_url = ""
-            self._update_download_url = ""
             self._finish_update_error(info.message or "检查失败")
 
     def _start_update_download(self) -> None:
-        if self._download_reply is not None:
+        if self._download_thread is not None or self._update_info is None:
             return
         url = self._update_installer_url
-        if not url or not url.lower().startswith("https://"):
-            self._finish_update_error("下载地址无效")
+        if not url:
             return
-        name = self._download_name or "HuangLatinToolbox-Setup.exe"
-        dest_dir = Path(tempfile.gettempdir()) / "HuangLatinToolbox" / "updates"
         try:
-            dest_dir.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            self._finish_update_error(f"无法创建下载目录：{exc}")
+            meta = update_expected(vars(self._update_info))
+            check_expected(meta)
+            dest_dir = self._update_download_dir()
+            engine = InstallerDownload(dest_dir / self._update_id(meta), meta)
+        except (UpdateFileError, OSError, ValueError) as exc:
+            self._finish_update_error(f"无法开始下载：{exc}")
             return
-        dest = dest_dir / name
-        save = QSaveFile(str(dest))
-        if not save.open(QIODevice.OpenModeFlag.WriteOnly):
-            self._finish_update_error("无法写入安装包文件")
-            return
-        self._download_file = save
-        self._download_path = dest
-        self._download_failed = False
+        self._installer_verified = False
+        self._installer_task = None
         self._downloaded_path = ""
-        self._download_timer.start()
         self.update_started.emit()
-        self.update_button.setEnabled(False)
-        self.update_button.setText("下载中…")
-        self._set_update_status("下载安装包…")
+        self._drive_update_download(engine, "download", meta)
+        self._set_update_status("准备下载并核对发布校验文件…")
+        self.update_recheck.setEnabled(False)
+        self.update_button.setEnabled(True)
+        self.update_button.setText("暂停下载")
 
-        request = QNetworkRequest(QUrl(url))
-        request.setAttribute(
-            QNetworkRequest.Attribute.RedirectPolicyAttribute,
-            QNetworkRequest.RedirectPolicy.NoLessSafeRedirectPolicy,
-        )
-        request.setRawHeader(b"User-Agent", f"HuangLatinToolbox/{APP_VERSION}".encode("ascii"))
-        request.setRawHeader(b"Accept", b"application/octet-stream")
-        reply = self._update_manager.get(request)
-        self._download_reply = reply
-        reply.readyRead.connect(self._on_download_ready)
-        reply.downloadProgress.connect(self._on_download_progress)
-        reply.finished.connect(self._on_download_finished)
+    def _update_download_dir(self) -> Path:
+        return Path(tempfile.gettempdir()) / "HuangLatinToolbox" / "updates"
 
-    def _on_download_ready(self) -> None:
-        reply = self._download_reply
-        save = self._download_file
-        if reply is None or save is None:
+    def _drive_update_download(self, engine: InstallerDownload, kind: str, meta: dict) -> None:
+        """专用事件循环等待后台 I/O，导航、取消与打开进度不会阻塞主线程。"""
+        request_id = uuid.uuid4().hex
+        stop = threading.Event()
+        self._download_cancel = stop
+        self._download_update_id = request_id
+        self._download_result = None
+        self._download_thread = None
+        if kind == "verify":
+            self._set_update_status("正在核对已下载安装包的 SHA-256…")
+            self.update_progress.setRange(0, 0)
+
+        def work() -> None:
+            try:
+                if kind == "download":
+                    result = engine.run(lambda got, total: self.download_changed.emit((request_id, "progress", got, total, 0)), stop)
+                else:
+                    from .update_download import validate_installer
+                    result = validate_installer(engine.meta, engine.path, self._verified_digest)
+                    if not engine.accept_existing(result):
+                        raise UpdateFileError("更新安装包没有通过同一版本的确认记录，请重新下载")
+                self._download_result = (request_id, kind, True, result)
+            except UpdateCancelled:
+                self._download_result = (request_id, kind, False, "已暂停，已下载的部分会保留")
+            except (UpdateFileError, OSError, ValueError) as exc:
+                self._download_result = (request_id, kind, False, str(exc))
+            except Exception:
+                self._download_result = (request_id, kind, False, "更新下载时发生意外错误，可稍后重试")
+            finally:
+                self.download_changed.emit((request_id, "done"))
+
+        if kind == "download":
+            from .update_download import validate_installer
+        worker = threading.Thread(target=work, name="update-installer", daemon=True)
+        self._download_thread = worker
+        if self._download_loop is None:
+            self._download_loop = QEventLoop(self)
+            self.download_changed.connect(self._on_update_download_event)
+            self.update_started.connect(self._on_update_download_event)
+        self.update_progress.setValue(0)
+        self.update_progress.show()
+        worker.start()
+        if not stop.is_set():
+            self._download_loop.exec()
+        worker.join(timeout=12)
+        if worker.is_alive():
+            stop.set()
+            self._finish_update_error("下载任务收尾超时，请关闭面板后重试")
+        self._download_thread = None
+
+    def _on_update_download_event(self, payload=None) -> None:
+        if payload is None or getattr(payload, "status", None) == "available":
+            self._abort_download()
             return
-        data = bytes(reply.readAll())
-        if data and save.write(data) != len(data):
-            self._download_failed = True
-
-    def _on_download_progress(self, received: int, total: int) -> None:
-        if self._download_reply is None:
+        request_id, kind = payload[0], payload[1]
+        if request_id != self._download_update_id:
             return
-        if total > 0:
-            percent = max(0, min(100, int(received * 100 / total)))
-            self._set_update_status(f"下载中 {percent}%", tip=f"已下载 {received // 1024} KB")
-        else:
-            self._set_update_status(f"下载中 {received // 1024} KB")
+        if kind == "progress":
+            _, _, got, total, value = payload
+            if total:
+                self.update_progress.setRange(0, 1000)
+                self.update_progress.setValue(int(got * 1000 / total))
+                self._set_update_status(f"下载中 {got / (1024 * 1024):.1f} / {total / (1024 * 1024):.1f} MB")
+            else:
+                self.update_progress.setRange(0, 0)
+                self._set_update_status(f"下载中 {got / (1024 * 1024):.1f} MB")
+        elif kind == "done":
+            if self._download_loop is not None and self._download_loop.isRunning():
+                self._download_loop.quit()
+        elif kind == "paused":
+            self._download_cancel.set()
+            self._set_update_status("正在暂停… 已下载的内容会保留")
+            self.update_button.setEnabled(False)
 
-    def _on_download_timeout(self) -> None:
-        if self._download_reply is None:
-            return
+    def _pause_update_download(self) -> None:
         self._abort_download()
-        self._finish_update_error("下载超时，请重试")
+
+    def _on_update_complete(self, engine: InstallerDownload, path: Path, meta: dict) -> None:
+        self.update_button.setEnabled(True)
+        self.update_button.setText("退出并打开安装程序")
+        self.update_recheck.setEnabled(True)
+        self.update_recheck.setText("重新检查更新")
+        self.update_progress.setRange(0, 100)
+        self.update_progress.setValue(100)
+        self._installer_verified = True
+        self._verified_meta = meta
+        self._downloaded_path = str(path)
+        self._verified_digest = str(engine.meta["download_sha256"])
+        self._installer_task = str(stage_installer(path, self._update_download_dir() / f"HuangLatinToolbox-Update-{meta['latest']}.exe"))
+        self._installer_receipt = str(engine.directory / "verified.json")
+        self._download_result = None
+        report = proof_report(meta, self._verified_digest)
+        Path(self._installer_receipt).write_text(__import__("json").dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        self.update_meta.setText(self.update_meta.text().split("\n")[0] + "\n已确认发布校验值 · 请保存工作后退出工具箱")
+        self._set_update_status(f"v{meta['latest']} 已下载，SHA-256 与发布校验值一致。确认退出后打开安装程序。", accent=True, tip=self._verified_digest)
+
+    def stop_for_update(self) -> None:
+        """主窗口永久退出时调用，避免 QThread 与界面销毁后继续回调。"""
+        self._abort_download()
+        if self._download_loop is not None and self._download_loop.isRunning():
+            self._download_loop.quit()
+        if self._download_thread is not None:
+            self._download_thread.join(timeout=15)
 
     def _abort_download(self) -> None:
+        if self._download_cancel is not None:
+            self._download_cancel.set()
         self._download_timer.stop()
-        reply = self._download_reply
-        self._download_reply = None
-        if reply is not None:
-            reply.abort()
-            reply.deleteLater()
-        save = self._download_file
-        self._download_file = None
-        if save is not None:
-            save.cancelWriting()
+
+    def _on_download_timeout(self) -> None:
+        self._abort_download()
 
     def _on_download_finished(self) -> None:
-        reply = self._download_reply
-        if reply is None:
-            return
-        self._download_reply = None
-        self._download_timer.stop()
-        save = self._download_file
-        self._download_file = None
-        path = self._download_path
-        failed = self._download_failed
-        error = reply.error()
-        error_text = reply.errorString()
-        try:
-            remaining = bytes(reply.readAll())
-            if save is not None and remaining and save.write(remaining) != len(remaining):
-                failed = True
-        finally:
-            reply.deleteLater()
-        if error != QNetworkReply.NetworkError.NoError:
-            if save is not None:
-                save.cancelWriting()
-            self._finish_update_error(f"下载失败：{error_text}")
-            return
-        if failed or save is None or path is None or not save.commit():
-            self._finish_update_error("安装包写入失败，请重试")
-            return
-        self._downloaded_path = str(path)
-        self.update_button.setEnabled(True)
-        self.update_button.setText("打开安装包")
-        self.update_button.setToolTip(f"安装包已下载到 {path}")
-        self._set_update_status("下载完成", tip=f"正在打开安装包：{path}")
-        self._open_installer(self._downloaded_path)
+        pass  # 已由带版本标识的后台任务替换；保留方法以兼容旧调用方。
 
     def _open_installer(self, path: str) -> bool:
+        """仅在刚完成同一版本 SHA-256 验证后调用，永远不改写系统启动策略。"""
         target = Path(path)
-        if not target.exists():
-            self._finish_update_error("安装包不存在，请重试下载")
+        if not self._installer_verified or target != Path(self._installer_task or ""):
             return False
-        opened = False
-        if sys.platform == "win32":
-            try:
-                os.startfile(str(target))  # type: ignore[attr-defined]
-                opened = True
-            except OSError:
-                opened = False
-        if not opened:
-            opened = QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
-        if not opened:
-            self.update_button.setEnabled(True)
-            self.update_button.setText("打开安装包")
-            self._set_update_status("无法自动打开", tip=f"请手动运行：{target}")
-        return opened
+        return self._open_verified_installer()
+
+    def _open_verified_installer(self, *, dry_run: bool = False) -> bool:
+        try:
+            if self._update_info is None or self._update_info.status != "available" or not self._installer_verified:
+                raise UpdateFileError("请先下载并核对这个版本的安装包")
+            meta = update_expected(vars(self._update_info))
+            if meta != self._verified_meta:
+                raise UpdateFileError("版本已变化，请重新检查更新")
+            digest = self._verified_digest
+            actual = __import__("ui.update_download", fromlist=["verify_installer"]).verify_installer(meta, Path(self._installer_task))
+            if actual != digest:
+                raise UpdateFileError("安装程序已被修改，请重新下载")
+            receipt = Path(self._installer_receipt).read_text(encoding="utf-8")
+            if __import__("json").loads(receipt).get("sha256") != digest:
+                raise UpdateFileError("更新确认记录不一致，请重新下载")
+            if dry_run:
+                return True
+            if not launch_after_exit(Path(self._installer_task)):
+                raise UpdateFileError("无法启动安装程序，请手动打开 " + str(self._installer_task))
+            self.restart_requested.emit(self._installer_task)
+            return True
+        except (UpdateFileError, OSError, ValueError) as exc:
+            self._installer_verified = False
+            self._finish_update_error(str(exc))
+            return False
 
     def _finish_update_error(self, message: str) -> None:
         self.update_button.setEnabled(True)
-        if self._update_installer_url and self._update_info and self._update_info.status == "available":
-            self.update_button.setText("重试下载")
+        self.update_recheck.setEnabled(True)
+        self.update_progress.hide()
+        if self._installer_verified:
+            self.update_button.setText("退出并打开安装程序")
+            self._set_update_error_status("无法打开已校验的安装程序", message)
+        elif self._update_installer_url and self._update_info and self._update_info.status == "available":
+            self.update_button.setText("继续下载" if list(self._update_download_dir().glob("*.download")) else "下载更新")
+            self._set_update_error_status("下载未完成", message)
         elif self._update_download_url and self._update_info and self._update_info.status == "available":
             self.update_button.setText("打开发布页")
+            self._set_update_error_status("无法自动更新", message)
         else:
             self.update_button.setText("检查更新")
-        self._set_update_status("下载失败" if self._update_installer_url else "检查失败", tip=message)
-        self.update_button.setToolTip(message)
+            self._set_update_error_status("检查失败", message)
+
+    def _set_update_error_status(self, title: str, message: str) -> None:
+        self._set_update_status(f"{title} · {message}", tip=message)
 
     def done(self, result: int) -> None:  # noqa: N802 - Qt 命名
         self._manual_update_check = False

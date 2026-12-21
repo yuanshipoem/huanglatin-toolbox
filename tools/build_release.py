@@ -275,6 +275,12 @@ def main(argv: list[str] | None = None) -> int:
         print("\n构建完成：")
         for path in outputs + [checksums]:
             print(f"  {path}  ({path.stat().st_size / 1024 / 1024:.1f} MB)")
+        manifest = DIST / "update.json"
+        if not args.skip_installer and manifest.is_file():
+            # 只有调用方（CI）已经写好对应本版本的正式清单时才补入信息。
+            # 本地一次构建不会悄悄修改一份已有、可能是另一个版本的发布清单。
+            from tools.make_update_manifest import manifest_for_installer
+            manifest_for_installer(manifest, installer, checksums)
         return 0
     except ReleaseError as exc:
         print(f"构建失败：{exc}", file=sys.stderr)

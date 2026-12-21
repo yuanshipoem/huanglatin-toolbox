@@ -21,6 +21,7 @@ import re
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 
 ENV_UPDATE_URL = "HUANGLATIN_UPDATE_URL"
@@ -28,6 +29,7 @@ ENV_UPDATE_URL = "HUANGLATIN_UPDATE_URL"
 # 仓库公开后直接读取 GitHub Releases 的最新版本接口（清单格式已兼容）。
 UPDATE_MANIFEST_URL = "https://api.github.com/repos/yuanshipoem/huanglatin-toolbox/releases/latest"
 MAX_MANIFEST_BYTES = 128 * 1024
+MAX_UPDATE_BYTES = 512 * 1024 * 1024
 DEFAULT_TIMEOUT = 6.0
 MAX_NOTES_CHARS = 2000
 
@@ -44,6 +46,23 @@ class UpdateInfo:
     message: str = ""
     download_url: str = ""
     download_name: str = ""
+    download_size: int = 0
+    download_sha256: str = ""
+    download_sha256_url: str = ""
+    published_at: str = ""
+    channel: str = ""
+    checksum_url: str = ""
+
+    def can_download_installer(self, *, verified: bool = False) -> bool:
+        """只有新版本、HTTPS 安装包及匹配文件名才能驱动下载，不误跑发布页直链。"""
+        return (
+            self.status == "available"
+            and (verified or is_newer(self.latest, self.current))
+            and self.download_url.startswith("https://")
+            and self.download_name.lower().endswith(".exe")
+            and not any(c in self.download_name for c in '<>:"/\\|?*')
+            and not self.download_name.endswith((".", " "))
+        )
 
     @property
     def has_installer(self) -> bool:
@@ -129,37 +148,59 @@ def _name_from_url(url: str, fallback: str) -> str:
     return _safe_installer_name(path, fallback)
 
 
-def _installer_asset(payload: Mapping[str, Any]) -> Optional[tuple[str, str]]:
+def normalize_sha256(value: object) -> str:
+    """GitHub asset.digest 或 SHA256SUMS 的十六进制值；没有声明时保持空值。"""
+    raw = str(value or "").strip().lower()
+    if raw.startswith("sha256:"):
+        raw = raw[7:]
+    return raw if re.fullmatch(r"[0-9a-f]{64}", raw) else ""
+
+
+def checksum_for_file(checksums: str, filename: str) -> str:
+    """只接受 SHA256SUMS 中完全同名的普通安装包，不做模糊匹配。"""
+    basename = str(filename or "").strip()
+    if not basename or basename != Path(basename).name:
+        return ""
+    for line in str(checksums or "").splitlines():
+        match = re.fullmatch(r"\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*", line)
+        if match and match.group(2) == basename:
+            return match.group(1).lower()
+    return ""
+
+
+def _installer_asset(payload: Mapping[str, Any]) -> Optional[Mapping[str, Any]]:
     """从 GitHub Release 的 assets 里挑 Windows 安装包直链。"""
     for key in ("assets", "release_assets"):
         assets = payload.get(key)
         if not isinstance(assets, list):
             continue
-        candidates: list[tuple[str, str]] = []
+        candidates: list[Mapping[str, Any]] = []
         for asset in assets:
             if not isinstance(asset, dict):
                 continue
             raw_url = asset.get("browser_download_url") or asset.get("download_url")
             name = str(asset.get("name") or "")
+            if "browser_download_url" not in asset and payload.get("download_name"):
+                name = name or str(payload.get("download_name") or "")
             try:
                 url = _validate_https(str(raw_url or ""), "下载地址")
             except ValueError:
                 continue
             if not name.lower().endswith((".exe", ".msi")):
                 continue
-            candidates.append((name, url))
+            candidates.append({**asset, "name": name, "download_url": url})
         if candidates:
             preferred = [
                 item
                 for item in candidates
-                if "setup" in item[0].lower() or "installer" in item[0].lower()
+                if "setup" in item["name"].lower() or "installer" in item["name"].lower()
             ]
             return (preferred or candidates)[0]
     return None
 
 
-def _installer_link(payload: Mapping[str, Any], page_url: str, latest: str) -> tuple[str, str]:
-    """返回 (安装包直链, 文件名)；没有直链时返回空字符串，界面再回退到发布页。"""
+def _installer_link(payload: Mapping[str, Any], page_url: str, latest: str) -> tuple[str, str, int, str]:
+    """返回直链、文件名、大小及可选 SHA-256；旧清单无需提供后两项。"""
     fallback_name = f"HuangLatinToolbox-Setup-{latest}.exe"
     explicit = payload.get("download_url")
     if explicit is None:
@@ -167,20 +208,22 @@ def _installer_link(payload: Mapping[str, Any], page_url: str, latest: str) -> t
     if explicit:
         url = _validate_https(str(explicit), "下载地址")
         raw_name = payload.get("download_name") or payload.get("installer_name") or ""
-        return url, _safe_installer_name(str(raw_name), _name_from_url(url, fallback_name))
+        return url, _safe_installer_name(str(raw_name), _name_from_url(url, fallback_name)), 0, normalize_sha256(payload.get("sha256"))
 
     asset = _installer_asset(payload)
     if asset is not None:
-        name, url = asset
-        return url, _safe_installer_name(name, _name_from_url(url, fallback_name))
+        name, url = str(asset["name"]), str(asset["download_url"])
+        size = asset.get("size", 0)
+        size = size if isinstance(size, int) and not isinstance(size, bool) and size > 0 else 0
+        return url, _safe_installer_name(name, _name_from_url(url, fallback_name)), size, normalize_sha256(asset.get("digest"))
 
     # 简单清单把 url 直接写成安装包地址；GitHub 响应没有直链时回退到发布页。
     if "tag_name" not in payload and payload.get("assets") is None:
-        return page_url, _name_from_url(page_url, fallback_name)
+        return page_url, _name_from_url(page_url, fallback_name), 0, ""
     path = urllib.parse.urlparse(page_url).path.lower()
     if path.endswith((".exe", ".msi")):
-        return page_url, _name_from_url(page_url, fallback_name)
-    return "", fallback_name
+        return page_url, _name_from_url(page_url, fallback_name), 0, ""
+    return "", fallback_name, 0, ""
 
 
 def parse_manifest(payload: Any, current_version: str) -> UpdateInfo:
@@ -209,8 +252,14 @@ def parse_manifest(payload: Any, current_version: str) -> UpdateInfo:
     if raw_url is None:
         raw_url = payload.get("html_url")
     page_url = _validate_https(str(raw_url or ""), "下载地址")
-    download_url, download_name = _installer_link(payload, page_url, latest)
+    download_url, download_name, download_size, download_sha256 = _installer_link(payload, page_url, latest)
 
+    try:
+        checksum_url = _validate_https(str(payload.get("checksum_url")), "校验文件地址") if download_url and payload.get("checksum_url") else ""
+        if checksum_url and urllib.parse.urlsplit(checksum_url)[:2] != urllib.parse.urlsplit(download_url)[:2]:
+            checksum_url = ""
+    except ValueError:
+        checksum_url = ""
     raw_notes = payload.get("notes")
     if raw_notes is None:
         raw_notes = payload.get("body")
@@ -226,6 +275,12 @@ def parse_manifest(payload: Any, current_version: str) -> UpdateInfo:
             message=f"发现新版本 {latest}",
             download_url=download_url,
             download_name=download_name,
+            download_size=download_size,
+            download_sha256=download_sha256,
+            download_sha256_url=checksum_url if download_url else "",
+            checksum_url=checksum_url if download_url else "",
+            published_at=str(payload.get("published_at") or ""),
+            channel="pre-release" if payload.get("prerelease") else "",
         )
     return UpdateInfo(
         status="latest",
@@ -236,6 +291,7 @@ def parse_manifest(payload: Any, current_version: str) -> UpdateInfo:
         message="已是最新版本",
         download_url=download_url,
         download_name=download_name,
+        download_sha256_url="",
     )
 
 

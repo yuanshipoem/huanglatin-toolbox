@@ -226,6 +226,7 @@ class MainWindow(QWidget):
         self._ball_screen_mode: Optional[str] = None
         self._weather_timer: Optional[QTimer] = None
         self._settings_dialog = None  # 设置面板开着时用它做实时预览
+        self._update_dialog = None
         # 跟随系统配色：Windows 设置里改浅色/深色时即时同步（仅 system 模式生效）
         self._system_scheme = None
         try:
@@ -2233,7 +2234,20 @@ class MainWindow(QWidget):
             initial_update=self._update_info,
         )
         dialog.update_started.connect(self._clear_update_badge)
-        dialog.exec()
+        dialog.restart_requested.connect(self._quit_for_update, Qt.QueuedConnection)
+        self._update_dialog = dialog
+        try:
+            dialog.exec()
+        finally:
+            dialog.stop_for_update()
+            if self._update_dialog is dialog:
+                self._update_dialog = None
+
+    def _quit_for_update(self, installer: str) -> None:
+        """安装器已由其更新面板校验并安排启动；这里只处理用户的正常退出。"""
+        if self._update_dialog is not None:
+            self._update_dialog.stop_for_update()
+        self._quit_app()
 
     def _check_update_background(self) -> None:
         if not self._update_service.busy:

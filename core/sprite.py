@@ -306,6 +306,7 @@ def _normalize_focus_sessions(raw: Any) -> List[Dict[str, Any]]:
             "xp_gain": max(0, int(item.get("xp_gain", 0) or 0)),
             "bond_gain": max(0, int(item.get("bond_gain", 0) or 0)),
             "fruit_gain": max(0, int(item.get("fruit_gain", 0) or 0)),
+            "task_accrual": bool(item.get("task_accrual", False)),
         })
     return sessions[-MAX_FOCUS_SESSIONS:]
 
@@ -551,6 +552,12 @@ def _normalize_state(payload: Dict[str, Any], now: float) -> Dict[str, Any]:
     data["equipped"] = equipped if equipped in ACCESSORY_BY_ID else ""
     data["focus"] = _normalize_focus(payload.get("focus"), now)
     data["focus_sessions"] = _normalize_focus_sessions(payload.get("focus_sessions"))
+    # 旧账本有已结束的专注，却没有每日任务入账标记。升级时保留这些会话，
+    # 但不从升级前的历史追认今天的小任务；新结束的会话显式参与累计。
+    if version >= SPRITE_VERSION:
+        data["daily_task_floor"] = max(0.0, float(payload.get("daily_task_floor", 0) or 0))
+    else:
+        data["daily_task_floor"] = float(now)
     data["diary"] = _normalize_diary(payload.get("diary"))
     return data
 
@@ -959,10 +966,15 @@ def _daily_task_satisfied(data: Dict[str, Any], task_key: str, now: float) -> bo
         return int(today.get("word_gain", 0) or 0) >= 200
     if task_key == "focus_25":
         seconds = 0.0
+        after_upgrade = today.get("daily_task_floor", data.get("daily_task_floor", 0))
         for item in data.get("focus_sessions") or []:
             if not isinstance(item, dict):
                 continue
             if str(item.get("date") or "") != day or not item.get("completed"):
+                continue
+            if item.get("task_accrual") is False or (
+                item.get("ended_at", 0) < after_upgrade and not item.get("task_accrual")
+            ):
                 continue
             seconds += float(item.get("actual_seconds", 0) or 0)
         return seconds >= 25 * 60
@@ -1832,6 +1844,7 @@ class SpriteTracker:
         data["focus_sessions"] = sessions[-MAX_FOCUS_SESSIONS:]
         today = data["today"]
         if completed:
+            session["task_accrual"] = True
             old_total = int(data["total_xp"])
             before_bond = int(data.get("bond", 0) or 0)
             after_bond = max(0, min(500, before_bond + FOCUS_BOND_REWARD))
@@ -1865,6 +1878,7 @@ class SpriteTracker:
             message = f"专注完成！默契 +{applied_bond}，得到 1 颗墨果"
         else:
             message = f"专注提前结束：记录了 {actual_minutes} 分钟"
+        data["focus_sessions"][-1] = session
         _sync_diary_locked(data, now)
         snapshot = self._build_snapshot(data, now)
         return {

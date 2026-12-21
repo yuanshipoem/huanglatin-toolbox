@@ -261,7 +261,7 @@ def test_about_dialog_offers_installer_download(qapp):
             download_name="HuangLatinToolbox-Setup-1.5.0.exe",
         )
     )
-    assert dialog.update_button.text() == "下载并安装"
+    assert dialog.update_button.text() == "下载更新"
     assert dialog._update_installer_url == "https://example.com/HuangLatinToolbox-Setup-1.5.0.exe"
     assert dialog._update_download_url == "https://github.com/a/b/releases/tag/v1.5.0"
     assert "1.5.0" in dialog.update_status.toolTip()
