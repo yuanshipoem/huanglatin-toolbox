@@ -22,8 +22,9 @@ from pathlib import Path
 from typing import Callable, Mapping
 
 from core import models as _core_models
-APP_VERSION = _core_models.APP_VERSION
 from core.update import MAX_UPDATE_BYTES, checksum_for_file, is_newer, normalize_sha256
+
+APP_VERSION = _core_models.APP_VERSION
 
 
 class UpdateFileError(ValueError):
@@ -217,7 +218,7 @@ class InstallerDownload:
         self.directory = directory
         self.meta = update_expected(meta)
         self.directory.mkdir(parents=True, exist_ok=True)
-        self.name = safe_download_name(str(self.meta.get("download_name") or ""), f"HuangLatinToolbox-Setup-{self.meta.get('latest')}.exe")
+        self.name = safe_download_name(str(self.meta.get("download_name") or ""), f"HuangLatinToolbox-Setup-{self.meta.get('latest', '')}.exe")
         self.path = self.directory / self.name
         self.part = self.directory / (self.name + ".download")
         self.verified = self.directory / (self.name + ".ready.json")
