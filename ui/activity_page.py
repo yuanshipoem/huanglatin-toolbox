@@ -102,6 +102,53 @@ def _short_words(count: int) -> str:
 
 
 # ---------------------------------------------------------------------------
+# 紧凑空态
+# ---------------------------------------------------------------------------
+
+
+class InlineEmptyHint(QWidget):
+    """报表卡片没有数据时的单行引导：保留标题，但不再铺开整套空图表。"""
+
+    def __init__(self, glyph: str, title: str, hint: str, parent=None):
+        super().__init__(parent)
+        self.glyph = glyph
+        self.title = title
+        self.hint = hint
+        self.setFixedHeight(64)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.setAccessibleName(f"{title}。{hint}")
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = Theme.palette()
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+
+        body = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(p.surface_alt))
+        painter.drawRoundedRect(body, 10, 10)
+
+        badge = QRectF(16, (self.height() - 28) / 2, 28, 28)
+        painter.setBrush(QColor(p.accent_soft))
+        painter.drawRoundedRect(badge, 8, 8)
+        painter.drawPixmap(
+            QPointF(badge.center().x() - 7.5, badge.center().y() - 7.5),
+            icon_pixmap(glyph_icon(self.glyph, 15, p.accent), 15),
+        )
+
+        text_width = max(80, self.width() - 72)
+        painter.setFont(_font(12, True))
+        painter.setPen(QColor(p.text_secondary))
+        painter.drawText(QRectF(56, 10, text_width, 20), Qt.AlignLeft | Qt.AlignVCenter, self.title)
+
+        painter.setFont(_font(10))
+        painter.setPen(QColor(p.text_tertiary))
+        hint = QFontMetrics(_font(10)).elidedText(self.hint, Qt.ElideRight, text_width)
+        painter.drawText(QRectF(56, 31, text_width, 18), Qt.AlignLeft | Qt.AlignVCenter, hint)
+        painter.end()
+
+
+# ---------------------------------------------------------------------------
 # 总量卡片
 # ---------------------------------------------------------------------------
 
@@ -721,6 +768,12 @@ class ActivityPage(QWidget):
             labels=("本期新增", "写作时长", "Word 文档")
         )
         layout.addWidget(self.word_metrics)
+        self.word_empty_hint = InlineEmptyHint(
+            "edit",
+            "还没有 Word 写作记录",
+            "导入 .docx / .odt / .txt / .md 文档并开始写作后，这里会汇总新增字数与写作时长",
+        )
+        layout.addWidget(self.word_empty_hint)
 
         self.word_bars_label = QLabel("近 14 天每日新增字数")
         self.word_bars_label.setObjectName("cardMeta")
@@ -769,9 +822,19 @@ class ActivityPage(QWidget):
 
         self.agent_metrics = AgentMetricStrip()
         layout.addWidget(self.agent_metrics)
+        self.agent_empty_hint = InlineEmptyHint(
+            "clock",
+            "还没有 Agent 活动记录",
+            "开启会话监视后，这里会汇总会话、完成次数与忙碌时长",
+        )
+        layout.addWidget(self.agent_empty_hint)
 
         self.agent_bars = DayBars()
         self.agent_bars.setMinimumHeight(118)
+        self.agent_bars.set_empty_text(
+            "近段时间还没有忙碌记录",
+            "会话出现可计时的忙碌时段后，这里会显示每日分布",
+        )
         layout.addWidget(self.agent_bars)
 
         self.agent_providers = ProviderChips()
@@ -873,15 +936,25 @@ class ActivityPage(QWidget):
         stage_name = str((word.get("stage") or {}).get("stage_name") or "数码蛋")
         self.word_meta.setText(f"今日 +{word['today_words']:,} 字 · 小精灵 {stage_name}")
         top_docs = word.get("top") or []
+        word_daily = word.get("daily") or []
+        word_is_empty = (
+            not top_docs
+            and int(word.get("documents") or 0) == 0
+            and not any(int(count or 0) > 0 for _day, count in word_daily)
+        )
+        self.word_empty_hint.setVisible(word_is_empty)
+        self.word_metrics.setVisible(not word_is_empty)
+        self.word_bars_label.setVisible(not word_is_empty)
+        self.word_bars.setVisible(not word_is_empty)
         for index, row in enumerate(self.word_rows):
-            if index < len(top_docs):
+            if not word_is_empty and index < len(top_docs):
                 name, words, gain = top_docs[index]
                 row.set_data(name, words, gain)
                 row.show()
             else:
                 row.hide()
-        self.word_top_label.setVisible(bool(top_docs))
-        self.word_docs_empty.setVisible(not top_docs)
+        self.word_top_label.setVisible(not word_is_empty and bool(top_docs))
+        self.word_docs_empty.setVisible(not word_is_empty and not top_docs)
 
         # Agent 活动：会话 / 完成 / 忙碌时长 + 逐日分布 + 来源 + 最近动态
         agent = (
@@ -889,6 +962,19 @@ class ActivityPage(QWidget):
             if self.agent_log is not None
             else AgentActivityReport()
         )
+        agent_has_activity = bool(
+            agent.sessions
+            or agent.completed
+            or agent.busy_seconds > 0
+            or agent.providers
+            or agent.recent
+            or any(count > 0 for _day, count in agent.daily)
+        )
+        self.agent_empty_hint.setVisible(not agent_has_activity)
+        self.agent_metrics.setVisible(agent_has_activity)
+        self.agent_bars.setVisible(agent_has_activity)
+        self.agent_providers.setVisible(agent_has_activity and bool(agent.providers))
+        self.agent_recent_host.setVisible(agent_has_activity)
         self.agent_metrics.set_data(
             str(agent.sessions), str(agent.completed), _duration(agent.busy_seconds)
         )
@@ -904,7 +990,10 @@ class ActivityPage(QWidget):
             row = AgentEventRow(ts, title, kind)
             self.agent_recent_layout.addWidget(row)
             self.agent_recent_rows.append(row)
-        self.agent_empty.setVisible(not agent.recent)
+        self.agent_empty.setText(
+            "最近还没有可显示的动态。" if agent_has_activity else "还没有 Agent 活动记录。"
+        )
+        self.agent_empty.setVisible(agent_has_activity and not agent.recent)
 
         # Top 5
         peak = max([count for _n, _c, count, _s in report.top] + [1])

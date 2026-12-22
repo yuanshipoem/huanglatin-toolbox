@@ -33,7 +33,7 @@ from PySide6.QtWidgets import (
 from core.sprite_rules import ACCESSORIES, INTERACTION_LABELS
 
 from . import sprite_art
-from .theme import Theme
+from .theme import CONTROL, RADIUS, TYPE, Theme, app_font, style_control
 
 _INTERACTION_GLYPHS = {
     "pet": "♥",
@@ -65,9 +65,24 @@ def _pixel_path(rect: QRectF, cut: float) -> QPainterPath:
 
 
 def _palette(dark: bool) -> Dict[str, str]:
-    """两套配色都带一点旧掌机卡带的暖黄纸感，而不是冷冰冰的现代卡片。"""
+    """小精灵页复用当前主题的表面、文字和交互色；只保留像素舞台自己的配色。"""
+    p = Theme.palette()
+    shared = {
+        "primary": p.accent, "primary_hover": p.accent_hover,
+        "primary_pressed": p.primary_pressed or p.accent_hover or p.accent,
+        "primary_fg": p.accent_text, "focus": p.focus,
+        "accent": p.accent, "accent_soft": p.accent_soft, "text": p.text,
+        "muted": p.text_secondary, "orange": p.accent, "line": p.border,
+        "button": p.surface_alt, "button_hover": p.surface_hover,
+        "disabled_bg": p.surface_alt, "disabled_line": p.border,
+        "list_bg": p.surface, "list_alt": p.surface_hover, "list_line": p.border,
+        "card": p.surface, "card_alt": p.surface_alt, "tile": p.surface_alt,
+        "bg": p.window, "track": p.surface_alt, "highlight": p.surface,
+        "shadow": p.shadow,
+    }
     if dark:
-        return {
+        result = {
+            **shared,
             "bg": "#211B14",
             "card": "#342B1F",
             "card_alt": "#2B241A",
@@ -105,7 +120,8 @@ def _palette(dark: bool) -> Dict[str, str]:
             "screen_platform_light": "#89A869",
             "shadow": "#000000",
         }
-    return {
+        return {**result, **shared}
+    result = {
         "bg": "#E9D6B0",
         "card": "#FFF9E8",
         "card_alt": "#F1E1BE",
@@ -113,17 +129,22 @@ def _palette(dark: bool) -> Dict[str, str]:
         "list_bg": "#FFFDF4",
         "list_alt": "#FAF0DA",
         "list_line": "#DCCBA6",
-        "line": "#33291D",
-        "text": "#30261A",
-        "muted": "#7E6B52",
-        "accent": "#F1BF4D",
-        "accent_soft": "#F7DD9E",
-        "orange": "#DD5E3B",
-        "orange_hover": "#EA704B",
-        "button": "#F6E7C1",
-        "button_hover": "#FFF3D4",
-        "disabled_bg": "#E3D5B8",
-        "disabled_line": "#B9A884",
+        "line": p.border,
+        "text": p.text,
+        "muted": p.text_secondary,
+        "accent": p.accent,
+        "accent_soft": p.accent_soft,
+        "orange": p.accent,
+        "orange_hover": p.accent_hover,
+        "button": p.surface_alt,
+        "button_hover": p.surface_hover,
+        "disabled_bg": p.surface_alt,
+        "disabled_line": p.border,
+        "primary": p.accent,
+        "primary_hover": p.accent_hover,
+        "primary_pressed": p.accent,
+        "primary_fg": p.accent_text,
+        "focus_contrast": p.accent_text,
         "track": "#D6C39E",
         "highlight": "#FFFFFF",
         "pet": "#F3B5AE",
@@ -143,10 +164,11 @@ def _palette(dark: bool) -> Dict[str, str]:
         "screen_platform_light": "#B5D386",
         "shadow": "#3A2C1B",
     }
+    return {**result, **shared}
 
 
 class PixelFrame(QFrame):
-    """手绘切角卡片：边框、阴影和顶部高光全部自己画，不依赖 QSS 的圆角。"""
+    """主题卡片底板：圆角、细线、轻阴影都复用全局设计变量。"""
 
     def __init__(self, colors: Dict[str, str], tone: str = "card", shadow: bool = True, parent=None):
         super().__init__(parent)
@@ -158,50 +180,31 @@ class PixelFrame(QFrame):
 
     def paintEvent(self, event) -> None:  # noqa: N802 - Qt naming
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing, False)
+        painter.setRenderHint(QPainter.Antialiasing, True)
         width = float(self.width())
         height = float(self.height())
         if self._tone == "tile":
-            body = _pixel_path(QRectF(1.5, 1.5, width - 3.5, height - 3.5), 4.0)
-            shadow_path = None
+            body = QRectF(0.5, 0.5, width - 1.0, height - 1.0)
+            radius = float(RADIUS["inner"])
             fill = self._colors["tile"]
-            border_width = 2.0
         else:
-            body = _pixel_path(QRectF(1.5, 1.5, width - 5.0, height - 5.0), 6.0)
-            shadow_path = _pixel_path(QRectF(4.5, 4.5, width - 5.0, height - 5.0), 6.0)
+            body = QRectF(0.5, 0.5, width - 1.0, height - 3.0)
+            radius = float(RADIUS["card"])
             fill = self._colors["card"]
-            border_width = 3.0
-        if self._shadow and shadow_path is not None:
+        if self._shadow and self._tone != "tile":
             painter.setPen(Qt.NoPen)
             painter.setBrush(QColor(self._colors["shadow"]))
-            painter.setOpacity(0.28)
-            painter.drawPath(shadow_path)
+            painter.setOpacity(0.20 if Theme.dark else 0.09)
+            painter.drawRoundedRect(body.translated(0.0, 2.0), radius, radius)
             painter.setOpacity(1.0)
-        painter.setPen(
-            QPen(
-                QColor(self._colors["line"]),
-                border_width,
-                Qt.SolidLine,
-                Qt.SquareCap,
-                Qt.MiterJoin,
-            )
-        )
+        painter.setPen(QPen(QColor(self._colors["line"]), 1.0))
         painter.setBrush(QColor(fill))
-        painter.drawPath(body)
-        if self._tone != "tile":
-            bounds = body.boundingRect()
-            highlight = QColor(self._colors["highlight"])
-            highlight.setAlpha(95)
-            painter.setPen(QPen(highlight, 1.0))
-            painter.drawLine(
-                QPointF(bounds.left() + 11.0, bounds.top() + 4.5),
-                QPointF(bounds.right() - 11.0, bounds.top() + 4.5),
-            )
+        painter.drawRoundedRect(body, radius, radius)
         painter.end()
 
 
 class PixelBar(QProgressBar):
-    """分段式像素进度条：深色描边、亮色填充、顶部一字高光。"""
+    """主题进度条：圆角轨道和单色填充，数值不靠颜色单独表达。"""
 
     def __init__(
         self,
@@ -221,39 +224,80 @@ class PixelBar(QProgressBar):
 
     def paintEvent(self, event) -> None:  # noqa: N802 - Qt naming
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing, False)
+        painter.setRenderHint(QPainter.Antialiasing, True)
         width = float(self.width())
         height = float(self.height())
-        outer = _pixel_path(QRectF(1.0, 1.0, width - 2.0, height - 2.0), 3.0)
-        painter.setPen(QPen(QColor(self._colors["line"]), 2.0, Qt.SolidLine, Qt.SquareCap, Qt.MiterJoin))
+        radius = max(0.0, height / 2.0 - 0.5)
+        outer = QRectF(0.5, 0.5, width - 1.0, height - 1.0)
+        painter.setPen(QPen(QColor(self._colors["line"]), 1.0))
         painter.setBrush(QColor(self._colors["track"]))
-        painter.drawPath(outer)
-        inner = QRectF(3.5, 3.5, width - 7.0, height - 7.0)
+        painter.drawRoundedRect(outer, radius, radius)
+        inner = outer.adjusted(3.0, 3.0, -3.0, -3.0)
         if inner.width() <= 0 or inner.height() <= 0:
             painter.end()
             return
         painter.save()
-        painter.setClipPath(_pixel_path(inner, 2.0))
+        clip = QPainterPath()
+        clip.addRoundedRect(inner, max(0.0, radius - 2.5), max(0.0, radius - 2.5))
+        painter.setClipPath(clip)
         span = float(self.maximum() - self.minimum()) or 1.0
         ratio = max(0.0, min(1.0, (self.value() - self.minimum()) / span))
         fill_rect = QRectF(inner.x(), inner.y(), inner.width() * ratio, inner.height())
         if fill_rect.width() > 0:
             color = QColor(self._fill)
             painter.fillRect(fill_rect, color)
-            if inner.height() >= 5:
-                highlight = color.lighter(125)
-                painter.fillRect(
-                    QRectF(fill_rect.x(), fill_rect.y(), fill_rect.width(), max(2.0, inner.height() * 0.28)),
-                    highlight,
-                )
-        tick = QColor(self._colors["line"])
-        tick.setAlpha(65)
-        painter.setPen(QPen(tick, 1.0))
-        for fraction in (0.25, 0.5, 0.75):
-            x = inner.x() + inner.width() * fraction
-            painter.drawLine(QPointF(x, inner.top()), QPointF(x, inner.bottom()))
         painter.restore()
         painter.end()
+
+
+class DisclosureFrame(PixelFrame):
+    """可折叠卡片：整行标题都是键盘可达的展开/收起按钮，收起只隐藏明细。"""
+
+    def __init__(
+        self,
+        colors: Dict[str, str],
+        title: str,
+        *,
+        expanded: bool = False,
+        parent=None,
+    ):
+        super().__init__(colors, "card", shadow=True, parent=parent)
+        self._title = title
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(15, 7, 19, 8)
+        outer.setSpacing(0)
+        self.toggle = QPushButton()
+        self.toggle.setObjectName("disclosure")
+        self.toggle.setCheckable(True)
+        self.toggle.setChecked(expanded)
+        self.toggle.setFocusPolicy(Qt.StrongFocus)
+        self.toggle.setCursor(Qt.PointingHandCursor)
+        self.toggle.toggled.connect(self._sync)
+        outer.addWidget(self.toggle)
+        self.body = QWidget(self)
+        self.body.setObjectName("disclosureBody")
+        self.body_layout = QVBoxLayout(self.body)
+        self.body_layout.setContentsMargins(0, 6, 0, 4)
+        self.body_layout.setSpacing(6)
+        outer.addWidget(self.body)
+        self._sync(expanded)
+
+    def _sync(self, expanded: bool) -> None:
+        arrow = "▾" if expanded else "▸"
+        self.toggle.setText(f"{arrow}  {self._title}")
+        self.toggle.setToolTip("收起明细" if expanded else "展开查看明细")
+        self.toggle.setAccessibleName(f"{self._title}，{'已展开' if expanded else '已收起'}")
+        self.body.setVisible(expanded)
+
+    def set_title(self, title: str) -> None:
+        self._title = title
+        self._sync(self.toggle.isChecked())
+
+    def set_expanded(self, expanded: bool) -> None:
+        self.toggle.setChecked(expanded)
+
+    def is_expanded(self) -> bool:
+        return self.toggle.isChecked()
 
 
 class SpritePortrait(QWidget):
@@ -495,69 +539,39 @@ class SpritePanel(QDialog):
                 font-family: "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", sans-serif;
                 font-size: 13px; }}
             QLabel {{ color: {c['text']}; background: transparent; }}
-            QLabel#title {{ font-size: 20px; font-weight: 800; }}
-            QLabel#hint {{ color: {c['muted']}; font-size: 11px; }}
-            QLabel#sectionTitle {{ font-size: 13px; font-weight: 700; }}
-            QLabel#strong {{ font-size: 13px; font-weight: 700; }}
-            QLabel#moodText {{ color: {c['orange']}; font-size: 13px; font-weight: 700; }}
-            QLabel#goalText {{ font-size: 12px; font-weight: 600; }}
-            QLabel#statTile {{ font-size: 11px; font-weight: 600; }}
-            QLabel#achievementSummary {{ font-size: 12px; font-weight: 700; }}
-            QLabel#focusTimer {{ font-size: 30px; font-weight: 800; color: {c['orange']}; }}
-            QLabel#diaryTitle {{ font-size: 15px; font-weight: 700; }}
-            QLabel#diaryBody {{ font-size: 13px; }}
-            QLineEdit {{ background: {c['list_bg']}; border: 2px solid {c['line']};
-                border-bottom: 4px solid {c['line']}; border-radius: 5px; color: {c['text']};
-                padding: 4px 8px; selection-background-color: {c['accent']};
-                selection-color: #2B2215; }}
-            QLineEdit:focus {{ border-color: {c['orange']}; }}
-            QPushButton {{ background: {c['button']}; border: 2px solid {c['line']};
-                border-bottom: 4px solid {c['line']}; border-radius: 7px; color: {c['text']};
-                padding: 6px 8px; font-size: 12px; font-weight: 600; }}
-            QPushButton:hover {{ background: {c['button_hover']}; border-color: {c['orange']}; }}
-            QPushButton:pressed {{ border-bottom-width: 2px; padding-top: 8px; padding-bottom: 4px; }}
-            QPushButton:disabled {{ background: {c['disabled_bg']}; color: {c['muted']};
-                border-color: {c['disabled_line']}; border-bottom-width: 2px; }}
-            QPushButton#primary {{ background: {c['orange']}; color: #FFF5E2; }}
-            QPushButton#primary:hover {{ background: {c['orange_hover']}; }}
-            QPushButton#ghost {{ background: {c['button']}; }}
-            QPushButton#miniGold {{ background: {c['accent']}; color: #2B2215;
-                border-bottom-width: 3px; padding: 4px 10px; }}
-            QPushButton#chosen {{ background: {c['accent']}; color: #2B2215; }}
-            QPushButton[action="pet"] {{ background: {c['pet']}; color: #2B2215; }}
-            QPushButton[action="play"] {{ background: {c['play']}; color: #2B2215; }}
-            QPushButton[action="feed"] {{ background: {c['feed']}; color: #2B2215; }}
-            QPushButton[action="nap"] {{ background: {c['nap']}; color: #2B2215; }}
-            QPushButton[action="wake"] {{ background: {c['wake']}; color: #2B2215; }}
-            QPushButton[action="pose"] {{ background: {c['pose']}; color: #2B2215; }}
-            QPushButton[action="highfive"] {{ background: {c['wake']}; color: #2B2215; }}
-            QPushButton[action="eraser"] {{ background: {c['nap']}; color: #2B2215; }}
-            QPushButton[action="read"] {{ background: {c['feed']}; color: #2B2215; }}
-            QPushButton[action="pet"]:disabled, QPushButton[action="play"]:disabled,
-            QPushButton[action="feed"]:disabled, QPushButton[action="nap"]:disabled,
-            QPushButton[action="wake"]:disabled, QPushButton[action="pose"]:disabled,
-            QPushButton[action="highfive"]:disabled, QPushButton[action="eraser"]:disabled,
-            QPushButton[action="read"]:disabled {{
-                background: {c['disabled_bg']}; color: {c['muted']}; border-color: {c['disabled_line']}; }}
-            QPushButton#smallAction {{ padding: 4px 8px; font-size: 11px; }}
-            QTabWidget::pane {{ background: {c['card_alt']}; border: 3px solid {c['line']};
-                border-radius: 10px; top: -2px; }}
-            QTabBar::tab {{ background: {c['button']}; color: {c['muted']};
-                border: 2px solid {c['line']}; border-bottom: none;
-                border-top-left-radius: 8px; border-top-right-radius: 8px;
-                padding: 7px 12px; margin-right: 4px; font-size: 13px; font-weight: 700;
-                min-width: 78px; }}
-            QTabBar::tab:selected {{ background: {c['accent']}; color: #2B2215; }}
-            QTabBar::tab:hover:!selected {{ background: {c['button_hover']}; color: {c['text']}; }}
-            QScrollArea {{ background: transparent; border: none; }}
-            QScrollArea > QWidget > QWidget {{ background: transparent; }}
-            QScrollBar:vertical {{ background: {c['card_alt']}; width: 12px; margin: 2px; }}
-            QScrollBar::handle:vertical {{ background: {c['button']}; border: 2px solid {c['line']};
-                border-radius: 4px; min-height: 24px; }}
-            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0px; }}
-            QListWidget {{ background: {c['list_bg']}; border: 2px solid {c['line']};
-                border-radius: 6px; color: {c['text']}; padding: 3px; outline: 0; }}
-            QListWidget::item {{ padding: 6px 8px; border-bottom: 1px dashed {c['list_line']}; }}
+            QLabel#title {{ font-size: {Theme.px(TYPE['hero'] - 8)}px; font-weight: 600; }}
+            QLabel#hint {{ color: {c['muted']}; font-size: {Theme.px(TYPE['badge'])}px; }}
+            QLabel#sectionTitle {{ font-size: {Theme.px(TYPE['label'])}px; font-weight: 600; }}
+            QLabel#strong {{ font-size: {Theme.px(TYPE['body'])}px; font-weight: 600; }}
+            QLabel#moodText {{ color: {c['orange']}; font-size: {Theme.px(TYPE['body'])}px; font-weight: 600; }}
+            QLabel#goalText {{ font-size: {Theme.px(TYPE['label'])}px; font-weight: 600; }}
+            QLabel#statTile {{ font-size: {Theme.px(TYPE['badge'])}px; font-weight: 600; }}
+            QLabel#achievementSummary {{ font-size: {Theme.px(TYPE['label'])}px; font-weight: 600; }}
+            QLabel#focusTimer {{ font-size: {Theme.px(TYPE['hero'])}px; font-weight: 600; color: {c['orange']}; }}
+            QLabel#diaryTitle {{ font-size: {Theme.px(TYPE['title'])}px; font-weight: 600; }}
+            QLabel#diaryBody {{ font-size: {Theme.px(TYPE['body'])}px; }}
+            QLabel#suggestionTitle {{ color: {c['focus']}; font-size: {Theme.px(TYPE['body'])}px; font-weight: 600; }}
+            QLineEdit {{ background: {c['list_bg']}; border: 1px solid {c['line']};
+                border-radius: {RADIUS['control']}px; color: {c['text']};
+                padding: 5px 9px; selection-background-color: {c['accent']};
+                selection-color: {c['primary_fg']}; }}
+            QLineEdit:focus {{ border: {CONTROL['focus']}px solid {c['focus']}; padding: 4px 8px; }}
+            /* 普通按钮、主次层级和聚焦态全部继承 Theme.stylesheet()，这里只补折叠标题。 */
+            QPushButton#disclosure {{ background: transparent; border: none; border-radius: {RADIUS['inner']}px;
+                text-align: left; color: {c['text']}; font-size: {Theme.px(TYPE['label'])}px; font-weight: 600;
+                padding: 2px 5px; min-height: 22px; }}
+            QPushButton#disclosure:hover {{ background: {c['button_hover']}; border: none; }}
+            QPushButton#disclosure:pressed {{ background: {c['disabled_bg']}; border-color: transparent; }}
+            QPushButton#disclosure:focus {{ border: {CONTROL['focus']}px solid {c['focus']}; padding: 1px 4px; }}
+            QTabWidget::pane {{ background: transparent; border: none; top: 0px; }}
+            QTabBar::tab {{ background: transparent; color: {c['muted']};
+                border: none; border-bottom: 2px solid transparent; padding: 9px 8px; margin: 0 4px;
+                font-size: {Theme.px(TYPE['body'])}px; font-weight: 500; min-width: 78px; }}
+            QTabBar::tab:selected {{ color: {c['text']}; border-bottom-color: {c['accent']}; font-weight: 600; }}
+            QTabBar::tab:hover:!selected {{ color: {c['text']}; background: {c['button_hover']}; }}
+            QListWidget {{ background: {c['list_bg']}; border: 1px solid {c['line']};
+                border-radius: {RADIUS['control']}px; color: {c['text']}; padding: 3px; outline: 0; }}
+            QListWidget::item {{ padding: 6px 8px; border-bottom: 1px solid {c['list_line']}; }}
             QListWidget::item:hover {{ background: {c['list_alt']}; }}
             QListWidget::item:selected {{ background: {c['accent_soft']}; color: {c['text']}; }}
         """
@@ -582,29 +596,31 @@ class SpritePanel(QDialog):
 
     def _game_button(self, text: str, *, action: str = "", object_name: str = "") -> QPushButton:
         button = QPushButton(text)
+        button.setFont(app_font(TYPE['label']))
+        button.setFocusPolicy(Qt.StrongFocus)
+        role = {"miniGold": "soft"}.get(object_name, object_name or "secondary")
+        style_control(button, role)
         if action:
             button.setProperty("action", action)
-        if object_name:
-            button.setObjectName(object_name)
         button.setCursor(Qt.PointingHandCursor)
-        button.setMinimumHeight(32)
+        button.setMinimumHeight(CONTROL['height'])
         return button
 
     def _build_ui(self) -> None:
         c = self._colors
         root = QVBoxLayout(self)
-        root.setContentsMargins(18, 16, 18, 14)
-        root.setSpacing(10)
+        root.setContentsMargins(18, 14, 18, 12)
+        root.setSpacing(8)
 
         # 顶部状态卡：左边像素屏幕，右边昵称、经验条和三格状态栏
         header = PixelFrame(c, "card", shadow=True)
         header_layout = QHBoxLayout(header)
-        header_layout.setContentsMargins(15, 12, 19, 16)
+        header_layout.setContentsMargins(15, 10, 19, 12)
         header_layout.setSpacing(12)
         self.portrait = SpritePortrait(c)
         header_layout.addWidget(self.portrait, 0, Qt.AlignVCenter)
         right = QVBoxLayout()
-        right.setSpacing(4)
+        right.setSpacing(3)
         self.title_label = QLabel()
         self.title_label.setObjectName("title")
         right.addWidget(self.title_label)
@@ -651,10 +667,10 @@ class SpritePanel(QDialog):
             label.setObjectName("statTile")
             label.setAlignment(Qt.AlignCenter)
             label.setWordWrap(True)
-            label.setMinimumHeight(40)
+            label.setMinimumHeight(36)
             tile = PixelFrame(c, "tile", shadow=False)
             tile_layout = QVBoxLayout(tile)
-            tile_layout.setContentsMargins(10, 5, 12, 7)
+            tile_layout.setContentsMargins(10, 4, 12, 5)
             tile_layout.setSpacing(0)
             tile_layout.addWidget(label)
             stats_row.addWidget(tile, 1)
@@ -707,46 +723,73 @@ class SpritePanel(QDialog):
         content = QWidget()
         content.setObjectName("tabContent")
         layout = QVBoxLayout(content)
-        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setContentsMargins(10, 8, 10, 10)
         layout.setSpacing(8)
 
-        # 默契与目标
-        bond_card = PixelFrame(c, "card", shadow=True)
-        bond_layout = QVBoxLayout(bond_card)
-        bond_layout.setContentsMargins(15, 9, 19, 13)
-        bond_layout.setSpacing(5)
-        bond_layout.addWidget(self._section_title("◆ 默契与每日目标"))
-        bond_row = QHBoxLayout()
-        self.bond_label = QLabel()
-        self.bond_label.setObjectName("strong")
+        # 1. 今日焦点：先回答「今天写得怎么样」，默契作为次级指标贴底呈现。
+        today_card = PixelFrame(c, "card", shadow=True)
+        today_layout = QVBoxLayout(today_card)
+        today_layout.setContentsMargins(15, 9, 19, 11)
+        today_layout.setSpacing(4)
+        focus_head = QHBoxLayout()
+        focus_head.setSpacing(8)
+        focus_head.addWidget(self._section_title("今日焦点"))
+        focus_head.addStretch(1)
         self.mood_label = QLabel()
         self.mood_label.setObjectName("moodText")
         self.mood_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        bond_row.addWidget(self.bond_label, 1)
-        bond_row.addWidget(self.mood_label)
-        bond_layout.addLayout(bond_row)
-        self.bond_progress = PixelBar(c, fill=c["pet"])
-        bond_layout.addWidget(self.bond_progress)
+        focus_head.addWidget(self.mood_label)
+        today_layout.addLayout(focus_head)
         self.goal_label = QLabel()
         self.goal_label.setObjectName("goalText")
-        bond_layout.addWidget(self.goal_label)
-        self.goal_progress = PixelBar(c, fill=c["feed"])
-        bond_layout.addWidget(self.goal_progress)
+        today_layout.addWidget(self.goal_label)
+        self.goal_progress = PixelBar(c, fill=c["accent"], height=10)
+        today_layout.addWidget(self.goal_progress)
+        meta_row = QHBoxLayout()
+        meta_row.setSpacing(10)
         self.streak_label = QLabel()
         self.streak_label.setObjectName("hint")
-        bond_layout.addWidget(self.streak_label)
-        layout.addWidget(bond_card)
+        self.bond_label = QLabel()
+        self.bond_label.setObjectName("hint")
+        self.bond_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        meta_row.addWidget(self.streak_label)
+        meta_row.addStretch(1)
+        meta_row.addWidget(self.bond_label)
+        today_layout.addLayout(meta_row)
+        self.bond_progress = PixelBar(c, fill=c["pet"], height=8)
+        today_layout.addWidget(self.bond_progress)
+        layout.addWidget(today_card)
 
-        # 互动按钮与配饰柜并排，像游戏里的指令区和背包格
-        middle = QHBoxLayout()
-        middle.setSpacing(10)
+        # 2. 下一条建议：只给一个基于当前状态的下一步，按钮直接带到对应操作。
+        suggestion_card = PixelFrame(c, "tile", shadow=False)
+        suggestion_layout = QHBoxLayout(suggestion_card)
+        suggestion_layout.setContentsMargins(14, 8, 12, 9)
+        suggestion_layout.setSpacing(12)
+        suggestion_copy = QVBoxLayout()
+        suggestion_copy.setSpacing(2)
+        eyebrow = QLabel("建议")
+        eyebrow.setObjectName("hint")
+        suggestion_copy.addWidget(eyebrow)
+        self.suggestion_title = QLabel()
+        self.suggestion_title.setObjectName("suggestionTitle")
+        self.suggestion_title.setWordWrap(True)
+        suggestion_copy.addWidget(self.suggestion_title)
+        self.suggestion_desc = QLabel()
+        self.suggestion_desc.setObjectName("hint")
+        self.suggestion_desc.setWordWrap(True)
+        suggestion_copy.addWidget(self.suggestion_desc)
+        suggestion_layout.addLayout(suggestion_copy, 1)
+        self.suggestion_button = self._game_button("去专注", object_name="primary")
+        self.suggestion_button.setMinimumWidth(92)
+        self.suggestion_button.clicked.connect(self._on_suggestion_clicked)
+        suggestion_layout.addWidget(self.suggestion_button, 0, Qt.AlignVCenter)
+        self._suggestion_action = "focus"
+        layout.addWidget(suggestion_card)
 
-        interact_card = PixelFrame(c, "card", shadow=True)
-        interact_layout = QVBoxLayout(interact_card)
-        interact_layout.setContentsMargins(15, 9, 19, 13)
-        interact_layout.setSpacing(6)
-        self.interact_title = self._section_title("◆ 陪它玩")
-        interact_layout.addWidget(self.interact_title)
+        # 3. 今天的互动：默认展开，保留最常做的陪伴动作。
+        self.interact_section = DisclosureFrame(c, "陪它玩 · 今日已互动 0 次", expanded=True)
+        self.interact_title = self.interact_section.toggle
+        interact_layout = self.interact_section.body_layout
         grid = QGridLayout()
         grid.setSpacing(6)
         self.interact_buttons: Dict[str, QPushButton] = {}
@@ -764,17 +807,15 @@ class SpritePanel(QDialog):
         for column in range(3):
             grid.setColumnStretch(column, 1)
         interact_layout.addLayout(grid)
-        self.interact_hint = QLabel("每天互动最多积累 20 点默契；喂墨果每天一次，还能额外长经验。每个动作都有短暂冷却，慢慢来。")
+        self.interact_hint = QLabel("每天互动最多 +20 默契 · 喂墨果每天一次，额外长经验 · 动作有短暂冷却")
         self.interact_hint.setObjectName("hint")
         self.interact_hint.setWordWrap(True)
         interact_layout.addWidget(self.interact_hint)
-        middle.addWidget(interact_card, 1)
+        layout.addWidget(self.interact_section)
 
-        accessory_card = PixelFrame(c, "card", shadow=True)
-        accessory_layout = QVBoxLayout(accessory_card)
-        accessory_layout.setContentsMargins(15, 9, 19, 13)
-        accessory_layout.setSpacing(6)
-        accessory_layout.addWidget(self._section_title("◆ 配饰柜"))
+        # 4. 明细收进折叠区：配饰与文档列表按需展开，不再挤占首屏。
+        self.accessory_section = DisclosureFrame(c, "配饰柜", expanded=False)
+        accessory_layout = self.accessory_section.body_layout
         accessory_grid = QGridLayout()
         accessory_grid.setSpacing(6)
         self.accessory_buttons: Dict[str, QPushButton] = {}
@@ -795,17 +836,11 @@ class SpritePanel(QDialog):
         self.accessory_hint.setObjectName("hint")
         self.accessory_hint.setWordWrap(True)
         accessory_layout.addWidget(self.accessory_hint)
-        accessory_layout.addStretch(1)
-        middle.addWidget(accessory_card, 1)
-        layout.addLayout(middle)
+        layout.addWidget(self.accessory_section)
 
-        # Word 文档列表
-        docs_card = PixelFrame(c, "card", shadow=True)
-        docs_layout = QVBoxLayout(docs_card)
-        docs_layout.setContentsMargins(15, 9, 19, 13)
-        docs_layout.setSpacing(5)
-        self.section_label = self._section_title("◆ 工具箱里的 Word 文件")
-        docs_layout.addWidget(self.section_label)
+        self.docs_section = DisclosureFrame(c, "Word 文件 · 0 份", expanded=False)
+        self.section_label = self.docs_section.toggle
+        docs_layout = self.docs_section.body_layout
         self.doc_list = QListWidget()
         self.doc_list.setMinimumHeight(62)
         self.doc_list.setMaximumHeight(96)
@@ -816,7 +851,7 @@ class SpritePanel(QDialog):
         self.note_label.setObjectName("hint")
         self.note_label.setWordWrap(True)
         docs_layout.addWidget(self.note_label)
-        layout.addWidget(docs_card)
+        layout.addWidget(self.docs_section)
         layout.addStretch(1)
         return self._scroll_page(content)
 
@@ -1105,6 +1140,61 @@ class SpritePanel(QDialog):
         if callable(self._on_interact):
             self._on_interact(action)
 
+    def _render_suggestion(self, snap: Dict[str, Any]) -> None:
+        """按当前状态给唯一一条最相关的建议，避免把下一步淹没在按钮里。"""
+        focus = snap.get("focus") if isinstance(snap.get("focus"), dict) else {}
+        goal = snap.get("goal") if isinstance(snap.get("goal"), dict) else {}
+        docs = snap.get("documents") or []
+        action = "focus"
+        label = "去专注"
+        if focus.get("active"):
+            paused = bool(focus.get("paused"))
+            title = "专注已暂停" if paused else "专注进行中"
+            desc = (
+                "计时已停住；回到专注页选择继续，或结束这一段，把已专注的时间留下。"
+                if paused
+                else "这一段还在计时；回到专注页可以暂停、提前完成，或安静把它走完。"
+            )
+            label = "查看专注"
+        elif snap.get("napping"):
+            title = "它正在小睡"
+            desc = "不用急着叫醒；可以先开始一段专注，让它安静地陪着你。"
+        elif goal.get("enabled") and not goal.get("done"):
+            title = f"今天还差 {int(goal.get('remaining', 0) or 0)} 字"
+            if docs:
+                desc = "打开工具箱写一点，新增的字数会自动计入；完成后还会增加默契。"
+                label = "去写作"
+            else:
+                desc = "工具箱里还没有可统计的 Word 文档；导入并写下新增文字后，就会开始计入今天的目标。"
+                action = "toolbox"
+                label = "打开工具箱"
+        elif not docs:
+            title = "先让工具箱读到你的文档"
+            desc = "导入或拖入 .docx、.md 等文档后，写下或改写的文字会自动计入成长。"
+            action = "toolbox"
+            label = "打开工具箱"
+        elif goal.get("enabled"):
+            title = "今日目标已达成"
+            desc = "今天的字数目标已经完成；想继续的话，可以留一段专注，或回工具箱接着写。"
+        else:
+            title = "留一段不被打扰的时间"
+            desc = "从 25 分钟开始；完成后会得到专注经验、默契和一颗墨果。"
+        self._suggestion_action = action
+        self.suggestion_title.setText(title)
+        self.suggestion_desc.setText(desc)
+        self.suggestion_button.setText(label)
+        self.suggestion_button.setEnabled(action == "focus" or callable(self._on_open_toolbox))
+
+    def _on_suggestion_clicked(self) -> None:
+        if self._suggestion_action == "toolbox":
+            self._open_toolbox()
+            return
+        self.tabs.setCurrentIndex(1)
+        focus = self._snapshot.get("focus") if isinstance(self._snapshot.get("focus"), dict) else {}
+        target = self.focus_toggle_button if focus.get("active") else self.focus_buttons.get(25)
+        if target is not None and target.isEnabled():
+            target.setFocus(Qt.TabFocusReason)
+
     def _equip(self, accessory_id: str) -> None:
         if callable(self._on_equip):
             self._on_equip(accessory_id)
@@ -1196,6 +1286,7 @@ class SpritePanel(QDialog):
         if streak.get("today_done"):
             streak_text += " · 今日已打卡"
         self.streak_label.setText(streak_text)
+        self._render_suggestion(snap)
 
         cooldowns = snap.get("interaction_cooldowns") or {}
         now_mono = time.monotonic()
@@ -1205,8 +1296,8 @@ class SpritePanel(QDialog):
             if int(left or 0) > 0
         }
         self._refresh_interaction_buttons()
-        self.interact_title.setText(
-            f"◆ 陪它玩 · 今日已互动 {int(snap.get('today_interactions', 0) or 0)} 次"
+        self.interact_section.set_title(
+            f"陪它玩 · 今日已互动 {int(snap.get('today_interactions', 0) or 0)} 次"
         )
 
         accessories = snap.get("accessories") or []
@@ -1214,16 +1305,14 @@ class SpritePanel(QDialog):
         for accessory_id, button in self.accessory_buttons.items():
             if accessory_id == "":
                 button.setEnabled(True)
-                button.setObjectName("chosen" if not equipped else "")
+                style_control(button, "soft" if not equipped else "secondary")
             else:
                 item = next((entry for entry in accessories if entry.get("id") == accessory_id), None)
                 unlocked = bool(item and item.get("unlocked"))
                 button.setEnabled(unlocked)
                 label = str(item.get("name")) if item else accessory_id
                 button.setText(label + (" ✓" if equipped == accessory_id else ""))
-                button.setObjectName("chosen" if equipped == accessory_id else "")
-            button.style().unpolish(button)
-            button.style().polish(button)
+                style_control(button, "soft" if equipped == accessory_id else "secondary")
         if unlocked_count:
             self.accessory_hint.setText(
                 f"已解锁 {unlocked_count}/{len(ACCESSORIES)} 件配饰；默契到「信赖」解锁叶芽帽，到「羁绊」解锁围巾和星星发卡。"
@@ -1231,8 +1320,9 @@ class SpritePanel(QDialog):
         else:
             self.accessory_hint.setText("和它多互动、多默契：信赖解锁叶芽帽，羁绊解锁围巾和星星发卡。")
 
-        self.doc_list.clear()
         docs = snap.get("documents") or []
+        self.docs_section.set_title(f"Word 文件 · {len(docs)} 份")
+        self.doc_list.clear()
         for doc in docs[:8]:
             words = int(doc.get("words", 0) or 0)
             gain = int(doc.get("gain_words", 0) or 0)

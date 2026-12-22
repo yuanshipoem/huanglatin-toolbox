@@ -49,6 +49,33 @@ class Palette:
     window_btn_hover: str
     custom_badge: str
     accent_on_soft: str = ""  # 强调色柔底上的小字；空串则沿用 accent
+    accent_hover: str = ""  # 主按钮悬停
+    danger: str = "#B93832"
+    danger_soft: str = "#FFF0EE"
+    focus: str = "#175EAD"
+    shadow: str = "#16263D"
+    primary_hover: str = ""
+    primary_pressed: str = ""
+
+    def control_colors(self) -> dict[str, str]:
+        text = self.accent_text
+        return {
+            "primary": self.accent, "primary_fg": text,
+            "hover": self.accent_hover or self.accent, "pressed": self.primary_pressed or self.accent_hover or self.accent,
+            "secondary": self.surface_alt, "secondary_fg": self.text, "secondary_hover": self.surface_hover,
+            "soft": self.accent_soft, "soft_fg": self.accent_on_soft or self.accent,
+            "quiet": "transparent", "quiet_fg": self.text_secondary,
+            "focus": self.focus, "focus_contrast": "#FFFFFF" if QColor(text).lightnessF() < .55 else "#121212",
+            "disabled": self.surface_alt, "disabled_fg": self.text_tertiary,
+        }
+
+
+# 外延尺寸只在这里定义；组件按语义角色取，不再写各自近似的按钮。
+RADIUS = {"control": 8, "card": 12, "inner": 6, "pill": 5}
+CONTROL = {"height": 34, "compact": 30, "padding": 14, "gap": 8, "border": 1, "focus": 2}
+SPACING = {"page": 16, "group": 12, "list": 8, "micro": 4}
+TYPE = {"label": 12, "body": 13, "title": 15, "hero": 28, "badge": 11}
+ELEVATION = (("card", 2, 8, 0.09), ("float", 8, 22, 0.19))
 
 
 LIGHT = Palette(
@@ -62,6 +89,8 @@ LIGHT = Palette(
     text_secondary="#5F5F64",
     text_tertiary="#6F6F74",
     accent="#0071E3",
+    accent_hover="#0062C4",
+    primary_pressed="#004FA3",
     accent_soft="#EAF3FD",
     accent_text="#FFFFFF",
     border="#E8E8ED",
@@ -74,6 +103,11 @@ LIGHT = Palette(
 )
 
 DARK = Palette(
+    focus="#8CC8FF",
+    danger="#FF867C",
+    danger_soft="#3C2524",
+    shadow="#000000",
+    primary_pressed="#0664C5",
     window="#1C1C1E",
     sidebar="#232325",
     surface="#2C2C2E",
@@ -84,6 +118,7 @@ DARK = Palette(
     text_secondary="#A1A1A6",
     text_tertiary="#9A9A9F",
     accent="#0A84FF",
+    accent_hover="#0874E0",
     accent_soft="#1C3552",
     accent_text="#FFFFFF",
     border="#3A3A3C",
@@ -107,7 +142,14 @@ CREAM = Palette(
     text="#3A3426",           # 主文字：暖深棕
     text_secondary="#6A5F48", # 次级文字：暖灰棕（压深到 ≥5:1）
     text_tertiary="#786A4E",  # 更淡的沙色（≥4.5:1，小字可读）
+    focus="#805512",
+    danger="#A32F27",
+    danger_soft="#F7E5DD",
+    shadow="#4B341A",
+    primary_hover="#EDAA50",
+    primary_pressed="#BA7619",
     accent="#D98A1F",         # 姜黄强调（指示灯橙黄，略压深保证可读）
+    accent_hover="#BF7617",
     accent_soft="#F6E3B8",    # 强调柔底
     accent_text="#3A2A10",    # 强调色上的深棕文字（姜黄底配深字，对比度更佳）
     border="#E9DFC4",         # 边框（暖米）
@@ -132,7 +174,14 @@ RETRO = Palette(
     text="#F5EFD8",           # 奶白文字（logo 高光色）
     text_secondary="#C2CFAD", # 像素灰绿（次级文字，提亮保证可读）
     text_tertiary="#A3B496", # 更淡的灰绿（提亮到 4.5:1，小字清晰可读）
+    focus="#FFD28A",
+    danger="#FF9B8F",
+    danger_soft="#412E2A",
+    shadow="#000000",
+    primary_hover="#FFCA79",
+    primary_pressed="#E3A23F",
     accent="#F0AE45",         # 姜黄指示灯（强调色；提亮后压得住墨绿与选中底）
+    accent_hover="#FFBE59",
     accent_soft="#3E4A2A",    # 强调色柔底：墨绿里偏暖的一档，不再是突兀的棕色
     accent_text="#241C08",    # 强调色上的深色文字
     border="#465242",         # 边框
@@ -522,21 +571,49 @@ def category_tile_pixmap(value: str, color_name: str, logical_size: int) -> QPix
     return category_icon_pixmap(content, color_name, logical_size)
 
 
-def app_font(size: float, bold: bool = False) -> QFont:
-    """全局字体工厂：字号统一走 Theme.px() 的档位换算。
+def style_control(widget, role: str = "secondary", *, kind: str = "button") -> None:
+    """Apply semantic, theme-reactive control roles without forgetting focus/hover."""
+    if getattr(widget, "_design_role", None) == role:
+        return
+    widget._design_role = role
+    widget.setProperty("designRole", role)
+    widget.setProperty("designKind", kind)
+    style = widget.style()
+    style.unpolish(widget)
+    style.polish(widget)
 
-    各页面模块自己的 `_font()` 都委托到这里，避免每个文件各写一份
-    setPixelSize、导致「界面字号」档位对它们失效。
-    """
+
+def app_font(size: float, bold: bool = False) -> QFont:
+    """Global type token with scale, usable as body, heading or a compact label."""
     font = QFont()
     font.setPixelSize(Theme.px(size))
-    font.setBold(bold)
+    font.setWeight(QFont.DemiBold if bold else QFont.Normal)
     return font
 
 
 def stylesheet() -> str:
     """生成整个应用的 QSS。精密中性色阶 + 克制的材质层次。"""
     p = Theme.palette()
+    c = p.control_colors()
+    r = RADIUS["control"]
+    h = CONTROL["height"]
+
+    def _luminance(value: str) -> float:
+        color = QColor(value)
+
+        def linear(channel: int) -> float:
+            level = channel / 255.0
+            return level / 12.92 if level <= 0.04045 else ((level + 0.055) / 1.055) ** 2.4
+
+        return (
+            0.2126 * linear(color.red())
+            + 0.7152 * linear(color.green())
+            + 0.0722 * linear(color.blue())
+        )
+
+    # 主按钮上的焦点环必须同时在填充色和窗口底色上清晰：深色主题用白环，
+    # 浅色主题用深环（主题主色都足够亮，深环对比度 >= 4.4:1）。
+    primary_ring = "#FFFFFF" if Theme.dark or _luminance(p.accent) < 0.12 else "#121212"
     font_stack = (
         '"SF Pro Display", "SF Pro Text", -apple-system, "Segoe UI", '
         '"PingFang SC", "Microsoft YaHei", sans-serif'
@@ -554,7 +631,7 @@ def stylesheet() -> str:
     QLabel#brandSubtitle {{ font-size: {Theme.px(10)}px; }}
     QLabel#sectionLabel {{ font-size: {Theme.px(10)}px; font-weight: 600; }}
     ClickableLabel#footerLabel {{ font-size: {Theme.px(10)}px; }}
-    QLabel#headerTitle {{ font-size: {Theme.px(30)}px; font-weight: 700; }}
+    QLabel#headerTitle {{ font-size: {Theme.px(28)}px; font-weight: 700; }}
     QLabel#headerSubtitle {{ font-size: {Theme.px(12)}px; }}
     QLabel#countLabel {{ font-size: {Theme.px(12)}px; font-weight: 600; }}
 
@@ -580,6 +657,7 @@ def stylesheet() -> str:
         border: 1px solid {p.border};
         border-radius: 8px;
         padding: 7px 30px 7px 34px;
+        min-height: 20px;
         color: {p.text};
         selection-background-color: {p.accent};
         selection-color: {p.accent_text};
@@ -590,57 +668,97 @@ def stylesheet() -> str:
     QScrollArea {{ background: transparent; border: none; }}
     QScrollArea > QWidget > QWidget {{ background: transparent; }}
     QScrollBar:vertical {{
-        background: transparent; width: 8px; margin: 5px 2px 5px 0;
+        background: transparent; border: none; width: 8px; margin: 5px 2px 5px 0;
     }}
     QScrollBar::handle:vertical {{
-        background: {p.scroll_handle}; border-radius: 4px; min-height: 30px;
+        background: {p.scroll_handle}; border: none; border-radius: 3px; min-height: 30px;
     }}
-    QScrollBar::handle:vertical:hover {{ background: {p.text_tertiary}; }}
+    QScrollBar::handle:vertical:hover, QScrollBar::handle:vertical:pressed {{ background: {p.text_tertiary}; }}
     QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
-    QScrollBar:horizontal {{ height: 7px; background: transparent; }}
-    QScrollBar::handle:horizontal {{ background: {p.scroll_handle}; border-radius: 4px; min-width: 28px; }}
+    QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: transparent; }}
+    QScrollBar:horizontal {{ height: 7px; background: transparent; border: none; }}
+    QScrollBar::handle:horizontal {{ background: {p.scroll_handle}; border: none; border-radius: 3px; min-width: 28px; }}
+    QScrollBar::handle:horizontal:hover, QScrollBar::handle:horizontal:pressed {{ background: {p.text_tertiary}; }}
     QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{ width: 0; }}
+    QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{ background: transparent; }}
 
     QPushButton {{
+        background: {c['secondary']}; border: {CONTROL['border']}px solid {p.border};
+        border-radius: {r}px; padding: 0 {CONTROL['padding']}px;
+        color: {c['secondary_fg']}; font-size: {Theme.px(TYPE['label'])}px; font-weight: 500;
+        min-height: {h - 2 * CONTROL['border']}px; outline: none;
+    }}
+    QPushButton:hover {{ background: {p.surface}; border-color: {p.accent}; }}
+    QPushButton:pressed {{ background: {c['soft']}; border-color: {p.accent}; }}
+    QPushButton:disabled {{ background: {c['disabled']}; color: {c['disabled_fg']}; border-color: {p.border}; }}
+    QPushButton[designRole="primary"] {{ background: {c['primary']}; color: {c['primary_fg']}; border-color: {c['primary']}; font-weight: 600; }}
+    QPushButton[designRole="primary"]:hover {{ background: {c['hover']}; border-color: {c['hover']}; }}
+    QPushButton[designRole="primary"]:pressed {{ background: {c['pressed']}; border-color: {c['pressed']}; }}
+    QPushButton[designRole="soft"] {{ background: {c['soft']}; border-color: transparent; color: {c['soft_fg']}; font-weight: 600; }}
+    QPushButton[designRole="soft"]:hover {{ background: {c['soft']}; border-color: {p.accent}; }}
+    QPushButton[designRole="quiet"] {{ background: transparent; border-color: transparent; color: {c['quiet_fg']}; }}
+    QPushButton[designRole="quiet"]:hover {{ background: {p.surface_selected}; color: {p.text}; }}
+    QPushButton[designRole="danger"] {{ color: {p.danger}; background: transparent; }}
+    QPushButton[designRole="danger"]:hover {{ background: {p.danger_soft}; border-color: {p.danger}; }}
+    QPushButton:focus {{ border: 2px solid {p.focus}; padding: 0 {CONTROL['padding'] - 1}px; }}
+    QPushButton[designRole="primary"]:focus {{ border: 2px solid {primary_ring}; padding: 0 {CONTROL['padding'] - 1}px; }}
+    QPushButton[designRole="soft"]:focus {{ border: 2px solid {p.focus}; padding: 0 {CONTROL['padding'] - 1}px; }}
+    QPushButton:disabled:focus {{ border-color: {p.border}; }}
+    QPushButton[designRole="icon"] {{ background: transparent; border-color: transparent; padding: 0; min-width: {CONTROL['compact']}px; }}
+    QPushButton[designRole="icon"]:hover {{ background: {p.surface_selected}; }}
+    QPushButton#link {{ background: transparent; border-color: transparent; color: {p.accent}; padding: 0 {CONTROL['gap']}px; }}
+    QPushButton#link:hover {{ background: {p.accent_soft}; }}
+    QPushButton#windowButton {{ background: transparent; border-color: transparent; border-radius: {RADIUS['inner']}px; padding: 0; }}
+    QPushButton#windowButton:hover {{ background: {p.window_btn_hover}; }}
+    QPushButton#windowButton[close="true"]:hover {{ background: #C42B23; color: #FFFFFF; }}
+    QPushButton[designRole="ghost"] {{ background: transparent; border-color: {p.border}; color: {p.text_secondary}; }}
+    QPushButton[designRole="ghost"]:hover {{ background: {p.surface_hover}; color: {p.text}; border-color: {p.accent}; }}
+    QPushButton[designRole="primary"]:disabled,
+    QPushButton[designRole="soft"]:disabled,
+    QPushButton[designRole="ghost"]:disabled,
+    QPushButton[designRole="quiet"]:disabled,
+    QPushButton[designRole="danger"]:disabled {{
+        background: {c['disabled']}; color: {c['disabled_fg']}; border-color: {p.border};
+    }}
+
+    QFrame#customBanner {{
         background: {p.surface};
         border: 1px solid {p.border};
-        border-radius: 7px;
-        padding: 7px 15px;
-        color: {p.text};
-        font-weight: 500;
+        border-left: 3px solid {p.accent};
+        border-radius: 11px;
     }}
-    QPushButton:hover {{ background: {p.surface_hover}; }}
-    QPushButton:pressed {{ background: {p.surface_selected}; }}
-    QPushButton#primary {{
-        background: {p.accent}; border: 1px solid {p.accent};
-        color: {p.accent_text}; font-weight: 600;
+    QFrame#customBanner[dragState="ready"] {{
+        background: {p.surface_selected}; border: 1px solid {p.accent};
     }}
-    QPushButton#primary:hover {{ background: {p.accent}; }}
-    QPushButton#soft {{
-        background: {p.accent_soft}; border: 1px solid transparent;
-        color: {p.accent}; font-weight: 600;
+    QFrame#customBanner[dragState="done"] {{
+        background: {p.surface_selected}; border: 1px solid {p.accent};
     }}
-    QPushButton#soft:hover {{ background: {p.surface_selected}; }}
-    QPushButton#ghost {{
-        background: transparent; border: 1px solid {p.border};
-        color: {p.text_secondary}; font-weight: 500;
+    QFrame#customBanner[dragState="done"] QLabel#customBannerTag {{
+        color: {p.accent_on_soft}; background: {p.accent_soft};
     }}
-    QPushButton#ghost:hover {{
-        background: {p.surface_hover}; color: {p.text};
+    QLabel#customBannerIcon {{
+        background: {p.accent_soft}; color: {p.accent_on_soft};
+        border: none; border-radius: 9px;
     }}
-    QPushButton#link {{
-        background: transparent; border: none; color: {p.accent}; padding: 4px;
+    QLabel#customBannerHint {{ color: {p.text_secondary}; background: transparent; }}
+    QLabel#customBannerTag {{
+        color: {p.accent_on_soft}; background: {p.accent_soft};
+        border: none; border-radius: 5px; padding: 1px 6px; font-weight: 600;
     }}
-    QPushButton#link:hover {{ background: {p.accent_soft}; }}
-    QPushButton#iconButton {{
-        background: transparent; border: none; border-radius: 6px; padding: 5px;
+    QFrame#emptyState {{ background: transparent; border: none; }}
+    QFrame#emptyCard {{
+        background: {p.surface}; border: 1px solid {p.border}; border-radius: 14px;
     }}
-    QPushButton#iconButton:hover {{ background: {p.surface_selected}; }}
-    QPushButton#windowButton {{
-        background: transparent; border: none; border-radius: 6px; padding: 0;
+    QLabel#emptyIcon {{
+        background: {p.accent_soft}; color: {p.accent_on_soft or p.accent};
+        border: none; border-radius: 22px;
     }}
-    QPushButton#windowButton:hover {{ background: {p.window_btn_hover}; }}
-    QPushButton#windowButton[close="true"]:hover {{ background: #FF3B30; }}
+    QLabel#emptyTitle {{ color: {p.text}; font-size: {Theme.px(17)}px; font-weight: 600; }}
+    QLabel#emptyHint {{ color: {p.text_secondary}; font-size: {Theme.px(12)}px; }}
+    QToolTip {{
+        background: {p.surface}; color: {p.text}; border: 1px solid {p.border};
+        padding: 5px 7px;
+    }}
 
     QMenu {{
         background: {p.surface}; border: 1px solid {p.border};
@@ -657,6 +775,33 @@ def stylesheet() -> str:
         border-radius: 7px; padding: 8px 11px; color: {p.text};
     }}
     QLineEdit#field:focus {{ border: 2px solid {p.accent}; padding: 7px 10px; }}
+    QCheckBox {{ color: {p.text_secondary}; spacing: 8px; }}
+    QCheckBox::indicator {{
+        width: 14px; height: 14px; background: {p.surface};
+        border: 1px solid {p.border}; border-radius: 4px;
+    }}
+    QCheckBox::indicator:hover {{ border: 1px solid {p.accent}; }}
+    QCheckBox::indicator:checked {{ background: {p.accent}; border: 1px solid {p.accent}; }}
+    QCheckBox::indicator:disabled {{ background: {p.surface_alt}; }}
+    QComboBox QAbstractItemView {{
+        background: {p.surface}; color: {p.text}; border: 1px solid {p.border};
+        selection-background-color: {p.accent_soft}; selection-color: {p.text};
+        outline: none;
+    }}
+    QPlainTextEdit#field {{
+        background: {p.surface}; border: 1px solid {p.border}; color: {p.text};
+        border-radius: 8px; padding: 7px 9px;
+    }}
+    QPlainTextEdit#field:focus {{ border: 1px solid {p.accent}; }}
+    QFrame#settingsCard {{
+        background: {p.surface}; border: 1px solid {p.border}; border-radius: 12px;
+    }}
+    QFrame#sectionEntry {{
+        background: {p.surface}; border: 1px solid {p.border}; border-radius: 13px;
+    }}
+    QFrame#sectionEntry[dragOver="true"] {{
+        background: {p.surface_hover}; border: 1px solid {p.accent};
+    }}
     QComboBox#field {{
         background: {p.surface}; border: 1px solid {p.border};
         border-radius: 7px; padding: 7px 11px; min-height: 31px; color: {p.text};

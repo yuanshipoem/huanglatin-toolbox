@@ -702,6 +702,7 @@ class FloatingBall(QWidget):
         # 精灵本体命中区由绘制时写入；单击等一个双击间隔再互动，避免双击时
         # 第一次松开先误触「摸摸头」——双击只负责打开精灵面板。
         self._sprite_hit = QRectF()
+        self._sprite_press_in_body = False
         self._sprite_cache_used = False
         self._pressed_sprite = False
         # 双击抬手时 Qt 还会再发一次 mouseRelease；这次不能又排进单击互动，
@@ -933,6 +934,17 @@ class FloatingBall(QWidget):
             return
         self._sprite_click_timer.stop()
         self._sprite_hit = QRectF()
+        self._sprite_glass = QPainterPath()
+        self._sprite_mask = QImage()
+        self._sprite_grid = QImage()
+        self._sprite_glass = QPainterPath()
+        self._sprite_hit = QRectF()
+        self._sprite_scale = 1.0
+        self._sprite_press_in_body = False
+        if self._drag_offset is not None:
+            self._drag_offset = None
+            self._dragged = False
+            self._ease_to(self._press_anim, self._press, 0.0)
         self._mini_mode = mode
         self._cells = []
         self._pressed = None
@@ -1478,7 +1490,6 @@ class FloatingBall(QWidget):
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.LeftButton:
             self._idle_timer.stop()
-            self._sprite_click_timer.stop()
             if self.windowOpacity() < 0.99:
                 self._fade_to(1.0)
             self._drag_offset = event.globalPosition().toPoint() - self.pos()
@@ -1486,6 +1497,7 @@ class FloatingBall(QWidget):
             self._pressed_session = self._session_at(event.position())
             self._pressed_lever = self._lever_at(event.position())
             self._pressed_sprite = self._sprite_at(event.position())
+            self._sprite_press_in_body = self._pressed_sprite
             self._ease_to(self._press_anim, self._press, 1.0)
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
@@ -1513,15 +1525,36 @@ class FloatingBall(QWidget):
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
         if event.button() != Qt.LeftButton:
             return
+        if self._suppress_sprite_release and not self._dragged:
+            self._pressed_session = None
+            self._pressed_lever = False
+            self._pressed_sprite = False
+            self._sprite_press_in_body = False
+            self._suppress_sprite_release = False
+            self._drag_offset = None
+            self._ease_to(self._press_anim, self._press, 0.0)
+            return
+        if self._sprite_click_timer.isActive() and self._sprite_interactive():
+            # 已经排队的单击被第二次按下/空白点击打断；释放不再排队也不误开工具箱。
+            self._sprite_click_timer.stop()
+            was_in_body = self._sprite_press_in_body
+            self._pressed_sprite = False
+            self._pressed_session = None
+            self._pressed_lever = False
+            self._sprite_press_in_body = False
+            queued_was_in_body = self._sprite_at(event.position()) or was_in_body
+            self._ease_to(self._press_anim, self._press, 0.0)
+            self._drag_offset = None
+            if not queued_was_in_body and not self._dragged and not self._suppress_sprite_release:
+                self.activated.emit()
+            return
         self._ease_to(self._press_anim, self._press, 0.0)
+        # 第二次按下是 Qt 的手势识别，不能在按下时取消尚未完成的单击。
         pressed, self._pressed_session = self._pressed_session, None
         pressed_lever, self._pressed_lever = self._pressed_lever, False
         pressed_sprite, self._pressed_sprite = self._pressed_sprite, False
-        suppressed = self._suppress_sprite_release
-        self._suppress_sprite_release = False
-        if suppressed and not self._dragged:
-            self._drag_offset = None
-            return
+        press_in_body, self._sprite_press_in_body = self._sprite_press_in_body, False
+        was_pressed = pressed or pressed_lever or bool(pressed_sprite)
         if self._dragged:
             self._drag_offset = None
             self._clamp_to_screen()
@@ -1548,22 +1581,26 @@ class FloatingBall(QWidget):
         if self._sprite_interactive():
             # 只有落在精灵本体上才算「摸它」；机壳/屏幕空白处照常唤出工具箱。
             # 等一个双击间隔再互动，双击时不会先误触一次摸摸头。
-            if pressed_sprite and self._sprite_at(event.position()):
+            if press_in_body and pressed_sprite and self._sprite_at(event.position()):
+                # 从本体拖出去松手既不算点击，也不顺手打开工具箱。
                 self._sprite_click_timer.start()
                 return
-            self.activated.emit()
+            if not was_pressed:
+                self.activated.emit()
             return
         self.activated.emit()
 
     def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
-        if event.button() == Qt.LeftButton and self._sprite_interactive():
-            self._sprite_click_timer.stop()
-            self._suppress_sprite_release = True
-            self._pressed_sprite = False
-            # 只有双击小精灵本体才打开精灵面板；双击屏幕空白不重复触发，
-            # 第一次松手已经把工具箱唤出来了。
-            if self._sprite_at(event.position()):
+        if event.button() == Qt.LeftButton and not self._dragged:
+            if self._sprite_interactive() and self._sprite_at(event.position()):
+                self._sprite_click_timer.stop()
+                self._pressed_sprite = False
+                self._suppress_sprite_release = True
                 self.spriteRequested.emit()
+                event.accept()
+                return
+            # 空白屏的首次松开已经唤出工具箱；重复释放只标记抑制，不重发激活。
+            self._suppress_sprite_release = True
             event.accept()
             return
         super().mouseDoubleClickEvent(event)
@@ -1573,19 +1610,31 @@ class FloatingBall(QWidget):
         return self._mini_mode == "sprite" and self._view == "agent"
 
     def _sprite_at(self, point: QPointF) -> bool:
-        """点是否落在小精灵本体（而非整块屏幕）上。"""
-        if not self._sprite_interactive():
-            return False
+        """命中可见小精灵本体；背景、外框、透明像素和玻璃裁外都不可点。"""
         hit = self._sprite_hit
-        if hit is None or hit.isEmpty():
+        if not self._sprite_interactive() or hit is None or hit.isEmpty():
             return False
-        # 入场时整屏会从 0.9 缩放到 1.0；把鼠标位置反变换回绘制坐标系。
+        x, y = point.x(), point.y()
+        # 入场时整屏会从 0.9 缩放到 1.0，必须用同一变换采样。
         enter = float(getattr(self, "_enter", 1.0) or 1.0)
-        local = QPointF(point)
         if 0.05 < enter < 0.999:
-            center = QPointF(self.width() / 2.0, self.height() / 2.0)
-            local = center + (local - center) / enter
-        return hit.contains(local)
+            cx, cy = self.width() / 2.0, self.height() / 2.0
+            x, y = cx + (x - cx) / enter, cy + (y - cy) / enter
+        # 精灵为整数像素绘制，不相邻的像素之间不会因浮点缩放变成可点区域。
+        xi, yi = math.floor(x), math.floor(y)
+        if not hit.contains(xi + 0.5, yi + 0.5):
+            return False
+        if float(getattr(self, "_sprite_scale", 1.0) or 1.0) < 0.999:
+            cx, cy = self.width() / 2.0, self.height() / 2.0
+            x, y = cx + (x - cx) / self._sprite_scale, cy + (y - cy) / self._sprite_scale
+        path = self._sprite_glass
+        if path is not None and not path.isEmpty() and not path.contains(QPointF(x, y)):
+            return False
+        i = int(math.floor((x - hit.left()) / hit.width() * self._sprite_grid.width()))
+        j = int(math.floor((y - hit.top()) / hit.height() * self._sprite_grid.height()))
+        mask = self._sprite_mask
+        return bool(mask and 0 <= i < mask.width() and 0 <= j < mask.height()
+                    and mask.pixelColor(i, j).alpha() >= 128)
 
     def _set_sprite_hover(self, over: bool) -> None:
         target = 1.0 if over else 0.0
@@ -1597,6 +1646,7 @@ class FloatingBall(QWidget):
         elif abs(self._hover - target) < 0.01:
             return
         self._ease_to(anim, self._hover, target)
+        self.update()
 
     def _on_sprite_click_timeout(self) -> None:
         if self._sprite_interactive():
@@ -1901,6 +1951,7 @@ class FloatingBall(QWidget):
             painter.translate(self.width() / 2, self.height() / 2)
             painter.scale(self._enter, self._enter)
             painter.translate(-self.width() / 2, -self.height() / 2)
+        self._sprite_scale = s
 
         # 外壳、玻璃底色、扫描线与暗角都是静态的：缓存成位图，
         # 每帧只重画机器人、场景与光带（省下的正是 AA 圆角与文字排版）
@@ -1912,6 +1963,7 @@ class FloatingBall(QWidget):
         painter.save()
         clip = QPainterPath()
         clip.addRoundedRect(glass, chrome.glass_radius * s, chrome.glass_radius * s)
+        self._sprite_glass = clip
         painter.setClipPath(clip)
         self._paint_screen(painter, content, now)
         art.draw_glass_band(painter, glass, s, now)
@@ -2100,32 +2152,42 @@ class FloatingBall(QWidget):
         )
         parts = self._sprite_frame_cache
         if not isinstance(parts, dict):
-            parts = {"key": None, "bg": QPixmap(), "sprite": QImage(), "text": QPixmap(), "size": ()}
+            parts = {"key": None, "bg": QPixmap(), "sprite": QImage(), "grid": QImage(), "text": QPixmap(), "size": ()}
             self._sprite_frame_cache = parts
         size_key = (self.size(), round(self.devicePixelRatioF(), 4), content)
-        if parts.get("size") != size_key:
+        shell_key = (size_key, level, bool(snap.get("napping")), str(snap.get("equipped") or ""), bool((snap.get("focus") or {}).get("active")), repr(snap))
+        if parts.get("shell_key") != shell_key:
             bg = art.device_pixmap(content.width(), content.height(), self.devicePixelRatioF())
+            shell_layer = art.device_pixmap(content.width(), content.height(), self.devicePixelRatioF())
+            shell_layer.fill(Qt.transparent)
             bp = QPainter(bg)
+            bp.setRenderHint(QPainter.TextAntialiasing, True)
             bp.translate(-content.left(), -content.top())
             sprite_art.art.draw_scene(bp, content, 0.0, False, 2 if content.width() >= 90 else (1 if content.width() >= 56 else 0), 18.0)
             bp.end()
             # 静态屏幕壳：房间与文字不必参与按下/庆祝/每帧绘制的内存分配
-            shell_layer = QPixmap(bg.size())
-            shell_layer.fill(Qt.transparent)
             sp = QPainter(shell_layer)
+            sp.setRenderHint(QPainter.TextAntialiasing, True)
             sp.translate(-content.left(), -content.top())
             from . import sprite_art as sa
             sa.draw_sprite_screen(sp, content, dict(snap, stage=dict(snap.get("stage") or {}, level=level)), 0.0, animation=dict(vars(frame), sprite_frame=QImage()))
             sp.end()
-            parts.update({"size": size_key, "bg": bg, "text": shell_layer})
+            parts.update({"size": size_key, "shell_key": shell_key, "bg": bg, "text": shell_layer})
         if parts["key"] != key or parts["sprite"].isNull():
-            parts.update(key=key, sprite=sprite_art.pixel_canvas_image(
-                level, content.width() / sprite_art._GRID, blink=blink, mood=mood,
-                wink_side=wink_side, accessory=frame.accessory,
+            pose = dict(
+                blink=blink, mood=mood, wink_side=wink_side, accessory=frame.accessory,
                 sway=frame.sway, arm=frame.arm, wave=frame.wave, bounce=frame.bounce,
                 page=frame.page, glint=frame.glint, flutter=frame.flutter,
                 halo_phase=frame.halo_phase, look=frame.look,
-            ))
+            )
+            grid = sprite_art.pixel_canvas_grid(level, **pose)
+            parts.update(
+                key=key, grid=grid,
+                sprite=grid.scaled(
+                    parts["sprite"].width(), parts["sprite"].height(),
+                    Qt.IgnoreAspectRatio, Qt.FastTransformation,
+                ),
+            )
         merged = dict(snap)
         merged["stage"] = dict(snap.get("stage") or {}, level=level)
         merged["equipped"] = frame.accessory
@@ -2140,7 +2202,14 @@ class FloatingBall(QWidget):
         sy = int(math.floor(dy + 0.5)) * unit
         painter.save()
         painter.setRenderHint(QPainter.SmoothPixmapTransform, False)
-        painter.drawImage(QRectF(ox + dx * unit, oy + sy, sprite_art._GRID * unit, sprite_art._GRID * unit), parts["sprite"])
+        body = QRectF(ox + dx * unit, oy + sy, sprite_art._GRID * unit, sprite_art._GRID * unit)
+        painter.drawImage(body, parts["sprite"])
+        # 保留整数像素变换；命中区由实际采样位图、边界和玻璃路径共同决定。
+        self._sprite_hit = body.intersected(content)
+        self._sprite_mask = parts["grid"]
+        self._sprite_grid = self._sprite_mask
+        if self._drag_offset is not None or not self._sprite_interactive():
+            self._sprite_hit = QRectF()
         painter.restore()
         painter.drawPixmap(0, 0, parts["text"])
 

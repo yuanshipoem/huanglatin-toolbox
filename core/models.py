@@ -20,7 +20,7 @@ from .state import StateStore
 from .storage import atomic_write_json, quarantine, read_json_object
 
 # 版本号：关于面板与标题栏读取同一处，避免多处手改不一致
-APP_VERSION = "1.5.5"
+APP_VERSION = "1.5.6"
 
 # 使用记录的容量上限：只留最近的明细，避免 user_tools.json 无限膨胀
 ACTIVITY_LIMIT = 800
@@ -615,6 +615,7 @@ class Catalog:
             return False
         category, tool = found
         target_category, target = target_found
+        snapshot = self.export_layout()
         category.tools.remove(tool)
         target_index = target_category.tools.index(target)
         target_category.tools.insert(target_index + (1 if after else 0), tool)
@@ -625,7 +626,9 @@ class Catalog:
             tool.section_id = target.section_id
         elif target_category is not category or category.sections:
             tool.section_id = ""
-        self.save()
+        if not self.save():
+            self.restore_layout(snapshot)
+            return False
         return True
 
     def export_layout(self) -> Dict[str, Any]:
@@ -640,11 +643,28 @@ class Catalog:
 
     def restore_layout(self, snapshot: Dict[str, Any]) -> bool:
         """仅用于本会话撤销到先前状态；不读取外部文件。"""
+        if not isinstance(snapshot, dict):
+            return False
+        raw_categories = snapshot.get("categories")
+        if not isinstance(raw_categories, list):
+            return False
         categories = []
-        for raw in snapshot.get("categories", []):
+        for raw in raw_categories:
             if not isinstance(raw, dict):
                 return False
-            categories.append(Category.from_dict(raw))
+            category = Category.from_dict(raw)
+            if len({tool.id for tool in category.tools}) != len(category.tools):
+                return False
+            for tool in category.tools:
+                tool.category_id = category.id
+            categories.append(category)
+        if len({category.id for category in categories}) != len(categories):
+            return False
+        state = (
+            self.app_name, self.subtitle, self.version,
+            dict(self.settings), list(self.categories),
+        )
+        previous_file = self.user_path.read_bytes() if self.user_path.exists() else None
         self.app_name = str(snapshot.get("appName", ""))
         self.subtitle = str(snapshot.get("subtitle", ""))
         self.version = int(snapshot.get("version", self.version) or self.version)
@@ -652,7 +672,13 @@ class Catalog:
         if isinstance(settings, dict):
             self.settings = dict(settings)
         self.categories = categories
-        return self.save()
+        try:
+            if not self.save():
+                raise OSError("layout restore could not be saved")
+        except OSError:
+            self.app_name, self.subtitle, self.version, self.settings, self.categories = state
+            raise
+        return True
 
     def place_tool(
         self, tool_id: str, target_category_id: str, section_id: str = "",
@@ -673,7 +699,12 @@ class Catalog:
                 section = tool.section_id
             elif section_id and not valid:
                 return None
-        if category is target and tool.section_id == section and before_id is None:
+        if (
+            category is target
+            and tool.section_id == section
+            and before_id is None
+            and target.tools[-1] is tool
+        ):
             return None
         category.tools.remove(tool)
         index = next(
@@ -698,11 +729,14 @@ class Catalog:
         if category is target:
             return False
         valid_sections = {section.id for section in target.sections}
+        snapshot = self.export_layout()
         category.tools.remove(tool)
         tool.category_id = target.id
         tool.section_id = section_id if section_id in valid_sections else ""
         target.tools.append(tool)
-        self.save()
+        if not self.save():
+            self.restore_layout(snapshot)
+            return False
         return True
 
     def move_tool_to_section(
@@ -718,9 +752,12 @@ class Catalog:
         target_section = section_id if section_id in valid_sections else ""
         if category is target and tool.section_id == target_section:
             return False
+        snapshot = self.export_layout()
         category.tools.remove(tool)
         tool.category_id = target.id
         tool.section_id = target_section
         target.tools.append(tool)
-        self.save()
+        if not self.save():
+            self.restore_layout(snapshot)
+            return False
         return True

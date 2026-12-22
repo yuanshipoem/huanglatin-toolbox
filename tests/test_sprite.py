@@ -308,6 +308,52 @@ def test_sprite_ball_celebrates_when_words_grow(qapp) -> None:
         ball.close()
 
 
+def test_sprite_ball_native_click_routes_agree_with_painted_body(qapp) -> None:
+    """真实绘制才有命中区：单击一次互动，双击只开面板；屏幕空白仍开工具箱。"""
+    from PySide6.QtCore import QEvent, QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+    from PySide6.QtWidgets import QApplication
+    from ui.floating_ball import FloatingBall
+
+    ball = FloatingBall("测试")
+    try:
+        ball.set_mini_mode("sprite")
+        ball._apply_size()
+        ball.show()
+        ball._enter = 1.0
+        ball.grab()
+        event_pos = QPointF(ball._sprite_hit.center().toPoint())
+        global_pos = QPointF(ball.mapToGlobal(event_pos.toPoint()))
+        assert ball._sprite_at(event_pos)
+        assert not ball._sprite_at(QPointF(6, 6))
+        seen = []
+        ball.activated.connect(lambda: seen.append("toolbox"))
+        ball._pet_sprite = lambda: seen.append("pet")
+        ball.spriteRequested.connect(lambda: seen.append("panel"))
+
+        def mouse(kind):
+            event = QMouseEvent(kind, event_pos, global_pos, Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)
+            QApplication.sendEvent(ball, event)
+
+        mouse(QEvent.MouseButtonPress)
+        mouse(QEvent.MouseButtonRelease)
+        assert ball._sprite_click_timer.isActive()
+        assert not seen
+        ball._sprite_click_timer.timeout.emit()
+        assert seen == ["pet"]
+
+        mouse(QEvent.MouseButtonPress)
+        mouse(QEvent.MouseButtonDblClick)
+        mouse(QEvent.MouseButtonRelease)
+        assert seen == ["pet", "panel"]
+        mouse(QEvent.MouseButtonPress)
+        mouse(QEvent.MouseButtonRelease)
+        ball._sprite_click_timer.timeout.emit()
+        assert seen == ["pet", "panel", "pet"]
+    finally:
+        ball.close()
+
+
 class _BallMouseEvent:
     """测试用的最小鼠标事件：只提供 FloatingBall handler 用到的接口。"""
 
@@ -336,14 +382,16 @@ class _BallMouseEvent:
 
 
 def _sprite_ball_with_hit(qapp):
-    from PySide6.QtCore import QRectF
-
     from ui.floating_ball import FloatingBall
 
     ball = FloatingBall("测试")
     ball.set_mini_mode("sprite")
-    # 不依赖字体/平台的实时绘制结果：明确指定“精灵本体”命中区域。
-    ball._sprite_hit = QRectF(30, 30, 100, 100)
+    # 用界面实际绘制出的本体、遮罩和碰撞区，不手填一个假设的矩形。
+    ball._apply_size()
+    ball.show()
+    ball._enter = 1.0
+    ball.grab()
+    assert not ball._sprite_hit.isEmpty()
     return ball
 
 
@@ -370,7 +418,8 @@ def test_sprite_ball_click_on_sprite_pets_and_blank_opens_toolbox(qapp) -> None:
     ball.spriteRequested.connect(lambda: requested.append(True))
     try:
         # 单击本体：先等过双击窗口，应互动而不是打开工具箱/精灵面板
-        _say_click(ball, 60, 60)
+        center = ball._sprite_hit.center()
+        _say_click(ball, center.x(), center.y())
         assert interacted == []
         assert ball._sprite_click_timer.isActive() is True
         QTest.qWait(520)
@@ -399,13 +448,14 @@ def test_sprite_ball_double_click_on_sprite_opens_panel_without_petting(qapp) ->
     ball.spriteInteracted.connect(interacted.append)
     ball.spriteRequested.connect(lambda: requested.append(True))
     try:
-        _say_click(ball, 60, 60)
-        dbl = _BallMouseEvent(60, 60)
+        center = ball._sprite_hit.center()
+        _say_click(ball, center.x(), center.y())
+        dbl = _BallMouseEvent(center.x(), center.y())
         ball.mouseDoubleClickEvent(dbl)
         assert dbl.accepted is True
         assert requested == [True]
         # 双击后的最后一次 release 不应补一次摸摸头
-        ball.mouseReleaseEvent(_BallMouseEvent(60, 60))
+        ball.mouseReleaseEvent(_BallMouseEvent(center.x(), center.y()))
         QTest.qWait(520)
         assert interacted == []
         assert activated == []

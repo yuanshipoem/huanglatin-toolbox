@@ -275,7 +275,8 @@ class CategoryButton(_MotionMixin, QFrame):
         self._drop_after = True
         self._tool_drop_hover = False
         self._setup_motion()
-        self.setFixedHeight(42)
+        # 比旧版矮 2px，九个默认分类可在 800px 高的窗口里一屏排开。
+        self.setFixedHeight(40)
         self.setCursor(Qt.PointingHandCursor)
         self.setFocusPolicy(Qt.StrongFocus)
         self.setAccessibleName(f"分类：{category.name}")
@@ -456,6 +457,8 @@ class CategoryButton(_MotionMixin, QFrame):
         painter.setRenderHint(QPainter.Antialiasing, True)
 
         sel, hov = self._sel, self._hov
+        cy = self.height() / 2
+        center = round(cy)
         rect = self.rect().adjusted(1, 0, -1, 0)
         if hov > 0.01 and sel < 0.99:
             hover_bg = QColor(p.surface)
@@ -469,20 +472,20 @@ class CategoryButton(_MotionMixin, QFrame):
             painter.setBrush(pill)
             painter.setPen(Qt.NoPen)
             painter.drawRoundedRect(rect, 8, 8)
-            indicator = QRect(4, int(21 - 10 * sel), 3, int(20 * sel))
+            indicator = QRect(4, int(center - 10 * sel), 3, int(20 * sel))
             painter.setBrush(QColor(p.accent))
             painter.drawRoundedRect(indicator, 1.5, 1.5)
 
         icon_color = mix_color(QColor(p.icon_tint), QColor(p.accent), sel)
         icon = category_small_icon(self.category.icon, 18, icon_color.name())
-        painter.drawPixmap(15, 12, 18, 18, icon_pixmap(icon, 18))
+        painter.drawPixmap(15, round(cy - 9), 18, 18, icon_pixmap(icon, 18))
 
         font = QFont()
         font.setPixelSize(Theme.px(13))
         font.setBold(sel > 0.5)
         painter.setFont(font)
         painter.setPen(mix_color(QColor(p.text), QColor(p.accent), sel))
-        painter.drawText(43, 27, self.category.name)
+        painter.drawText(43, center + 6, self.category.name)
 
         preview = str(self.property("dragPreview") or "")
         is_source = preview == "源工具"
@@ -514,11 +517,13 @@ class CategoryButton(_MotionMixin, QFrame):
         painter.setFont(count_font)
         metrics = QFontMetrics(count_font)
         count_width = metrics.horizontalAdvance(count_text)
-        badge_rect = QRect(self.width() - count_width - 24, 13, count_width + 13, 18)
+        badge_rect = QRect(self.width() - count_width - 24, round(cy - 8), count_width + 13, 18)
         if self._tool_drop_hover:
             target_text = self.property("dropLabel") or "移入"
             target_width = metrics.horizontalAdvance(target_text) + 13
-            badge_rect = QRect(self.width() - target_width - 8, 13, target_width, 18)
+            badge_rect = QRect(
+                self.width() - target_width - 8, round(cy - 8), target_width, 18
+            )
             painter.setBrush(QColor(p.accent))
             painter.setPen(Qt.NoPen)
             painter.drawRoundedRect(badge_rect, 9, 9)
@@ -1932,7 +1937,10 @@ class ToggleSwitch(QWidget):
         self._checked = bool(checked)
         self._pos = 1.0 if checked else 0.0
         self._hovered = False
-        self.setFixedSize(self.W, self.H)
+        self._pressed = False
+        self._focus_from_keyboard = False
+        self._dragging = False
+        self.setFixedSize(self.W + 4, self.H + 4)
         self.setCursor(Qt.PointingHandCursor)
         self.setAttribute(Qt.WA_Hover, True)
         # 自绘开关也接键盘：Tab 能落脚，空格/回车能切换。
@@ -1981,11 +1989,49 @@ class ToggleSwitch(QWidget):
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.LeftButton:
-            self.setChecked(not self._checked)
+            if self.isEnabled():
+                self._pressed = True
+                self.setFocus(Qt.MouseFocusReason)
+                self.update()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if not self.isEnabled():
+            self._pressed = False
+        if event.button() == Qt.LeftButton and self._pressed:
+            self._pressed = False
+            self.update()
+            if self.isEnabled() and self.rect().contains(event.position().toPoint()):
+                self.setChecked(not self._checked)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def focusInEvent(self, event) -> None:
+        super().focusInEvent(event)
+        self._focus_from_keyboard = event.reason() in (
+            Qt.TabFocusReason, Qt.BacktabFocusReason, Qt.ShortcutFocusReason
+        )
+        self.update()
+
+    def changeEvent(self, event) -> None:
+        super().changeEvent(event)
+        if event.type() == QEvent.EnabledChange:
+            self._pressed = False
+            self.update()
+
+    def focusOutEvent(self, event) -> None:
+        self._focus_from_keyboard = False
+        self.update()
+        super().focusOutEvent(event)
 
     def keyPressEvent(self, event) -> None:  # noqa: N802
         if event.key() in (Qt.Key_Space, Qt.Key_Return, Qt.Key_Enter):
-            self.setChecked(not self._checked)
+            if self.isEnabled() and not event.isAutoRepeat():
+                self._focus_from_keyboard = True
+                self.setChecked(not self._checked)
             event.accept()
             return
         super().keyPressEvent(event)
@@ -1995,11 +2041,9 @@ class ToggleSwitch(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
         if not self.isEnabled():
-            # 自绘控件不吃 QSS 的 disabled 配色，得自己压透明度，
-            # 否则"总开关关了、下面几个还是亮的"，看着像没生效
-            painter.setOpacity(0.35)
+            painter.setOpacity(0.45)
 
-        track = QRectF(0.5, 0.5, self.W - 1.0, self.H - 1.0)
+        track = QRectF(2.5, 2.5, self.W - 1.0, self.H - 1.0)
         on_color = QColor(p.accent)
         off_color = QColor(p.surface_alt if Theme.dark else p.border)
         # 滑动过程中在两种底色间插值，避免中途出现生硬色块
@@ -2014,15 +2058,21 @@ class ToggleSwitch(QWidget):
         painter.drawRoundedRect(track, track.height() / 2.0, track.height() / 2.0)
 
         size = self.H - 5.0
-        left = 2.5
-        right = self.W - size - 2.5
+        left = track.left() + 2
+        right = track.right() - 2 - size
         x = left + (right - left) * self._pos
-        knob_rect = QRectF(x, 2.5, size, size)
+        knob_rect = QRectF(x, track.top() + 2, size, size)
         painter.setPen(Qt.NoPen)
         painter.setBrush(QColor(0, 0, 0, 26))
         painter.drawEllipse(knob_rect.adjusted(0, 1.2, 0, 1.2))
         painter.setBrush(QColor(p.surface))
         painter.drawEllipse(knob_rect)
+        if self._focus_from_keyboard:
+            painter.setOpacity(1)
+            painter.setPen(QPen(QColor(p.focus), 2))
+            painter.setBrush(Qt.NoBrush)
+            # 焦点环在轨道外侧，不用颜色掩盖选中态。
+            painter.drawRoundedRect(track.adjusted(1, 1, -1, -1), track.height() / 2, track.height() / 2)
         painter.end()
 
 
@@ -2039,8 +2089,11 @@ class SegmentBar(QWidget):
         self.items = list(items)
         self._current = max(0, min(current, len(self.items) - 1))
         self._hover = -1
+        self._press = -1
         self.setFixedHeight(self.HEIGHT)
         self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setAccessibleName("选项")
         self.setCursor(Qt.PointingHandCursor)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
 
@@ -2094,8 +2147,38 @@ class SegmentBar(QWidget):
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.LeftButton:
             index = self._index_at(event.position().x())
+            self._press = index
+            self.setFocus(Qt.MouseFocusReason)
             if index >= 0 and index != self._current:
                 self.set_current(index, emit=True)
+            self.update()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton and self._press >= 0:
+            self._press = -1
+            self.update()
+        super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        if event.key() in (Qt.Key_Left, Qt.Key_Up, Qt.Key_Right, Qt.Key_Down):
+            step = -1 if event.key() in (Qt.Key_Left, Qt.Key_Up) else 1
+            self.set_current(self._current + step, emit=True)
+            self.update()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def focusInEvent(self, event) -> None:
+        super().focusInEvent(event)
+        self.update()
+
+    def focusOutEvent(self, event) -> None:
+        self._press = -1
+        super().focusOutEvent(event)
+        self.update()
 
     def paintEvent(self, event) -> None:  # noqa: N802
         p = Theme.palette()
@@ -2113,13 +2196,13 @@ class SegmentBar(QWidget):
         rects = self._item_rects()
         for index, rect in enumerate(rects):
             selected = index == self._current
-            if selected:
+            if selected or index == self._press:
                 pill = rect.adjusted(1.5, 1.5, -1.5, -1.5)
                 painter.setPen(Qt.NoPen)
                 painter.setBrush(QColor(0, 0, 0, 16))
                 painter.drawRoundedRect(pill.adjusted(0, 1.4, 0, 1.4), pill.height() / 2.0, pill.height() / 2.0)
-                painter.setBrush(QColor(p.surface))
-                painter.setPen(QPen(QColor(p.border), 1))
+                painter.setBrush(QColor(p.accent_soft if index == self._press else p.surface))
+                painter.setPen(QPen(QColor(p.accent if selected and index == self._press else p.border), 1))
                 painter.drawRoundedRect(pill, pill.height() / 2.0, pill.height() / 2.0)
             elif index == self._hover:
                 painter.setPen(Qt.NoPen)
@@ -2132,6 +2215,10 @@ class SegmentBar(QWidget):
             painter.setFont(font)
             painter.setPen(QColor(p.text if selected else p.text_secondary))
             painter.drawText(rect, Qt.AlignCenter, self.items[index])
+        if self._press < 0 and self.hasFocus() and 0 <= self._current < len(rects):
+            painter.setPen(QPen(QColor(p.focus), 2))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRoundedRect(rects[self._current].adjusted(1, 1, -1, -1), 9, 9)
         painter.end()
 
 

@@ -1154,6 +1154,11 @@ def _pixel_canvas_sprite(
     return image
 
 
+def pixel_canvas_grid(level: int, **pose) -> QImage:
+    """20×20 authored sprite before the widget's pixel-preserving scale."""
+    return _pixel_canvas_sprite(max(1, min(6, int(level))), **pose)
+
+
 def pixel_canvas_image(level: int, unit: float, **pose) -> QImage:
     """Scale a cached native pixel grid, without re-rasterising each motion tick."""
     grid = _pixel_canvas_sprite(max(1, min(6, int(level))), **pose)
