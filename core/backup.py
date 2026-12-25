@@ -16,7 +16,7 @@ import zipfile
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .models import APP_VERSION
 from .storage import atomic_write_json, read_json_object
@@ -37,6 +37,7 @@ CORE_FILES = (
     "weather_cache.json",
     "agent_activity.json",
     "sprite.json",
+    "scenes.json",
 )
 CLIPBOARD_FILES = ("clipboard_history.json", "clipboard_panel.json")
 ALLOWED_FILES = CORE_FILES + CLIPBOARD_FILES
@@ -71,6 +72,8 @@ class BackupInfo:
     has_weather: bool = False
     has_activity: bool = False
     clipboard_items: int = 0
+    scenes: int = 0
+    automations: int = 0
 
 
 @dataclass
@@ -138,6 +141,8 @@ def _summary_from_files(files: Dict[str, bytes]) -> Dict[str, Any]:
         "has_hydration": "hydration.json" in files,
         "has_weather": "weather_cache.json" in files,
         "has_activity": "agent_activity.json" in files,
+        "scenes": 0,
+        "automations": 0,
         "clipboard_items": 0,
     }
     if "user_tools.json" in files:
@@ -180,6 +185,14 @@ def _summary_from_files(files: Dict[str, bytes]) -> Dict[str, Any]:
         items = data.get("items")
         if isinstance(items, list):
             summary["clipboard_items"] = len(items)
+    if "scenes.json" in files:
+        data = _read_json_bytes(files["scenes.json"], "scenes.json")
+        scenes = data.get("scenes")
+        automations = data.get("automations")
+        if isinstance(scenes, list):
+            summary["scenes"] = len(scenes)
+        if isinstance(automations, list):
+            summary["automations"] = len(automations)
     return summary
 
 
@@ -265,6 +278,8 @@ def export_backup(data_dir: Path, destination: Path, include_clipboard: bool = F
         has_weather=bool(summary.get("has_weather")),
         has_activity=bool(summary.get("has_activity")),
         clipboard_items=int(summary.get("clipboard_items") or 0),
+        scenes=int(summary.get("scenes") or 0),
+        automations=int(summary.get("automations") or 0),
     )
 
 
@@ -371,6 +386,8 @@ def _read_archive(path: Path) -> Tuple[BackupInfo, Dict[str, bytes], Dict[str, A
         has_weather=bool(summary.get("has_weather")),
         has_activity=bool(summary.get("has_activity")),
         clipboard_items=_int_or_zero(summary.get("clipboard_items")),
+        scenes=_int_or_zero(summary.get("scenes")),
+        automations=_int_or_zero(summary.get("automations")),
     )
     return info, files, manifest
 
@@ -559,6 +576,101 @@ def _merge_clipboard(local: Dict[str, Any], incoming: Dict[str, Any]) -> Dict[st
     return result
 
 
+def _merge_scenes(local: Dict[str, Any], incoming: Dict[str, Any]) -> Dict[str, Any]:
+    """场景按 id 合并：保留本机已校验的条目与顺序，只补入有效且缺失的远端项。"""
+    from .scenes import (
+        MAX_ACTIONS,
+        MAX_AUTOMATIONS,
+        MAX_SCENES,
+        SCENES_VERSION,
+        Automation,
+        Scene,
+    )
+
+    try:
+        local_scenes = local.get("scenes", [])
+        local_automations = local.get("automations", [])
+        incoming_scenes = incoming.get("scenes", [])
+        incoming_automations = incoming.get("automations", [])
+        if (
+            local.get("version") != SCENES_VERSION
+            or incoming.get("version") != SCENES_VERSION
+        ):
+            raise BackupError("场景压缩包版本不受支持，未修改本机场景")
+        if not all(
+            isinstance(items, list)
+            for items in (
+                local_scenes,
+                local_automations,
+                incoming_scenes,
+                incoming_automations,
+            )
+        ):
+            raise BackupError("场景压缩包列表格式异常，未修改本机场景")
+
+        # 本机文件必须完整可解析；发现疑似旧版或损坏数据时宁可中止，也不覆盖/裁剪。
+        scene_ids: Set[str] = set()
+        automation_ids: Set[str] = set()
+        if len(local_scenes) > MAX_SCENES or len(local_automations) > MAX_AUTOMATIONS:
+            raise BackupError("本机场景或定时任务超出上限，未修改本机场景")
+        for item in local_scenes:
+            actions = item.get("actions") if isinstance(item, dict) else None
+            if isinstance(actions, list) and len(actions) > MAX_ACTIONS:
+                raise BackupError("本机场景含有超出上限的动作，未修改本机场景")
+            try:
+                scene = Scene.from_dict(item, strict=True)
+            except (ValueError, TypeError, KeyError):
+                raise BackupError("本机 scenes.json 含有损坏或旧版场景，未修改本机场景")
+            if scene.id in scene_ids:
+                raise BackupError("本机 scenes.json 含有重复场景 ID，未修改本机场景")
+            scene_ids.add(scene.id)
+        for item in local_automations:
+            try:
+                automation = Automation.from_dict(item, strict=True)
+            except (ValueError, TypeError, KeyError):
+                raise BackupError("本机 scenes.json 含有损坏或旧版定时任务，未修改本机场景")
+            if automation.id in automation_ids or automation.scene_id not in scene_ids:
+                raise BackupError("本机 scenes.json 含有重复或孤立定时任务，未修改本机场景")
+            automation_ids.add(automation.id)
+
+        result = copy.deepcopy(local)
+        result["version"] = SCENES_VERSION
+        merged_scenes = result["scenes"]
+        merged_automations = result["automations"]
+
+        # 远端坏项跳过而不拖累其他有效项；写入前统一规范化为当前格式。
+        for item in incoming_scenes:
+            if len(merged_scenes) >= MAX_SCENES:
+                break
+            actions = item.get("actions") if isinstance(item, dict) else None
+            if isinstance(actions, list) and len(actions) > MAX_ACTIONS:
+                continue
+            try:
+                scene = Scene.from_dict(item, strict=True)
+            except (ValueError, TypeError, KeyError):
+                continue
+            if scene.id in scene_ids:
+                continue
+            merged_scenes.append(scene.to_dict())
+            scene_ids.add(scene.id)
+        for item in incoming_automations:
+            if len(merged_automations) >= MAX_AUTOMATIONS:
+                break
+            try:
+                automation = Automation.from_dict(item, strict=True)
+            except (ValueError, TypeError, KeyError):
+                continue
+            if automation.id in automation_ids or automation.scene_id not in scene_ids:
+                continue
+            merged_automations.append(automation.to_dict())
+            automation_ids.add(automation.id)
+        return result
+    except BackupError:
+        raise
+    except (ValueError, TypeError, KeyError, AttributeError) as exc:
+        raise BackupError("场景压缩包结构异常，未修改本机场景") from exc
+
+
 def backup_dir(data_dir: Path) -> Path:
     return Path(data_dir) / BACKUP_DIR_NAME
 
@@ -683,6 +795,8 @@ def import_backup(
                 payload = _merge_hydration(local_payload, incoming)
             elif name == "agent_activity.json":
                 payload = _merge_activity(local_payload, incoming)
+            elif name == "scenes.json":
+                payload = _merge_scenes(local_payload, incoming)
             elif name in CLIPBOARD_FILES:
                 payload = _merge_clipboard(local_payload, incoming) if name == "clipboard_history.json" else incoming
             else:

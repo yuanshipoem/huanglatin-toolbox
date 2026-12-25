@@ -19,6 +19,7 @@ from core.backup import (
     list_backups,
 )
 from core.storage import atomic_write_json
+from core.scenes import SceneStore
 
 
 def _seed(data_dir: Path) -> None:
@@ -309,3 +310,146 @@ def test_auto_backup_respects_interval_and_retention(tmp_path: Path):
 def test_export_without_any_user_data_raises(tmp_path: Path):
     with pytest.raises(BackupError, match="没有可以备份"):
         export_backup(tmp_path / "empty", tmp_path / "x.hlbackup")
+
+
+def test_scenes_round_trip_and_merge_keeps_local_edits(tmp_path: Path):
+    local = tmp_path / "local"
+    local.mkdir()
+    atomic_write_json(
+        local / "scenes.json",
+        {
+            "version": 1,
+            "scenes": [
+                {
+                    "id": "local-scene",
+                    "name": "本机版",
+                    "actions": [{"id": "a1", "kind": "notify", "text": "旧文案"}],
+                }
+            ],
+            "automations": [
+                {
+                    "id": "local-auto",
+                    "name": "本机定时",
+                    "scene_id": "local-scene",
+                    "time_hhmm": "09:00",
+                    "weekdays": [1],
+                }
+            ],
+        },
+    )
+    archive = tmp_path / "scenes.hlbackup"
+    info = export_backup(local, archive)
+    assert info.scenes == 1 and info.automations == 1
+
+    incoming = tmp_path / "incoming"
+    incoming.mkdir()
+    atomic_write_json(
+        incoming / "scenes.json",
+        {
+            "version": 1,
+            "scenes": [
+                {
+                    "id": "local-scene",
+                    "name": "备份里的旧版",
+                    "actions": [{"id": "a0", "kind": "notify", "text": "应丢弃"}],
+                },
+                {
+                    "id": "remote-scene",
+                    "name": "备份新增",
+                    "actions": [
+                        {"id": "a2", "kind": "notify", "text": "导入", "delay_seconds": 1}
+                    ],
+                },
+                {
+                    "id": "broken-scene",
+                    "name": "缺少动作的坏场景",
+                    "actions": [],
+                },
+            ],
+            "automations": [
+                {
+                    "id": "remote-auto-1",
+                    "name": "备份新增定时",
+                    "scene_id": "remote-scene",
+                    "time_hhmm": "10:00",
+                    "weekdays": [2],
+                },
+                {
+                    "id": "orphan",
+                    "name": "孤立定时",
+                    "scene_id": "missing",
+                    "time_hhmm": "10:00",
+                    "weekdays": [2],
+                },
+                {
+                    "id": "bad-weekday",
+                    "name": "星期越界",
+                    "scene_id": "remote-scene",
+                    "time_hhmm": "10:00",
+                    "weekdays": [7],
+                },
+                {
+                    "id": "local-auto",
+                    "name": "备份里的同名任务",
+                    "scene_id": "remote-scene",
+                    "time_hhmm": "23:00",
+                    "weekdays": [2],
+                },
+            ],
+        },
+    )
+    merged_archive = tmp_path / "incoming.hlbackup"
+    export_backup(incoming, merged_archive)
+    result = import_backup(local, merged_archive, mode="merge")
+    assert "scenes.json" in result.restored and result.safety_backup is not None
+    merged = json.loads((local / "scenes.json").read_text(encoding="utf-8"))
+    assert [scene["id"] for scene in merged["scenes"]] == ["local-scene", "remote-scene"]
+    assert merged["scenes"][0]["name"] == "本机版"
+    assert merged["scenes"][0]["actions"][0]["text"] == "旧文案"
+    assert [item["id"] for item in merged["automations"]] == ["local-auto", "remote-auto-1"]
+    assert merged["automations"][0]["time_hhmm"] == "09:00"
+    assert merged["automations"][0]["name"] == "本机定时"
+    assert merged["automations"][1]["time_hhmm"] == "10:00"
+    # 合并后的文件必须能被新场景页直接加载，而不是要靠旧字段兼容才勉强读入。
+    canonical = SceneStore(local / "scenes.json")
+    assert canonical.read_only_reason is None
+    assert [item.id for item in canonical.scenes] == ["local-scene", "remote-scene"]
+    assert [item.id for item in canonical.automations] == ["local-auto", "remote-auto-1"]
+
+    # 覆盖导入会按备份原样恢复，且日程数据随备份一起回退。
+    overwrite = import_backup(local, archive, mode="overwrite")
+    assert "scenes.json" in overwrite.restored
+    restored = json.loads((local / "scenes.json").read_text(encoding="utf-8"))
+    assert [scene["id"] for scene in restored["scenes"]] == ["local-scene"]
+    assert restored["automations"][0]["id"] == "local-auto"
+
+
+@pytest.mark.parametrize(
+    "local_scenes",
+    [
+        {"version": 1, "scenes": [{"id": "local", "name": "坏", "actions": []}], "automations": []},
+        {"version": 99, "scenes": [], "automations": []},
+    ],
+)
+def test_merge_refuses_broken_or_old_local_scenes_without_touching_them(tmp_path: Path, local_scenes):
+    local = tmp_path / "local"
+    local.mkdir()
+    atomic_write_json(local / "scenes.json", local_scenes)
+    before = (local / "scenes.json").read_bytes()
+
+    incoming = tmp_path / "incoming"
+    incoming.mkdir()
+    atomic_write_json(
+        incoming / "scenes.json",
+        {
+            "version": 1,
+            "scenes": [{"id": "remote", "name": "备份", "actions": [{"id": "a1", "kind": "notify", "text": "你好"}]}],
+            "automations": [],
+        },
+    )
+    archive = tmp_path / "incoming.hlbackup"
+    export_backup(incoming, archive)
+
+    with pytest.raises(BackupError, match="未修改本机场景"):
+        import_backup(local, archive, mode="merge")
+    assert (local / "scenes.json").read_bytes() == before

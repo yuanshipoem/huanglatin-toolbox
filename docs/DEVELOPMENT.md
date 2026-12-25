@@ -25,7 +25,9 @@ python tools/selfcheck.py        # 真实离屏 UI 与持久化冒烟
 - `tests/conftest.py` 提供一次性的离屏 `QApplication`；测试不会读写真实用户数据。
 - `.github/workflows/ci.yml` 在 Windows runner 上跑 `pytest` 与 `selfcheck.py`（`QT_QPA_PLATFORM=offscreen`）。
 - `requirements-dev.txt` 只比运行时多一个 `pytest`（含 pytest-qt）。
-- 单元测试覆盖：数据模型与旧数据迁移、剪贴板与置顶、喝水记录与跨天、启动器格式、Agent 状态机、启动页阶段推进与淡出、剪贴板面板键盘操作、自定义模式卡片徽标与对话框名称校验。
+- 单元测试覆盖：数据模型与旧数据迁移、剪贴板与置顶、喝水记录与跨天、启动器格式、Agent 状态机、启动页阶段推进与淡出、剪贴板面板键盘操作、自定义模式卡片徽标与对话框名称校验、无边框主窗八方向缩放与圆角内容面。
+
+主窗缩放由 `ui/main_window.py` 的手动事件过滤器实现：`resize_edges_at` 计算可见边角命中，`resized_window_geometry` 钉住对边并限制在 980×640；交互控件的祖先链不参与起拖。PySide6 中空边集写成 `Qt.Edge(0)`（`Qt.Edges()` 会抛 `TypeError`），`Qt.Edges` 仅作类型注解。主题里 `#content` 必须保持透明，圆角统一由带投影的 `#container` 提供。
 
 应用 logo：`assets/logo.png`（卡通黄鼹鼠），同时用作窗口图标；缺失时自动回退到内置矢量图标。
 
@@ -37,6 +39,7 @@ huanglatin_toolbox/
 ├── core/
 │   ├── models.py           # Tool / Category / Catalog 数据模型与 CRUD
 │   ├── state.py            # 本机状态（统计 / 界面偏好）读写与旧数据迁移
+│   ├── scenes.py           # 本地场景与定时任务的数据模型、校验、触发计算与持久化
 │   ├── clipboard.py        # 剪贴板历史：监听、去重、持久化、写回（与悬浮球解耦）
 │   ├── backup.py           # 数据备份/迁移：.hlbackup 导出校验、合并/覆盖导入、自动备份
 │   ├── storage.py          # 原子写入、上一版备份、坏文件隔离
@@ -56,6 +59,11 @@ huanglatin_toolbox/
 │   ├── widgets.py          # 窗口按钮、卡片、图标选择器、对话框
 │   ├── hardware_page.py    # 硬件检测页：仪表、曲线、扫描动画
 │   ├── activity_page.py    # 使用记录的统计报表页
+│   ├── scenes_page.py      # 场景与定时页：列表、执行进度与报告
+│   ├── scene_motion.py     # 场景卡悬停/呼吸、入场淡入与报告进度条的自绘动效
+│   ├── scene_dialogs.py    # 场景 / 定时编辑器、步骤编辑与动作参数选择
+│   ├── scene_executor.py   # 在 UI 线程外等待、在 UI 线程执行启动 / 专注 / 提醒的场景运行器
+│   ├── scene_scheduler.py  # 本地秒级轮询、错过检测、专注与忙碌跳过
 │   ├── agent_art.py        # CRT 外壳、像素机器人、屏幕场景（纯 QPainter）
 │   ├── agent_watch.py      # 监视线程（文件 IO 与进程枚举在后台）
 │   ├── floating_ball.py    # 桌面悬浮球：小电脑 / 圆片两种外观
@@ -105,6 +113,7 @@ state.json                   # 使用统计与界面偏好（自动生成）
 clipboard_history.json       # 粘贴历史（自动生成）
 clipboard_panel.json         # 粘贴面板上次拖放的位置（自动生成）
 agent_activity.json          # Agent 忙碌区段与完成事件（自动生成）
+scenes.json                  # 手动场景与本地定时任务（首次保存时自动生成）
 hydration.json               # 喝水记录与提醒设置（自动生成，只留最近 7 天）
 weather_cache.json           # 天气缓存（自动生成）
 backups/                     # .hlbackup 备份；auto-* 为自动备份，pre-import-* 为导入前安全备份
@@ -134,6 +143,8 @@ agents/                      # 自报心跳目录（可选，任何 agent 可写
   读取时检查清单、版本、文件集合、单文件/总解压大小与校验值，写入目标为原子 JSON。
   导入前自动生成 `pre-import-*.hlbackup`；剪贴板历史默认不导出、不恢复，只有显式勾选才处理。
   自动备份在启动时按 7 天节流、最多保留 5 份，失败静默不阻塞启动。
+- **场景数据保护**：`SceneStore` 对损坏、旧版、重复 ID、孤立定时或超限数据启用只读保护，写入前不覆盖原文件；备份合并只接受本机完整有效的 `scenes.json`，远端坏条目跳过，不会裁剪本机条目。专注保护与自动调度共享内存快照，提醒只有实际显示成功才报告完成。
+- **场景动效边界**：`ui/scene_motion.py` 提供一次性的 `play_reveal` / `settle_reveal`、自绘悬停与呼吸的 `SceneCard`、细进度条 `RunProgressBar`，以及页面唯一的 40ms `RunningPulseDriver`（周期 1.8 秒）。驱动只在有运行中卡片或进度条且页面可见、未最小化、系统允许动画时计时，其余情况立即回写静止状态；每张卡片/报告行/进度条隐藏或销毁时都会收尾，不留半透明残影。所有动效均为纯 UI，不改变执行器、报告或持久化语义；`motion_enabled()` 读取 Windows `SPI_GETCLIENTAREAANIMATION`。
 
 ## 后续可扩展
 

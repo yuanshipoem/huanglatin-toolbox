@@ -650,7 +650,8 @@ def stylesheet() -> str:
         border-bottom-left-radius: 11px;
     }}
 
-    QWidget#content {{ background: {p.window}; }}
+    /* 内容页叠在 #container 上：不要再铺一层直角底色，否则会盖掉右下圆角。 */
+    QWidget#content {{ background: transparent; }}
 
     QLineEdit#search {{
         background: {p.surface};

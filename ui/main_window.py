@@ -36,9 +36,24 @@ from PySide6.QtCore import (
     QUrl,
     Signal,
 )
-from PySide6.QtGui import QColor, QDesktopServices, QFont, QIcon, QKeySequence, QPainter, QPixmap, QShortcut
+from PySide6.QtGui import (
+    QColor,
+    QCursor,
+    QDesktopServices,
+    QFont,
+    QIcon,
+    QKeySequence,
+    QPainter,
+    QPixmap,
+    QShortcut,
+)
 from PySide6.QtWidgets import (
+    QAbstractButton,
+    QAbstractItemView,
+    QAbstractSlider,
+    QAbstractSpinBox,
     QApplication,
+    QComboBox,
     QDialog,
     QFileDialog,
     QFrame,
@@ -49,11 +64,13 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMenu,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QSizePolicy,
     QStackedWidget,
     QSystemTrayIcon,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -86,6 +103,7 @@ from core.launcher import (
 )
 from core.metadata import program_fields
 from core.models import APP_VERSION, Catalog, Category, Section, Tool
+from core.scenes import Automation, Scene, SceneAction, SceneStore
 from core.sprite import (
     ACTIVITY_WINDOW_SECONDS,
     WORD_SUFFIXES,
@@ -104,6 +122,9 @@ from .clipboard_panel import ClipboardPanel
 from .floating_ball import FloatingBall
 from .hardware_page import HardwarePage
 from .quit_dialog import QuitDialog
+from .scene_executor import SceneExecutor, describe_report
+from .scene_scheduler import SceneScheduler
+from .scenes_page import ScenesPage
 from .session_focus import focus_session
 from .sound import SoundKit
 from .sprite_card import growth_card_image, postcard_image, save_image
@@ -198,6 +219,93 @@ def fit_window_geometry(rect: QRect, available: QRect, min_w: int, min_h: int) -
     return QRect(x, y, width, height)
 
 
+# 无边框窗的可见边缘落在 container 上；透明投影留白不算有效抓取区。
+RESIZE_GRAB = 8
+RESIZE_HALO = 2
+
+
+def resize_edges_at(
+    pos: QPoint,
+    visible_rect: QRect,
+    grab: int = RESIZE_GRAB,
+    halo: int = RESIZE_HALO,
+) -> Qt.Edges:
+    """返回窗口坐标点的可拖拽边；边缘向可见框内抓取，向投影留白多容 2px。"""
+    edges = Qt.Edge(0)
+    if visible_rect.isEmpty() or grab <= 0:
+        return edges
+    if not visible_rect.adjusted(-halo, -halo, halo, halo).contains(pos):
+        return edges
+    x, y = pos.x(), pos.y()
+    if visible_rect.left() - halo <= x <= visible_rect.left() + grab - 1:
+        edges |= Qt.LeftEdge
+    elif visible_rect.right() - grab + 1 <= x <= visible_rect.right() + halo:
+        edges |= Qt.RightEdge
+    if visible_rect.top() - halo <= y <= visible_rect.top() + grab - 1:
+        edges |= Qt.TopEdge
+    elif visible_rect.bottom() - grab + 1 <= y <= visible_rect.bottom() + halo:
+        edges |= Qt.BottomEdge
+    return edges
+
+
+def resize_cursor_for(edges: Qt.Edges) -> Optional[Qt.CursorShape]:
+    """把命中的窗口边映射成对应方向的双向箭头；不在边缘时返回 None。"""
+    horizontal = bool(edges & (Qt.LeftEdge | Qt.RightEdge))
+    vertical = bool(edges & (Qt.TopEdge | Qt.BottomEdge))
+    if horizontal and vertical:
+        # 左上/右下走 F 方向「\」，右上/左下走反斜线「/」。
+        if bool(edges & Qt.LeftEdge) == bool(edges & Qt.TopEdge):
+            return Qt.SizeFDiagCursor
+        return Qt.SizeBDiagCursor
+    if horizontal:
+        return Qt.SizeHorCursor
+    if vertical:
+        return Qt.SizeVerCursor
+    return None
+
+
+def resized_window_geometry(
+    start: QRect,
+    edges: Qt.Edges,
+    delta: QPoint,
+    min_w: int,
+    min_h: int,
+) -> QRect:
+    """按抓取的边移动对应坐标，另一侧保持不动；到达最小尺寸后不再继续收缩。"""
+    x, y, w, h = start.x(), start.y(), start.width(), start.height()
+    min_w, min_h = max(1, min_w), max(1, min_h)
+    if edges & Qt.LeftEdge:
+        dx = min(delta.x(), w - min_w)
+        x += dx
+        w -= dx
+    elif edges & Qt.RightEdge:
+        w = max(min_w, w + delta.x())
+    if edges & Qt.TopEdge:
+        dy = min(delta.y(), h - min_h)
+        y += dy
+        h -= dy
+    elif edges & Qt.BottomEdge:
+        h = max(min_h, h + delta.y())
+    return QRect(x, y, w, h)
+
+
+RESIZE_BLOCKING_TYPES = (
+    QAbstractButton,
+    QAbstractItemView,
+    QAbstractSlider,
+    QAbstractSpinBox,
+    QComboBox,
+    QLineEdit,
+    QPlainTextEdit,
+    QTextEdit,
+)
+
+
+def is_interactive_resize_child(widget: Optional[QWidget]) -> bool:
+    """落在边缘内侧的按钮、滚动条、输入框仍优先接收自己的点击，不抢成缩放。"""
+    return isinstance(widget, RESIZE_BLOCKING_TYPES)
+
+
 class MainWindow(QWidget):
     """黄拉丁工具箱主窗口。"""
 
@@ -275,6 +383,13 @@ class MainWindow(QWidget):
         self._agent_log = AgentActivityLog(catalog.user_path.parent / "agent_activity.json")
         for warning in self._agent_log.warnings:
             print(warning, file=sys.stderr)
+        # 场景与定时：数据独立存盘；执行器和调度器在主窗装配完成后接入。
+        self.scenes_store = SceneStore(catalog.user_path.parent / "scenes.json")
+        for warning in self.scenes_store.warnings:
+            print(warning, file=sys.stderr)
+        self.scene_executor: Optional[SceneExecutor] = None
+        self._scene_scheduler: Optional[SceneScheduler] = None
+        self._scene_shutting_down = False
         # 喝水管理：记录 + 到点提醒；视觉暂不进悬浮球，先在工具箱页里落地
         self.hydration = HydrationTracker(catalog.user_path.parent / "hydration.json")
         for warning in self.hydration.warnings:
@@ -328,6 +443,11 @@ class MainWindow(QWidget):
         self.setMinimumSize(980, 640)
         self._restore_window_geometry()
         self.setAcceptDrops(True)
+        self._resize_cursor: Optional[Qt.CursorShape] = None
+        self._resize_filter_app: Optional[QApplication] = None
+        self._resize_edges = Qt.Edge(0)
+        self._resize_start_global = QPoint()
+        self._resize_start_geometry = QRect()
 
         outer_layout = QVBoxLayout(self)
         # 四边留白就是投影的"画布"：原来只留 12px，44px 的模糊投影被窗口边缘切出一道硬边
@@ -375,7 +495,9 @@ class MainWindow(QWidget):
             app.aboutToQuit.connect(self._about_to_quit_agent_log)
             app.aboutToQuit.connect(self._about_to_quit_clipboard)
             app.aboutToQuit.connect(self._shutdown_update_manager)
+            app.aboutToQuit.connect(self._shutdown_scenes)
         self.hardware_page.reportSaved.connect(self._on_report_saved)
+        self._setup_scene_runtime()
         self._install_shortcuts()
         self._rebuild_sidebar()
         self._boot_stage(0.50, "载入分类与工具")
@@ -388,11 +510,18 @@ class MainWindow(QWidget):
         self._sync_sprite_watch()
         self._setup_weather_timer()
         self._setup_water_timer()
+        if self._scene_scheduler is not None:
+            self._scene_scheduler.start()
         self._boot_stage(0.88, "连接系统服务")
         # 音效合成让出启动路径：等界面稳下来再算那 0.2 秒
         QTimer.singleShot(2500, self._sound.warm_up)
         self._boot_stage(1.0, "准备就绪")
         self._geometry_ready = True
+        # 主窗四边是透明的无边框阴影；在应用级先截获边缘移动与按压。
+        app_instance = QApplication.instance()
+        if app_instance is not None:
+            app_instance.installEventFilter(self)
+            self._resize_filter_app = app_instance
         # 硬件静态信息不在启动时预扫：首次进入硬件页才扫（WMI 要起 PowerShell，
         # 与启动速度无关的事不该抢开机那几百毫秒）
 
@@ -416,9 +545,9 @@ class MainWindow(QWidget):
         sidebar.setFixedWidth(248)
         sidebar.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Expanding)
         layout = QVBoxLayout(sidebar)
-        # 给默认 9 个分类（含自定义模式的“+”按钮）留出完整的一屏余量。
-        layout.setContentsMargins(20, 16, 18, 12)
-        layout.setSpacing(10)
+        # 给默认 9 个分类（含自定义模式的“+”按钮）和新场景入口留出一屏余量。
+        layout.setContentsMargins(20, 12, 18, 10)
+        layout.setSpacing(4)
 
         brand_row = QHBoxLayout()
         brand_row.setSpacing(11)
@@ -463,6 +592,10 @@ class MainWindow(QWidget):
         self.usage_nav = NavButton("使用记录", "clock", self._show_usage)
         self.usage_nav.setToolTip("使用明细与统计报表，一页看完")
         layout.addWidget(self.usage_nav)
+
+        self.scenes_nav = NavButton("场景与定时", "layers", self._show_scenes)
+        self.scenes_nav.setToolTip("把常用操作编排成手动场景，或按本地时间自动执行")
+        layout.addWidget(self.scenes_nav)
 
         self.hardware_nav = NavButton("硬件检测", "chip", self._show_hardware)
         layout.addWidget(self.hardware_nav)
@@ -781,12 +914,17 @@ class MainWindow(QWidget):
         # 拖动窗口时水面产生真实惯性：标题栏把加速度送进来
         self.title_bar.dragMotion.connect(self.hydration_page.on_drag_motion)
         self.title_bar.dragStopped.connect(self.hydration_page.on_drag_stop)
+        self.scenes_page = ScenesPage(self.scenes_store, self.catalog)
+        self.scenes_page.runRequested.connect(self._run_scene_manually)
+        self.scenes_page.stopRequested.connect(self._stop_scene_run)
+        self.scenes_page.notice.connect(self._on_scene_notice)
         self.view_stack = QStackedWidget()
         self.view_stack.addWidget(self.tools_page)
         self.view_stack.addWidget(self.hardware_page)
         self.view_stack.addWidget(self.activity_page)
         self.view_stack.addWidget(self.weather_page)
         self.view_stack.addWidget(self.hydration_page)
+        self.view_stack.addWidget(self.scenes_page)
         return self.view_stack
 
     def _set_empty_state(
@@ -975,6 +1113,241 @@ class MainWindow(QWidget):
         for button in self.category_buttons.values():
             button.set_selected(False)
         self.hydration_page.refresh()
+
+    def _show_scenes(self) -> None:
+        """场景与定时页：手动编排和按本地时间触发的任务都在这里。"""
+        self.search_edit.blockSignals(True)
+        self.search_edit.clear()
+        self.search_edit.blockSignals(False)
+        self.search_action.setVisible(False)
+        self._searching = False
+        self._clear_smart_state()
+        self._switch_page(self.scenes_page)
+        self.hardware_nav.set_selected(False)
+        self.scenes_nav.set_selected(True)
+        self._sync_window_title()
+        for button in self.category_buttons.values():
+            button.set_selected(False)
+        self.scenes_page.refresh_data()
+
+    # ------------------------------------------------------------------
+    # 场景执行与本地定时
+    # ------------------------------------------------------------------
+
+    def _setup_scene_runtime(self) -> None:
+        """手动场景和定时任务共用一条串行执行器，主窗口负责真正落地动作。"""
+        if self.scene_executor is not None:
+            return
+        self.scene_executor = SceneExecutor(self._dispatch_scene_action, self)
+        self.scene_executor.runStarted.connect(self._on_scene_run_started)
+        self.scene_executor.stepFinished.connect(self._on_scene_step_finished)
+        self.scene_executor.runFinished.connect(self._on_scene_run_finished)
+        self._scene_scheduler = SceneScheduler(
+            self.scenes_store,
+            self._start_scene_from_scheduler,
+            self._report_scene_skip,
+            self._focus_in_progress,
+            lambda: bool(self.scene_executor is not None and self.scene_executor.running),
+            parent=self,
+        )
+
+    def _shutdown_scenes(self) -> None:
+        """停掉本地定时轮询，并让正在等待的动作交付一次真实的“已中止”报告。"""
+        if self._scene_shutting_down:
+            return
+        self._scene_shutting_down = True
+        scheduler = self._scene_scheduler
+        if scheduler is not None:
+            try:
+                scheduler.stop()
+            except Exception:
+                pass
+        executor = self.scene_executor
+        if executor is not None:
+            try:
+                executor.shutdown()
+            except Exception:
+                pass
+
+    def _on_scene_notice(self, message: str, ok: bool) -> None:
+        if self._scene_shutting_down:
+            return
+        self.toast.show_message(str(message), bool(ok))
+
+    def _scene_notify(self, message: str, ok: bool = True, title: str = "场景与定时") -> bool:
+        """页面可见时用内嵌提示；收进悬浮球/托盘时用气泡或系统通知，不强行弹出主窗。
+
+        返回是否至少交付到一种用户看得见的提示面，避免气泡因模式/静默不出声却报成功。
+        """
+        text = str(message or "").strip()
+        if not text or self._scene_shutting_down:
+            return False
+        shown = False
+        visible = self.isVisible() and not self.isMinimized()
+        if visible:
+            try:
+                self.toast.show_message(text, bool(ok))
+                shown = True
+            except Exception:
+                pass
+        elif self._ball is not None and self._ball_enabled():
+            try:
+                ball_visible = bool(self._ball.isVisible())
+            except Exception:
+                ball_visible = False
+            if ball_visible and self._ball_mini_mode() == "sprite" and not self._sprite_quiet():
+                try:
+                    if self._ball.set_sprite_speech(text, 5.0) is not None:
+                        shown = True
+                except Exception:
+                    pass
+        if self._tray is not None and self._tray.isVisible() and (not visible or not self.isActiveWindow()):
+            try:
+                icon = QSystemTrayIcon.Information if ok else QSystemTrayIcon.Warning
+                self._tray.showMessage(title, text, icon, 5000)
+                shown = True
+            except Exception:
+                pass
+        return shown
+
+    def _run_scene_manually(self, scene_id: str, origin: str = "手动执行") -> None:
+        scene = self.scenes_store.scene(scene_id)
+        if scene is None:
+            self._on_scene_notice("这个场景已经不存在了，请刷新页面后重试。", False)
+            return
+        executor = self.scene_executor
+        if executor is None or executor.running:
+            self._on_scene_notice("上一个场景还在执行，本次运行已忽略，没有排队。", False)
+            return
+        if not executor.run(scene, origin or "手动执行"):
+            self._on_scene_notice("场景未能启动：可能仍有动作在执行。", False)
+
+    def _stop_scene_run(self) -> None:
+        executor = self.scene_executor
+        if executor is None or not executor.running:
+            return
+        executor.cancel()
+
+    def _start_scene_from_scheduler(self, scene: Scene, item: Automation, origin: str) -> bool:
+        if self._scene_shutting_down or self.scene_executor is None:
+            return False
+        # mark_fired 已由调度器写入；这里只负责启动。同步结束的零动作场景会直接交付报告。
+        return self.scene_executor.run(scene, origin, automation_id=item.id)
+
+    def _report_scene_skip(
+        self,
+        item: Automation,
+        scene: Scene,
+        status: str,
+        reason: str,
+        when: datetime,
+    ) -> None:
+        if self._scene_shutting_down:
+            return
+        self.scenes_page.on_scheduled_skip(item, scene, status, reason, when)
+        # 专注与忙碌是设计内的跳过，只静默留档；写入/关联失败才需要主动提醒。
+        if status == "failed" or "无法保存" in reason:
+            self._scene_notify(f"定时任务「{item.name}」未执行：{reason}", False, "定时任务未执行")
+
+    def _on_scene_run_started(self, report: object) -> None:
+        if isinstance(report, dict):
+            self.scenes_page.on_run_started(report)
+
+    def _on_scene_step_finished(self, report: object, item: object) -> None:
+        if isinstance(report, dict) and isinstance(item, dict):
+            self.scenes_page.on_run_step(report, item)
+
+    def _on_scene_run_finished(self, report: object) -> None:
+        if not isinstance(report, dict):
+            return
+        automation_id = str(report.get("automation_id") or "")
+        ok, summary = describe_report(report)
+        if automation_id:
+            total = int(report.get("total") or 0)
+            succeeded = int(report.get("succeeded") or 0)
+            if report.get("cancelled"):
+                status = "failed"
+            elif total > 0 and not report.get("failed"):
+                status = "success"
+            elif total > 0 and succeeded > 0:
+                status = "partial"
+            else:
+                status = "failed"
+            self.scenes_store.record_result(automation_id, status, summary, datetime.now())
+        self.scenes_page.on_run_finished(report)
+        if not self._scene_shutting_down:
+            notice = summary
+            items = report.get("items")
+            # 收尾动作是提醒时，保留真正要告诉用户的话，不让“已完成”摘要把它盖掉。
+            if ok and isinstance(items, list) and items and isinstance(items[-1], dict):
+                last = items[-1]
+                if last.get("kind") == "notify" and last.get("ok"):
+                    reminder = str(last.get("message") or "")
+                    if reminder.startswith("已提醒："):
+                        reminder = reminder[len("已提醒：") :].strip()
+                    if reminder:
+                        notice = reminder
+            self._scene_notify(notice, ok, "场景执行结果")
+
+    def _dispatch_scene_action(self, action: SceneAction) -> Tuple[bool, str]:
+        """把一个场景动作交给现有工具启动、系统打开或专注逻辑，并返回可读结果。"""
+        kind = action.kind
+        if kind == "launch_tool":
+            found = self.catalog.find_tool(action.tool_id)
+            if found is None:
+                return False, f"找不到工具「{action.tool_name or action.tool_id}」，可能已被删除"
+            _category, tool = found
+            if tool.path_state == "unbound":
+                return False, f"工具「{tool.name}」尚未绑定程序"
+            if tool.path_state == "missing":
+                return False, f"工具「{tool.name}」的程序路径已失效，请重新绑定"
+            ok, message, pid = launch_tool(tool)
+            if ok:
+                self.catalog.record_launch(tool.id, pid)
+                self.tracker.watch(tool.id, pid)
+                self._note_sprite_activity(tool)
+                if self._smart_view == "usage":
+                    self._render_usage()
+                return True, f"已启动「{tool.name}」"
+            return False, str(message or f"「{tool.name}」未能启动")
+        if kind in ("open_file", "open_folder"):
+            raw = str(action.path or "").strip()
+            if not raw:
+                return False, "没有填写要打开的路径"
+            path = Path(os.path.expandvars(os.path.expanduser(raw)))
+            if kind == "open_file":
+                if not path.is_file():
+                    return False, f"文件不存在或不是普通文件：{path.name or path}"
+                label = "文件"
+            else:
+                if not path.is_dir():
+                    return False, f"文件夹不存在：{path.name or path}"
+                label = "文件夹"
+            try:
+                os.startfile(str(path))
+            except OSError as exc:
+                return False, f"无法打开{label}：{exc}"
+            return True, f"已打开{label}「{path.name or path}」"
+        if kind == "start_focus":
+            minutes = int(action.minutes or 25)
+            if self._focus_in_progress():
+                return False, "已经有一段专注在进行中，未重复开启"
+            try:
+                tracker = SpriteTracker(self._sprite_state_path())
+                result = tracker.start_focus(minutes, daily_goal=self._daily_goal())
+            except Exception as exc:
+                return False, f"无法开始专注：{exc}"
+            if not isinstance(result, dict):
+                return False, "专注状态没有返回结果"
+            self._on_sprite_interaction_result("focus_start", result)
+            ok = bool(result.get("ok"))
+            return ok, str(result.get("message") or ("已开始专注" if ok else "未能开始专注"))
+        if kind == "notify":
+            text = str(action.text or "").strip() or "到点啦"
+            if self._scene_notify(text, True, "场景提醒"):
+                return True, f"已提醒：{text}"
+            return False, f"提醒未能显示：{text}"
+        return False, f"不认识的动作类型：{kind}"
 
     def _hydration_for_settings(self) -> dict:
         s = self.hydration.summary()
@@ -2419,8 +2792,27 @@ class MainWindow(QWidget):
         self._set_update_badge(False)
 
     def _focus_in_progress(self) -> bool:
-        focus = self._sprite_snapshot.get("focus") if isinstance(self._sprite_snapshot, dict) else None
-        return bool(isinstance(focus, dict) and focus.get("active"))
+        previous = self._sprite_snapshot.get("focus") if isinstance(self._sprite_snapshot, dict) else None
+        previous_active = bool(isinstance(previous, dict) and previous.get("active"))
+        try:
+            tracker = SpriteTracker(self._sprite_state_path())
+            now = time.time()
+            due = tracker.finish_due_focus(now=now, daily_goal=self._daily_goal())
+            if isinstance(due, dict):
+                # 场景调度在专注时段内先查这里，到时会顺手把遗留专注正常收尾。
+                self._on_sprite_interaction_result("focus_finish", due)
+                snapshot = due.get("snapshot")
+            else:
+                snapshot = tracker.snapshot(now=now, daily_goal=self._daily_goal())
+            focus = snapshot.get("focus") if isinstance(snapshot, dict) else None
+            active = bool(isinstance(focus, dict) and focus.get("active"))
+            if isinstance(snapshot, dict) and active != previous_active:
+                self._sprite_snapshot = dict(snapshot)
+                self._publish_sprite_snapshot()
+            return active
+        except Exception:
+            # 读取/收尾失败时不凭空认定忙碌，也不让后续场景调度本身崩溃。
+            return previous_active
 
     def _install_update_from_settings(self, relaunch: bool) -> None:
         self._request_self_update_install(bool(relaunch))
@@ -2642,6 +3034,8 @@ class MainWindow(QWidget):
     def _clear_smart_state(self) -> None:
         self._smart_view = None
         self.usage_nav.set_selected(False)
+        if hasattr(self, "scenes_nav"):
+            self.scenes_nav.set_selected(False)
         self.usage_segment_host.hide()
 
     def _section_header(self, layout: QVBoxLayout, title: str, hint: str) -> Tuple[QLabel, QLabel, QLabel]:
@@ -2700,6 +3094,7 @@ class MainWindow(QWidget):
         self._smart_view = "usage"
         self._switch_page(self.tools_page)
         self.hardware_nav.set_selected(False)
+        self.scenes_nav.set_selected(False)
         self.usage_nav.set_selected(True)
         self.usage_segment_host.show()
         self._sync_usage_segment(0)
@@ -3562,6 +3957,8 @@ class MainWindow(QWidget):
             grid.installEventFilter(self)
 
     def eventFilter(self, obj, event) -> bool:
+        if self._handle_window_resize_event(event):
+            return True
         if self._custom_mode and obj.property("customDropTarget") and event.type() in (
             QEvent.DragEnter, QEvent.DragMove, QEvent.Drop, QEvent.DragLeave,
         ):
@@ -3593,6 +3990,106 @@ class MainWindow(QWidget):
             event.acceptProposedAction()
             return True
         return super().eventFilter(obj, event)
+
+    def _resize_edges_for_global(self, global_pos: QPoint) -> Qt.Edges:
+        """仅主窗可见且可缩放时，命中外侧可见边框才返回拉伸手柄。"""
+        if (
+            self._resize_filter_app is None
+            or not self.isVisible()
+            or self.isMinimized()
+            or self.isMaximized()
+            or self.isFullScreen()
+            or QApplication.activePopupWidget() is not None
+            or QApplication.activeModalWidget() is not None
+        ):
+            return Qt.Edge(0)
+        active = QApplication.activeWindow()
+        if active is not None and active is not self:
+            return Qt.Edge(0)
+        local = self.mapFromGlobal(global_pos)
+        if not self.rect().contains(local):
+            return Qt.Edge(0)
+        edges = resize_edges_at(local, self.container.geometry())
+        if edges:
+            child = self.childAt(local)
+            while child is not None and child is not self:
+                if is_interactive_resize_child(child):
+                    return Qt.Edge(0)
+                child = child.parentWidget()
+        return edges
+
+    def _sync_resize_cursor(self, edges: Qt.Edges) -> None:
+        """页面内的滚动区、卡片会自己设光标，所以用应用覆盖光标统一提边手感。"""
+        app = self._resize_filter_app
+        wanted = resize_cursor_for(edges) if edges else None
+        if wanted == self._resize_cursor:
+            return
+        if self._resize_cursor is not None and app is not None:
+            app.restoreOverrideCursor()
+        self._resize_cursor = None
+        if wanted is not None and app is not None:
+            app.setOverrideCursor(QCursor(wanted))
+            self._resize_cursor = wanted
+
+    def _handle_window_resize_event(self, event) -> bool:
+        """应用级缩放命中：悬停换方向光标，按住边缘拖动则改几何且钉住对边。"""
+        kind = event.type()
+        if kind == QEvent.MouseMove:
+            if self._resize_filter_app is not None:
+                edges = self._resize_edges_for_global(event.globalPosition().toPoint())
+                if self._resize_edges:
+                    delta = event.globalPosition().toPoint() - self._resize_start_global
+                    target = resized_window_geometry(
+                        self._resize_start_geometry,
+                        self._resize_edges,
+                        delta,
+                        self.minimumWidth(),
+                        self.minimumHeight(),
+                    )
+                    if target != self.geometry():
+                        self.setGeometry(target)
+                    self._sync_resize_cursor(self._resize_edges)
+                    return True
+                self._sync_resize_cursor(edges)
+            return False
+        if kind == QEvent.MouseButtonPress:
+            if event.button() != Qt.LeftButton or self._resize_filter_app is None:
+                return False
+            edges = self._resize_edges_for_global(event.globalPosition().toPoint())
+            if not edges:
+                return False
+            self._resize_edges = edges
+            self._resize_start_global = event.globalPosition().toPoint()
+            self._resize_start_geometry = self.geometry()
+            self.grabMouse()
+            self._sync_resize_cursor(edges)
+            return True
+        if kind == QEvent.MouseButtonRelease:
+            if self._resize_filter_app is not None:
+                if self._resize_edges:
+                    self._finish_window_resize()
+                    return True
+                self._sync_resize_cursor(
+                    self._resize_edges_for_global(event.globalPosition().toPoint())
+                )
+            return False
+        if kind == QEvent.Leave and self._resize_cursor is not None:
+            if self._resize_edges:
+                return False
+            edges = self._resize_edges_for_global(QCursor.pos())
+            self._sync_resize_cursor(edges)
+            return False
+        if kind in (QEvent.Hide, QEvent.WindowDeactivate, QEvent.Close):
+            if self._resize_edges:
+                self._finish_window_resize()
+            elif self._resize_cursor is not None:
+                self._sync_resize_cursor(Qt.Edge(0))
+        return False
+
+    def _finish_window_resize(self) -> None:
+        self._resize_edges = Qt.Edge(0)
+        self.releaseMouse()
+        self._sync_resize_cursor(Qt.Edge(0))
 
     def _on_tool_drop_on_add_card(self, tool_id: str) -> None:
         """没有分栏的分类里，拖到「添加工具」卡 = 移到当前分类末尾。"""
@@ -3719,6 +4216,9 @@ class MainWindow(QWidget):
         self.toast.show_message(message, True)
 
     def _render_current_view(self) -> None:
+        if self.view_stack.currentWidget() is self.scenes_page:
+            self.scenes_page.refresh_data()
+            return
         self._ensure_custom_drop_targets()
         if self._ball_mini_mode() == "sprite":
             self._sync_sprite_watch()
@@ -4193,6 +4693,7 @@ class MainWindow(QWidget):
 
     def _quit_app(self) -> None:
         self._save_window_geometry()
+        self._shutdown_scenes()
         # 退出时自动安装：只在用户正常退出、且已有下载验签通过的新版时触发。
         # 专注进行中不打断计时；本次跳过，下次退出再尝试。导入备份的重启和
         # 更新 worker 的启动自检都不会走到这里。
@@ -4230,6 +4731,7 @@ class MainWindow(QWidget):
         if self._force_quit:
             # 自检/强制退出不经过 _quit_app，线程得在这里收掉：否则窗口析构后
             # QThread 仍在 run()，Qt 在进程收尾时会直接 abort（0xC0000409）
+            self._shutdown_scenes()
             self._stop_agent_watch()
             self._stop_sprite_watch()
             try:
@@ -4479,10 +4981,14 @@ class MainWindow(QWidget):
         self._apply_text_colors()
         self.hardware_nav.update()
         self.usage_nav.update()
+        self.scenes_nav.update()
 
     def _refresh_visible_shell(self, *, rebuild: bool) -> None:
         """在当前页重绘换色内容；保留搜索输入、列表结构与控件状态。"""
         if not rebuild:
+            return
+        if self.view_stack.currentWidget() is self.scenes_page:
+            self.scenes_page.refresh_theme()
             return
         if self._searching:
             previous = self._search_index
