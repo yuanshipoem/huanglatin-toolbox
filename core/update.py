@@ -1,16 +1,21 @@
-"""轻量更新检查：只读清单，不自动下载、不自动安装、不上报使用数据。
+"""更新清单解析：校验签名清单，未验签的发布页清单只用于提示和手动打开。
 
 清单地址优先级：调用方显式传入 > 环境变量 `HUANGLATIN_UPDATE_URL` >
 本文件里的 `UPDATE_MANIFEST_URL`（发布时填写）。
 
-清单格式二选一：
+清单格式：
 1. 简单清单：
    {"version": "1.5.0", "url": "https://example.com/download",
     "notes": "本版更新说明"}
 2. GitHub Releases API 的 latest release 响应（tag_name / html_url / body）。
+3. 自更新 v2 签名清单：schema=2、version、asset（https 地址、.exe 文件名、
+   大小、SHA-256）、url、notes 与 Ed25519 signature；验签失败直接拒绝。
+
+网络检查、下载与替换由 update_service / update_manager / self_update 负责；
+本模块只解析清单，不读取用户写作内容、不上报使用数据。自更新只替换单文件 exe，
+不触碰工具清单、设置、剪贴板历史或写作文档。
 
 网络与解析层只依赖标准库，便于测试，也方便在没有 Qt 的环境里跑。
-界面层在 AboutDialog 里用 QNetworkAccessManager 异步触发，不阻塞主线程。
 """
 
 from __future__ import annotations
@@ -24,10 +29,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 
+from . import update_signing
+
 ENV_UPDATE_URL = "HUANGLATIN_UPDATE_URL"
 # 正式发布时改这里，或让安装脚本/环境设置 HUANGLATIN_UPDATE_URL。
 # 仓库公开后直接读取 GitHub Releases 的最新版本接口（清单格式已兼容）。
 UPDATE_MANIFEST_URL = "https://api.github.com/repos/yuanshipoem/huanglatin-toolbox/releases/latest"
+# 自更新 v2 的固定签名清单（GitHub Release 附件 update-manifest.json）。
+# 读取失败时仍可通过旧 Releases API 展示新版本说明，但不会把它当成可自更新包。
+SELF_UPDATE_MANIFEST_URL = (
+    "https://github.com/yuanshipoem/huanglatin-toolbox/releases/latest/download/update-manifest.json"
+)
 MAX_MANIFEST_BYTES = 128 * 1024
 MAX_UPDATE_BYTES = 512 * 1024 * 1024
 DEFAULT_TIMEOUT = 6.0
@@ -52,6 +64,10 @@ class UpdateInfo:
     published_at: str = ""
     channel: str = ""
     checksum_url: str = ""
+    schema: int = 0
+    signed: bool = False
+    key_id: str = ""
+    signature: Optional[Mapping[str, str]] = None
 
     def can_download_installer(self, *, verified: bool = False) -> bool:
         """只有新版本、HTTPS 安装包及匹配文件名才能驱动下载，不误跑发布页直链。"""
@@ -72,6 +88,22 @@ class UpdateInfo:
     @property
     def has_update(self) -> bool:
         return self.status == "available"
+
+    @property
+    def can_self_update(self) -> bool:
+        """只有经内置公钥验签的 v2 单文件更新才允许后台下载与替换。"""
+        return bool(
+            self.status == "available"
+            and self.schema == 2
+            and self.signed
+            and self.download_url.startswith("https://")
+            and self.download_name.lower().endswith(".exe")
+            and not any(c in self.download_name for c in '<>:"/\\|?*')
+            and self.download_name == Path(self.download_name).name
+            and len(self.download_sha256) == 64
+            and 0 < self.download_size <= MAX_UPDATE_BYTES
+            and is_newer(self.latest, self.current)
+        )
 
     @property
     def is_error(self) -> bool:
@@ -217,7 +249,7 @@ def _installer_link(payload: Mapping[str, Any], page_url: str, latest: str) -> t
         size = size if isinstance(size, int) and not isinstance(size, bool) and size > 0 else 0
         return url, _safe_installer_name(name, _name_from_url(url, fallback_name)), size, normalize_sha256(asset.get("digest"))
 
-    # 简单清单把 url 直接写成安装包地址；GitHub 响应没有直链时回退到发布页。
+    # 未签名的旧清单只用于提示新版本与打开发布页，不采信其自报的哈希/大小。
     if "tag_name" not in payload and payload.get("assets") is None:
         return page_url, _name_from_url(page_url, fallback_name), 0, ""
     path = urllib.parse.urlparse(page_url).path.lower()
@@ -226,10 +258,94 @@ def _installer_link(payload: Mapping[str, Any], page_url: str, latest: str) -> t
     return "", fallback_name, 0, ""
 
 
-def parse_manifest(payload: Any, current_version: str) -> UpdateInfo:
-    """解析简单清单或 GitHub Releases latest，返回与当前版本比较的结果。"""
+def _parse_signed_self_update(
+    payload: Mapping[str, Any],
+    current: str,
+    *,
+    public_key_b64: Optional[str],
+    key_id: Optional[str],
+) -> UpdateInfo:
+    """验证 v2 自更新清单。先验签、再解析资产，绝不信任未验证字段。"""
+    try:
+        signature = update_signing.verify_signature_document(
+            payload,
+            payload.get("signature"),
+            public_key_b64=public_key_b64,
+            key_id=key_id,
+        )
+    except update_signing.SignatureError as exc:
+        raise ValueError(f"更新清单签名无效：{exc}") from exc
+
+    raw_version = payload.get("version")
+    if not isinstance(raw_version, str) or not raw_version.strip():
+        raise ValueError("更新清单缺少 version")
+    latest = raw_version.strip()
+    if latest[:1] in {"v", "V"}:
+        latest = latest[1:]
+    parse_version(latest)
+    asset = payload.get("asset")
+    if not isinstance(asset, Mapping):
+        raise ValueError("更新清单缺少 asset")
+    asset_url = _validate_https(str(asset.get("url") or ""), "更新包地址")
+    filename = str(asset.get("filename") or "").strip()
+    if (
+        not filename.lower().endswith(".exe")
+        or filename != Path(filename).name
+        or any(c in filename for c in '<>:"/\\|?*')
+        or filename.endswith((" ", "."))
+    ):
+        raise ValueError("更新清单里的文件名不安全")
+    size = asset.get("size")
+    if not isinstance(size, int) or isinstance(size, bool) or not (0 < size <= MAX_UPDATE_BYTES):
+        raise ValueError("更新清单的更新包大小无效")
+    sha256 = normalize_sha256(asset.get("sha256"))
+    if len(sha256) != 64:
+        raise ValueError("更新清单缺少有效的 SHA-256")
+    page_url = _validate_https(str(payload.get("url") or ""), "版本说明地址")
+    raw_notes = payload.get("notes")
+    notes = str(raw_notes or "").strip()[:MAX_NOTES_CHARS]
+    common = dict(
+        current=current,
+        latest=latest,
+        url=page_url,
+        notes=notes,
+        download_url=asset_url if is_newer(latest, current) else "",
+        download_name=filename,
+        download_size=size,
+        download_sha256=sha256,
+        published_at=str(payload.get("published_at") or ""),
+        channel="pre-release" if payload.get("prerelease") else "stable",
+        schema=2,
+        signed=True,
+        key_id=signature["key_id"],
+        signature=dict(signature),
+    )
+    if is_newer(latest, current):
+        return UpdateInfo(
+            status="available",
+            message=f"发现新版本 {latest}，已通过发布签名验证",
+            **common,
+        )
+    return UpdateInfo(status="latest", message="已是最新版本", **common)
+
+
+def parse_manifest(
+    payload: Any,
+    current_version: str,
+    *,
+    public_key_b64: Optional[str] = None,
+    key_id: Optional[str] = None,
+) -> UpdateInfo:
+    """解析简单清单、GitHub latest 或签名 v2 自更新清单。"""
     if not isinstance(payload, dict):
         raise ValueError("更新清单顶层必须是 JSON 对象")
+
+    current = str(current_version).strip()
+    parse_version(current)
+    if payload.get("schema") == 2:
+        return _parse_signed_self_update(
+            payload, current, public_key_b64=public_key_b64, key_id=key_id
+        )
 
     raw_version = payload.get("version")
     if raw_version is None:
@@ -240,9 +356,6 @@ def parse_manifest(payload: Any, current_version: str) -> UpdateInfo:
     if latest[:1] in {"v", "V"}:
         latest = latest[1:]
     parse_version(latest)  # 提前给出格式错误
-
-    current = str(current_version).strip()
-    parse_version(current)
 
     raw_url = None
     if payload.get("tag_name") is not None:

@@ -51,6 +51,7 @@ from core.sprite_rules import DAILY_GOAL_OPTIONS, DEFAULT_DAILY_GOAL, daily_goal
 from . import agent_art as art
 from .agent_art import DEFAULT_SCALE, DEFAULT_SKIN
 from .theme import Theme, app_icon, glyph_icon, icon_pixmap
+from .update_ui import UpdatePanel
 from .update_service import UpdateService
 from .update_download import (
     InstallerDownload, UpdateCancelled, UpdateFileError, check_expected, expected_size,
@@ -71,19 +72,20 @@ from .widgets import (
 
 
 class AppSettingsDialog(_DialogBase):
-    """设置面板：分「通用 / 桌面小电脑 / 粘贴 / 数据」四页，一屏能看完。
+    """设置面板：分「通用 / 桌面小电脑 / 粘贴 / 数据 / 更新」五页，一屏能看完。
 
     原来是一长条，滚两屏才到底。分成标签页后同类改动挨在一起，
     找开关不用上下找；每页长度不同，换页时由 _relayout() 重算对话框高度。
     所有开关仍由调用方写回 state.json，不依赖系统注册表。
     """
 
-    TABS = ("通用", "桌面小电脑", "粘贴", "数据")
+    TABS = ("通用", "桌面小电脑", "粘贴", "数据", "更新")
     HEIGHT = 960
 
     # 每改一项就发一次（只带改动的那几个键）：主窗口拿它做实时预览。
     # 没有这条通道时，换外壳/造型要按「保存」才生效，等于设置面板没有预览。
     liveChanged = Signal(dict)
+    updateInstallRequested = Signal(bool)
 
     def __init__(
         self,
@@ -104,8 +106,14 @@ class AppSettingsDialog(_DialogBase):
         backup_status: str = "",
         stats_provider=None,
         backup_status_provider=None,
+        update_manager=None,
     ):
-        super().__init__("设置", "改动会保存在本机数据目录（state.json / user_tools.json），不联网、不上传。", parent, width=560)
+        super().__init__(
+            "设置",
+            "改动保存在本机数据目录（state.json / user_tools.json）；更新检查只读取公开清单，不上传任何写作内容。",
+            parent,
+            width=560,
+        )
         self.reset_requested = False
         self.import_restart_requested = False
         self.import_restart_message = ""
@@ -132,6 +140,8 @@ class AppSettingsDialog(_DialogBase):
         self._on_preview_sound = on_preview_sound
         self._app_name = app_name
         self._subtitle = subtitle
+        self._update_manager = update_manager
+        self.update_panel = None
         self._path_edits: dict = {}  # key -> QLineEdit，_path_row 回填，result() 读取
         self._on_clear_clipboard_cb = None
 
@@ -187,7 +197,7 @@ class AppSettingsDialog(_DialogBase):
         if index == 3:
             # 统计与备份状态只在真正打开数据页时查询，不拖慢打开设置
             self._load_data_snapshot()
-        builders = (self._build_general, self._build_ball, self._build_clipboard, self._build_data)
+        builders = (self._build_general, self._build_ball, self._build_clipboard, self._build_data, self._build_update)
         page = QWidget()
         self._theme_builders.append(page)
         page_layout = QVBoxLayout(page)
@@ -222,6 +232,21 @@ class AppSettingsDialog(_DialogBase):
                 self._backup_status = str(self._backup_status_provider() or "")
             except Exception:
                 pass
+
+    def _build_update(self, layout: QVBoxLayout) -> None:
+        """第五页：自更新实时状态与三个偏好开关。"""
+        if self._update_manager is None:
+            card, body = self._section_card("软件更新")
+            tip = QLabel("当前入口未连接更新管理器，请从主窗口标题栏的更新按钮检查版本。")
+            tip.setWordWrap(True)
+            tip.setStyleSheet(f"color:{Theme.palette().text_secondary}; font-size:{Theme.px(11)}px;")
+            body.addWidget(tip)
+            layout.addWidget(card)
+            return
+        panel = UpdatePanel(self._update_manager)
+        self.update_panel = panel
+        panel.installRequested.connect(lambda relaunch: self.updateInstallRequested.emit(bool(relaunch)))
+        layout.addWidget(panel)
 
     def refresh_theme(self) -> None:
         """原地重刷样式：保留已填写的设置、焦点、页签与滚动位置，不查询数据。"""

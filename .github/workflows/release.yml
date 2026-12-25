@@ -72,22 +72,25 @@ jobs:
         shell: pwsh
         env:
           HUANGLATIN_SIGN_PASSWORD: ${{ secrets.HUANGLATIN_SIGN_PASSWORD }}
+          HUANGLATIN_UPDATE_SIGNING_KEY: ${{ secrets.HUANGLATIN_UPDATE_SIGNING_KEY }}
         run: |
+          if ([string]::IsNullOrWhiteSpace($env:HUANGLATIN_UPDATE_SIGNING_KEY)) {
+            Write-Error "未配置 HUANGLATIN_UPDATE_SIGNING_KEY，拒绝发布无法自动更新的版本"
+            exit 1
+          }
           $cert = Join-Path $env:RUNNER_TEMP "huanglatin-signing.pfx"
           if (Test-Path $cert) {
-            python tools/build_release.py --require-sign
+            python tools/build_release.py --require-sign --require-update-signing
           } else {
             Write-Warning "未配置签名证书，本次生成未签名构建"
-            python tools/build_release.py --skip-sign
+            python tools/build_release.py --skip-sign --require-update-signing
           }
 
-      - name: Generate update manifest
+      - name: Verify signed update manifest
         if: startsWith(github.ref, 'refs/tags/')
         shell: pwsh
         run: |
-          $version = python -c "import sys; sys.path.insert(0, '.'); from core.models import APP_VERSION; print(APP_VERSION)"
-          $url = "https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/HuangLatinToolbox-Setup-$version.exe"
-          python tools/make_update_manifest.py --version $version --url $url --notes-file docs/release-notes.md --output dist/update.json
+          python tools/verify_update_manifest.py --manifest dist/update-manifest.json --asset dist/HuangLatinToolbox.exe
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
@@ -96,8 +99,9 @@ jobs:
           path: |
             dist/HuangLatinToolbox-Setup-*.exe
             dist/黄拉丁工具箱.exe
+            dist/HuangLatinToolbox.exe
             dist/SHA256SUMS.txt
-            dist/update.json
+            dist/update-manifest.json
           if-no-files-found: warn
 
       - name: Create GitHub release
@@ -107,5 +111,6 @@ jobs:
           body_path: docs/release-notes.md
           files: |
             dist/HuangLatinToolbox-Setup-*.exe
+            dist/HuangLatinToolbox.exe
             dist/SHA256SUMS.txt
-            dist/update.json
+            dist/update-manifest.json

@@ -18,7 +18,7 @@ from typing import Any, Dict, Sequence, Tuple
 from PySide6.QtCore import QRectF, Qt
 from functools import lru_cache
 
-from PySide6.QtGui import QColor, QImage, QPainter, QRadialGradient
+from PySide6.QtGui import QColor, QImage, QPainter, QPen, QRadialGradient
 
 from . import agent_art as art
 
@@ -1115,10 +1115,6 @@ def draw_sprite_screen(
     )
     p.restore()
 
-    p.setPen(Qt.NoPen)
-    p.setBrush(_BAR_BG)
-    p.setFont(art._cjk(small_fs))
-    p.setPen(_SUBTEXT)
     today = int(snap.get("today_words", 0) or 0)
     total = int(snap.get("docs_words", 0) or 0)
     if w < 150:
@@ -1127,8 +1123,30 @@ def draw_sprite_screen(
     else:
         line = f"今日+{today} 字 · 共{total} 字"
         line_limit = (18, 30)
+    # 底部单独留一块信息条：进度与字数不再压在房间地毯上，也不和脚部抢位置。
+    footer_h = max(15.0, bar_h + small_fs * 1.7 + 3.0)
+    footer_top = content.bottom() - pad - footer_h
+    footer_bottom = content.bottom() - max(2.5, pad * 0.35)
+    footer = QRectF(bar_x, footer_top, bar_w, footer_bottom - footer_top)
+    p.setPen(QPen(QColor(255, 243, 214, 28), 1.0))
+    p.setBrush(QColor(24, 18, 13, 214))
+    p.drawRoundedRect(footer, 3.0, 3.0)
+    p.setPen(Qt.NoPen)
+    track = QRectF(bar_x + 4.0, footer_top + 3.0, max(8.0, bar_w - 8.0), bar_h)
+    p.setBrush(_BAR_BG)
+    p.drawRoundedRect(track, bar_h / 2.0, bar_h / 2.0)
+    ratio = max(0.0, min(1.0, progress))
+    if ratio > 0.0:
+        filled = QRectF(
+            track.left(), track.top(),
+            max(bar_h, track.width() * ratio), track.height(),
+        )
+        p.setBrush(_BAR_FILL_MAX if ratio >= 0.999 else _BAR_FILL)
+        p.drawRoundedRect(filled, bar_h / 2.0, bar_h / 2.0)
+    p.setFont(art._cjk(small_fs))
+    p.setPen(_SUBTEXT)
     p.drawText(
-        QRectF(content.left() + pad, bar_y + bar_h + small_fs * 0.35, w - pad * 2, small_fs * 1.35),
+        QRectF(track.left(), track.bottom() + 1.0, track.width(), small_fs * 1.4),
         Qt.AlignLeft | Qt.AlignVCenter,
         art.elide(line, *line_limit),
     )

@@ -11,6 +11,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import webbrowser
 from pathlib import Path
 
@@ -22,6 +23,40 @@ ACTIONS_URL = f"{REPO_WEB}/actions"
 RELEASES_URL = f"{REPO_WEB}/releases"
 VERSION_LINE_RE = re.compile(r'^APP_VERSION\s*=\s*["\'](\d+\.\d+\.\d+)["\']\s*$', re.MULTILINE)
 VERSION_REPLACE_RE = re.compile(r'^(APP_VERSION\s*=\s*)(["\'])(\d+\.\d+\.\d+)\2([ \t]*)(\r?)$', re.MULTILINE)
+NETWORK_RETRY_ATTEMPTS = 3
+NETWORK_RETRY_DELAY = 2.0
+_TRANSIENT_GIT_ERROR_MARKERS = (
+    "could not resolve host",
+    "could not resolve hostname",
+    "failed to connect",
+    "connection timed out",
+    "operation timed out",
+    "timed out",
+    "timeout",
+    "connection reset",
+    "connection was reset",
+    "connection closed",
+    "remote end hung up unexpectedly",
+    "early eof",
+    "unexpected disconnect",
+    "transfer closed",
+    "network is unreachable",
+    "temporary failure in name resolution",
+    "ssl_connect",
+    "ssl_error_syscall",
+    "openssl_connect",
+    "gnutls_handshake",
+    "proxy connect aborted",
+    "schannel:",
+    "http/2 stream",
+    "returned error: 429",
+    "returned error: 500",
+    "returned error: 502",
+    "returned error: 503",
+    "returned error: 504",
+    "recv failure",
+    "send failure",
+)
 
 
 def _read_models_text(models_path: Path) -> str:
@@ -29,7 +64,8 @@ def _read_models_text(models_path: Path) -> str:
         return handle.read()
 
 
-def read_version(models_path: Path = MODELS_PATH) -> str:
+def read_version(models_path: Path | None = None) -> str:
+    models_path = MODELS_PATH if models_path is None else models_path
     text = _read_models_text(models_path)
     match = VERSION_LINE_RE.search(text)
     if not match:
@@ -54,8 +90,8 @@ def render_version(models_text: str, version: str) -> str:
     return updated
 
 
-def write_version(version: str, models_path: Path = MODELS_PATH) -> None:
-    path = Path(models_path)
+def write_version(version: str, models_path: Path | None = None) -> None:
+    path = Path(MODELS_PATH if models_path is None else models_path)
     text = _read_models_text(path)
     with path.open("w", encoding="utf-8", newline="") as handle:
         handle.write(render_version(text, version))
@@ -86,7 +122,58 @@ def _run(
 
 
 def _git(*args: str, check: bool = True, quiet: bool = False) -> subprocess.CompletedProcess:
-    return _run(["git", *args], check=check, quiet=quiet)
+    return _run(["git", *args], cwd=PROJECT_DIR, check=check, quiet=quiet)
+
+
+def _is_transient_git_error(text: str) -> bool:
+    lowered = str(text or "").lower()
+    return any(marker in lowered for marker in _TRANSIENT_GIT_ERROR_MARKERS)
+
+
+def _emit_git_output(completed: subprocess.CompletedProcess) -> None:
+    if completed.stdout and completed.stdout.strip():
+        print(completed.stdout.rstrip(), flush=True)
+    if completed.stderr and completed.stderr.strip():
+        print(completed.stderr.rstrip(), file=sys.stderr, flush=True)
+
+
+def _git_network(
+    *args: str,
+    attempts: int | None = None,
+    delay: float | None = None,
+    sleeper=None,
+) -> subprocess.CompletedProcess:
+    """查询或推送远端；仅对可重试的网络错误做有限退避，认证/冲突失败立即报错。"""
+    max_attempts = NETWORK_RETRY_ATTEMPTS if attempts is None else attempts
+    if max_attempts < 1:
+        raise ValueError("Git 网络重试次数至少为 1")
+    initial_delay = NETWORK_RETRY_DELAY if delay is None else delay
+    wait = time.sleep if sleeper is None else sleeper
+    print("> git " + " ".join(args), flush=True)
+    for attempt in range(1, max_attempts + 1):
+        completed = _git(*args, check=False, quiet=True)
+        if completed.returncode == 0:
+            _emit_git_output(completed)
+            return completed
+        detail = "\n".join(
+            part.strip() for part in (completed.stderr or "", completed.stdout or "") if part and part.strip()
+        )
+        if _is_transient_git_error(detail) and attempt < max_attempts:
+            pause = initial_delay * (2 ** (attempt - 1))
+            first_line = next((line.strip() for line in detail.splitlines() if line.strip()), "无错误详情")
+            print(
+                f"  Git 网络操作未成功（第 {attempt}/{max_attempts} 次）：{first_line}；{pause:g} 秒后重试",
+                file=sys.stderr,
+                flush=True,
+            )
+            wait(pause)
+            continue
+        _emit_git_output(completed)
+        suffix = f"\n{detail}" if detail else ""
+        raise RuntimeError(
+            f"命令失败（退出码 {completed.returncode}）：git {' '.join(args)}{suffix}"
+        )
+    raise AssertionError("unreachable")
 
 
 def ensure_remote(project_dir: Path = PROJECT_DIR) -> str:
@@ -108,8 +195,17 @@ def tag_exists_local(tag: str) -> bool:
 
 
 def tag_exists_remote(tag: str) -> bool:
-    result = _git("ls-remote", "--tags", "origin", f"refs/tags/{tag}", check=False)
-    return result.returncode == 0 and bool((result.stdout or "").strip())
+    result = _git_network("ls-remote", "--tags", "origin", f"refs/tags/{tag}")
+    return bool((result.stdout or "").strip())
+
+
+def _revision(ref: str) -> str:
+    result = _git("rev-parse", "--verify", f"{ref}^{{commit}}", quiet=True)
+    return (result.stdout or "").strip()
+
+
+def _worktree_changes() -> str:
+    return (_git("status", "--porcelain", quiet=True).stdout or "").strip()
 
 
 def next_available_version(current: str) -> str:
@@ -165,28 +261,73 @@ def main(argv: list[str] | None = None) -> int:
     ensure_remote()
 
     version = read_version()
-    target = next_available_version(version)
-    if target != version:
-        print(f"标签 v{version} 已存在，自动升级版本号：{version} → {target}", flush=True)
-        write_version(target)
+    tag = f"v{version}"
+    resuming = tag_exists_local(tag) and not tag_exists_remote(tag)
+    if resuming:
+        head = _revision("HEAD")
+        tagged = _revision(tag)
+        if tagged != head:
+            raise RuntimeError(
+                f"本地标签 {tag} 指向 {tagged[:12]}，当前 HEAD 是 {head[:12]}；"
+                "为避免把同一版本发布成不同内容，请确认后手工处理该标签"
+            )
+        if _worktree_changes():
+            raise RuntimeError(
+                f"本地标签 {tag} 尚未推送，但工作区还有未提交改动；"
+                "请先提交或清理这些改动，避免它们漏出本次已创建的发布标签"
+            )
+        target = version
+        print(f"检测到上次发布未完成：本地标签 {tag} 待推送，将从断点继续。", flush=True)
     else:
-        print(f"本次发布版本：v{version}", flush=True)
+        target = next_available_version(version)
+        if target != version:
+            print(f"标签 v{version} 已存在，自动升级版本号：{version} → {target}", flush=True)
+            write_version(target)
+        else:
+            print(f"本次发布版本：v{version}", flush=True)
 
     if not skip_tests:
         run_preflight()
 
-    # 未提交改动一并打包进本次发布；版本号升级也会在这里被提交
-    _git("add", "-A")
-    diff = _git("diff", "--cached", "--quiet", check=False)
-    if diff.returncode != 0:
-        _git("commit", "-m", f"Release v{target}")
+    target_tag = f"v{target}"
+    if not resuming:
+        # 未提交改动一并打包进本次发布；版本号升级也会在这里被提交。
+        _git("add", "-A")
+        diff = _git("diff", "--cached", "--quiet", check=False)
+        if diff.returncode != 0:
+            _git("commit", "-m", f"Release {target_tag}")
 
     print("\n== 推送到 GitHub ==", flush=True)
-    _git("push", "-u", "origin", "main")
+    try:
+        _git_network("push", "-u", "origin", "main")
+    except RuntimeError:
+        print(
+            f"本次发布的本地提交与版本号 {target} 已保留；网络恢复后重新运行脚本会从当前断点继续，"
+            "不会重复提交。",
+            file=sys.stderr,
+            flush=True,
+        )
+        raise
 
     print("\n== 创建并推送版本标签 ==", flush=True)
-    _git("tag", f"v{target}", "-m", f"Release v{target}")
-    _git("push", "origin", f"v{target}")
+    if not tag_exists_local(target_tag):
+        _git("tag", target_tag, "-m", f"Release {target_tag}")
+    else:
+        head = _revision("HEAD")
+        if _revision(target_tag) != head:
+            raise RuntimeError(
+                f"本地标签 {target_tag} 与当前发布提交不一致，停止推送；请先确认是否需要手工处理"
+            )
+    try:
+        _git_network("push", "origin", target_tag)
+    except RuntimeError:
+        print(
+            f"标签 {target_tag} 已创建在本地，main 也已推送；网络恢复后重新运行脚本只会补推标签，"
+            "不会升级版本或重复提交。",
+            file=sys.stderr,
+            flush=True,
+        )
+        raise
 
     print("\n发布已触发。", flush=True)
     print(f"查看进度：{ACTIONS_URL}", flush=True)

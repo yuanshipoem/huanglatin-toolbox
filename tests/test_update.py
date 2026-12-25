@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 from pathlib import Path
 
 import pytest
@@ -277,3 +278,102 @@ def test_build_release_redacts_signing_password():
     assert "/p ***" in shown
     assert "secret-pass" not in shown
 
+
+def _fake_release_artifacts(tmp_path: Path):
+    from tools.make_update_manifest import build_manifest
+
+    version = "1.5.6"
+    payload = b"fake-signed-installer-" * 100
+    installer = tmp_path / f"HuangLatinToolbox-Setup-{version}.exe"
+    installer.write_bytes(payload)
+    digest = hashlib.sha256(payload).hexdigest()
+    checksums = tmp_path / "SHA256SUMS.txt"
+    checksums.write_text(
+        f"{digest}  {installer.name}\n{'0' * 64}  黄拉丁工具箱.exe\n", encoding="utf-8"
+    )
+    url = f"https://github.com/example/repo/releases/download/v{version}/{installer.name}"
+    manifest = tmp_path / "update.json"
+    manifest.write_text(json.dumps(build_manifest(version, url, "修复"), ensure_ascii=False), encoding="utf-8")
+    return manifest, installer, checksums, digest
+
+
+def test_manifest_for_installer_adds_and_verifies_integrity_fields(tmp_path: Path, capsys):
+    from tools.make_update_manifest import manifest_for_installer
+    from tools.verify_update_manifest import main as verify_main
+
+    manifest, installer, checksums, digest = _fake_release_artifacts(tmp_path)
+    base = json.loads(manifest.read_text(encoding="utf-8"))
+    assert "sha256" not in base and "download_size" not in base
+
+    manifest_for_installer(manifest, installer, checksums)
+    data = json.loads(manifest.read_text(encoding="utf-8"))
+    assert data["version"] == "1.5.6"
+    assert data["sha256"] == digest
+    assert data["download_size"] == installer.stat().st_size
+    assert data["checksum_url"] == ""
+
+    info = parse_manifest(data, "1.5.5")
+    assert info.status == "available"
+    # 兼容清单用于旧安装包手动下载；未签名字段不能成为自更新安装包的信任依据。
+    assert info.schema == 0 and info.signed is False
+    assert info.download_size == 0 and info.download_sha256 == ""
+    assert info.can_self_update is False
+    assert verify_main(["--manifest", str(manifest), "--installer", str(installer),
+                        "--checksums", str(checksums)]) == 0
+    assert "更新清单校验通过" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("sha256", "0" * 64, "SHA-256"),
+        ("download_size", 1, "大小"),
+        ("download_size", None, "大小"),
+    ],
+)
+def test_verify_release_manifest_rejects_wrong_integrity_fields(
+    tmp_path: Path, field, value, message
+):
+    from tools.make_update_manifest import manifest_for_installer, verify_release_manifest
+    from ui.update_download import UpdateFileError
+
+    manifest, installer, checksums, _digest = _fake_release_artifacts(tmp_path)
+    manifest_for_installer(manifest, installer, checksums)
+    data = json.loads(manifest.read_text(encoding="utf-8"))
+    data[field] = value
+    manifest.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(UpdateFileError, match=message):
+        verify_release_manifest(manifest, installer, checksums)
+
+
+def test_manifest_for_installer_refuses_checksum_mismatch_without_writing(tmp_path: Path):
+    from tools.make_update_manifest import manifest_for_installer
+    from ui.update_download import UpdateFileError
+
+    manifest, installer, checksums, _digest = _fake_release_artifacts(tmp_path)
+    original = manifest.read_text(encoding="utf-8")
+    checksums.write_text(f"{'1' * 64}  {installer.name}\n", encoding="utf-8")
+    with pytest.raises(UpdateFileError, match="SHA256SUMS"):
+        manifest_for_installer(manifest, installer, checksums)
+    assert manifest.read_text(encoding="utf-8") == original
+
+
+def test_release_workflow_builds_signed_manifest_and_verifies_release_assets():
+    workflow = (Path(__file__).resolve().parents[1] / ".github" / "workflows" / "release.yml").read_text(
+        encoding="utf-8"
+    )
+    steps = [
+        "Run tests and UI smoke",
+        "Build release",
+        "Verify signed update manifest",
+        "Upload build artifacts",
+        "Create GitHub release",
+    ]
+    positions = [workflow.index(f"- name: {step}") for step in steps]
+    assert positions == sorted(positions)
+    assert "python tools/verify_update_manifest.py --manifest dist/update-manifest.json --asset dist/HuangLatinToolbox.exe" in workflow
+    assert "HUANGLATIN_UPDATE_SIGNING_KEY" in workflow
+    assert "--require-update-signing" in workflow
+    assert "Generate update manifest" not in workflow
+    assert "dist/update-manifest.json" in workflow
+    assert "dist/HuangLatinToolbox.exe" in workflow

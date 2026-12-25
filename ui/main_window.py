@@ -85,7 +85,7 @@ from core.launcher import (
     reveal_in_explorer,
 )
 from core.metadata import program_fields
-from core.models import Catalog, Category, Section, Tool
+from core.models import APP_VERSION, Catalog, Category, Section, Tool
 from core.sprite import (
     ACTIVITY_WINDOW_SECONDS,
     WORD_SUFFIXES,
@@ -123,7 +123,8 @@ from .theme import (
     stylesheet,
 )
 from .settings_dialogs import AboutDialog, AppSettingsDialog, BackupImportDialog
-from .update_service import UpdateService
+from .update_manager import UpdateManager
+from .update_ui import SelfUpdateDialog
 from .widgets import (
     AddToolCard,
     CategoryButton,
@@ -232,6 +233,17 @@ class MainWindow(QWidget):
         self._weather_timer: Optional[QTimer] = None
         self._settings_dialog = None  # 设置面板开着时用它做实时预览
         self._update_dialog = None
+        # 自更新只操作本程序的可执行文件；写作数据、工具清单和设置始终不在这里搬运。
+        self._health_check = (
+            os.environ.get("HUANGLATIN_HEALTH_CHECK") == "1"
+            or "--update-health-check" in sys.argv[1:]
+        )
+        self._update_manager: Optional[UpdateManager] = None
+        self._update_info: Optional[UpdateInfo] = None
+        self._reported_update_result_job = ""
+        self._self_update_started = False
+        self._self_update_installing = False
+        self._update_exit_attempted = False
         # 跟随系统配色：Windows 设置里改浅色/深色时即时同步（仅 system 模式生效）
         self._system_scheme = None
         try:
@@ -295,10 +307,15 @@ class MainWindow(QWidget):
         self._clip_store: Optional[ClipboardStore] = None
         self._clip_watcher: Optional[ClipboardWatcher] = None
         self._clip_panel: Optional[ClipboardPanel] = None
-        # 更新检查：启动后后台查一次，关于按钮上点红点提醒；关于面板共用同一服务
-        self._update_service = UpdateService(self)
-        self._update_info: Optional[UpdateInfo] = self._update_service.info
-        self._update_service.checked.connect(self._on_update_checked)
+        # 自更新只通过 UpdateManager：签名清单检查、后台下载和校验结果共用一份状态。
+        try:
+            self._update_manager = UpdateManager(
+                current_version=APP_VERSION,
+            )
+            self._update_manager.stateChanged.connect(self._on_self_update_state)
+        except Exception as exc:  # 更新是可选能力，初始化失败不能拦住主程序
+            self._update_manager = None
+            print(f"更新模块初始化失败：{exc}", file=sys.stderr)
         self._last_move_history: list[dict] = []
         self._pending_move_snapshot: Optional[dict] = None
         self._drag_hint = ""
@@ -344,6 +361,11 @@ class MainWindow(QWidget):
         self._boot_stage(0.25, "搭好窗口骨架")
 
         self.toast = Toast(self.container)
+        if self._update_manager is not None:
+            initial_info = self._update_manager.state.get("info")
+            if isinstance(initial_info, UpdateInfo):
+                self._update_info = initial_info
+                self._set_update_badge(bool(initial_info.has_update))
         self.tracker = SessionTracker(catalog, self)
         app = QApplication.instance()
         if app is not None:
@@ -352,6 +374,7 @@ class MainWindow(QWidget):
             app.aboutToQuit.connect(self._stop_sprite_watch)
             app.aboutToQuit.connect(self._about_to_quit_agent_log)
             app.aboutToQuit.connect(self._about_to_quit_clipboard)
+            app.aboutToQuit.connect(self._shutdown_update_manager)
         self.hardware_page.reportSaved.connect(self._on_report_saved)
         self._install_shortcuts()
         self._rebuild_sidebar()
@@ -2086,13 +2109,17 @@ class MainWindow(QWidget):
             on_import_backup=self._import_backup,
             on_open_backups=self._open_backups_dir,
             backup_status_provider=self._backup_status_text,
+            update_manager=self._update_manager,
         )
         dialog.set_clip_clear_callback(self._clear_clipboard_history)
+        dialog.updateInstallRequested.connect(self._install_update_from_settings)
         # 面板里每改一项就地预览：桌面上的小电脑当场上色/换壳/改大小
         self._settings_dialog = dialog
         dialog.liveChanged.connect(self._on_settings_preview)
         outcome = dialog.exec()
         self._settings_dialog = None
+        if self._self_update_installing:
+            return
         if dialog.import_restart_requested:
             # 导入回调已经写好数据，这里直接退出；旧内存状态绝不会在退出时覆盖它
             self._skip_save_on_quit = True
@@ -2309,22 +2336,19 @@ class MainWindow(QWidget):
         self.apply_ui_settings(merged, persist=False, notify=False)
 
     def open_about(self) -> None:
-        dialog = AboutDialog(
-            self.catalog.app_name,
-            self.catalog.subtitle,
-            len(self.catalog.categories),
-            self.catalog.tool_count,
-            self,
-            update_service=self._update_service,
-            initial_update=self._update_info,
+        if self._update_manager is None:
+            self.toast.show_message("更新模块暂不可用，请稍后重试", False)
+            return
+        dialog = SelfUpdateDialog(
+            self._update_manager,
+            app_name=self.catalog.app_name,
+            parent=self,
         )
-        dialog.update_started.connect(self._clear_update_badge)
-        dialog.restart_requested.connect(self._quit_for_update, Qt.QueuedConnection)
+        dialog.installRequested.connect(self._install_update_from_dialog)
         self._update_dialog = dialog
         try:
             dialog.exec()
         finally:
-            dialog.stop_for_update()
             if self._update_dialog is dialog:
                 self._update_dialog = None
 
@@ -2334,21 +2358,153 @@ class MainWindow(QWidget):
             self._update_dialog.stop_for_update()
         self._quit_app()
 
-    def _check_update_background(self) -> None:
-        if not self._update_service.busy:
-            self._update_service.check()
+    def _on_self_update_state(self, state: object) -> None:
+        snapshot = dict(state or {})
+        info = snapshot.get("info")
+        self._update_info = info if isinstance(info, UpdateInfo) else None
+        self._set_update_badge(bool(self._update_info and self._update_info.has_update))
+        result = snapshot.get("install_result")
+        if isinstance(result, dict) and result.get("status") in {
+            "installed", "rolled_back", "failed", "rollback_failed"
+        }:
+            job_id = str(result.get("job_id") or "")
+            marker = job_id or repr(sorted(result.items()))
+            if marker != self._reported_update_result_job:
+                self._reported_update_result_job = marker
+                status = str(result.get("status"))
+                if status == "installed":
+                    version = str(result.get("new_version") or "")
+                    self.toast.show_message(f"已更新到 v{version}" if version else "更新已安装", True)
+                elif status == "rolled_back":
+                    self.toast.show_message("新版启动自检未通过，已自动回滚到原版本", False)
+                elif status == "rollback_failed":
+                    self.toast.show_message(str(result.get("message") or "更新失败且自动回滚未完成，请重新安装"), False)
+                else:
+                    self.toast.show_message(str(result.get("message") or "上次更新安装失败，当前版本不受影响"), False)
 
-    def _on_update_checked(self, info: UpdateInfo) -> None:
-        self._update_info = info
-        self._set_update_badge(info.has_update)
+    def _check_update_background(self) -> None:
+        if self._health_check:
+            return
+        manager = self._update_manager
+        if manager is None:
+            return
+        if not self._self_update_started:
+            self._self_update_started = True
+            try:
+                manager.recover_on_boot()
+            except Exception as exc:
+                print(f"更新恢复失败：{exc}", file=sys.stderr)
+            timer = QTimer(self)
+            timer.setInterval(30 * 60 * 1000)
+            timer.timeout.connect(self._periodic_update_check)
+            timer.start()
+            self._update_timer = timer
+
+    def _periodic_update_check(self) -> None:
+        if self._health_check or self._update_manager is None:
+            return
+        try:
+            if self._update_manager.should_auto_check():
+                self._update_manager.start_check()
+        except Exception as exc:
+            print(f"自动检查更新失败：{exc}", file=sys.stderr)
 
     def _set_update_badge(self, visible: bool) -> None:
         button = self.title_bar.about_button
         button.set_badge(visible)
-        button.setToolTip(f"关于 · 发现新版本 v{self._update_info.latest}" if visible and self._update_info else "关于")
+        latest = getattr(self._update_info, "latest", "") if visible and self._update_info else ""
+        button.setToolTip(f"关于 · 发现新版本 v{latest}" if latest else "关于")
 
     def _clear_update_badge(self) -> None:
         self._set_update_badge(False)
+
+    def _focus_in_progress(self) -> bool:
+        focus = self._sprite_snapshot.get("focus") if isinstance(self._sprite_snapshot, dict) else None
+        return bool(isinstance(focus, dict) and focus.get("active"))
+
+    def _install_update_from_settings(self, relaunch: bool) -> None:
+        self._request_self_update_install(bool(relaunch))
+
+    def _install_update_from_dialog(self, relaunch: bool) -> None:
+        if self._request_self_update_install(bool(relaunch)):
+            if self._update_dialog is not None:
+                self._update_dialog.accept()
+
+    def _confirm_self_update(self, relaunch: bool) -> bool:
+        manager = self._update_manager
+        if manager is None:
+            return False
+        info = (manager.state or {}).get("info")
+        latest = str(getattr(info, "latest", "") or manager.current_version)
+        action = "重启并安装" if relaunch else "退出并安装"
+        text = (
+            f"新版本 v{latest} 已通过签名和文件校验。\n\n"
+            f"现在{action}吗？程序会先保存当前状态，再关闭并替换自己的 EXE。\n"
+            "更新不会改动写作内容、工具清单或设置。"
+        )
+        answer = QMessageBox.question(
+            self,
+            "安装更新",
+            text,
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        return answer == QMessageBox.Yes
+
+    def _request_self_update_install(self, relaunch: bool) -> bool:
+        if self._health_check or self._update_manager is None:
+            return False
+        manager = self._update_manager
+        if not manager.can_install:
+            self.toast.show_message("当前没有可安装的已校验更新", False)
+            return False
+        if self._focus_in_progress():
+            manager.start_install(relaunch=relaunch, focus_active=True, manual=True)
+            self.toast.show_message("专注计时进行中，本次不安装更新；请结束专注后再试", False)
+            return False
+        if not self._confirm_self_update(relaunch):
+            return False
+        try:
+            started = manager.start_install(relaunch=relaunch, focus_active=False, manual=True)
+        except Exception as exc:
+            print(f"安装更新失败：{exc}", file=sys.stderr)
+            return False
+        if not started:
+            return False
+        self._self_update_installing = True
+        self._quit_app()
+        return True
+
+    def _maybe_auto_install_on_exit(self) -> bool:
+        """正常退出前尝试安装已验证的新版；专注中、自检进程和导入重启都不触发。"""
+        if self._update_exit_attempted:
+            return False
+        self._update_exit_attempted = True
+        manager = self._update_manager
+        if self._health_check or self._restart_requested or manager is None:
+            return False
+        if not manager.can_install:
+            return False
+        try:
+            return bool(
+                manager.start_install(
+                    relaunch=False,
+                    focus_active=self._focus_in_progress(),
+                    manual=False,
+                )
+            )
+        except Exception as exc:
+            print(f"退出时安装更新失败：{exc}", file=sys.stderr)
+            return False
+
+    def _shutdown_update_manager(self) -> None:
+        """进程退出时叫停仍在跑的下载/检查线程，避免留下半截临时文件。"""
+        manager = self._update_manager
+        if manager is not None:
+            try:
+                manager.shutdown()
+            except Exception:
+                pass
 
     # ------------------------------------------------------------------
     # 设置存取
@@ -4037,6 +4193,10 @@ class MainWindow(QWidget):
 
     def _quit_app(self) -> None:
         self._save_window_geometry()
+        # 退出时自动安装：只在用户正常退出、且已有下载验签通过的新版时触发。
+        # 专注进行中不打断计时；本次跳过，下次退出再尝试。导入备份的重启和
+        # 更新 worker 的启动自检都不会走到这里。
+        self._maybe_auto_install_on_exit()
         self._force_quit = True
         if sys.platform == "win32":
             try:

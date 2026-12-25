@@ -1673,7 +1673,7 @@ class FloatingBall(QWidget):
         target = window_snap.snap_position(self.geometry(), rect, side)
         # 先落位再 clamp：以前先 clamp 旧位置、再 move 到未夹紧的目标，
         # 贴屏幕边缘的窗口会把球顶出屏幕外
-        self.move(target)
+        self.move(target.topLeft())
         self._clamp_to_screen()
         self._snapped_hwnd = hwnd
         self._snapped_side = side
@@ -1695,7 +1695,7 @@ class FloatingBall(QWidget):
             return
         target = window_snap.snap_position(self.geometry(), rect, self._snapped_side)
         if (target.topLeft() - self.pos()).manhattanLength() > 0:
-            self.move(target)
+            self.move(target.topLeft())
             self._clamp_to_screen()
             self.movedTo.emit(self.pos())
 
@@ -2155,6 +2155,15 @@ class FloatingBall(QWidget):
             parts = {"key": None, "bg": QPixmap(), "sprite": QImage(), "grid": QImage(), "text": QPixmap(), "size": ()}
             self._sprite_frame_cache = parts
         size_key = (self.size(), round(self.devicePixelRatioF(), 4), content)
+        width, height = content.width(), content.height()
+        padding = max(3.0, width * 0.055)
+        font_size = max(7.0, min(11.0, width * 0.105))
+        sprite_box_h = max(20.0, height * 0.58)
+        unit = max(1.0, round(max(1.0, min(
+            (width - padding * 2) / 22.0,
+            sprite_box_h / 22.0,
+        )), 1))
+        pixels = max(sprite_art._GRID, round(sprite_art._GRID * unit))
         shell_key = (size_key, level, bool(snap.get("napping")), str(snap.get("equipped") or ""), bool((snap.get("focus") or {}).get("active")), repr(snap))
         if parts.get("shell_key") != shell_key:
             bg = art.device_pixmap(content.width(), content.height(), self.devicePixelRatioF())
@@ -2173,7 +2182,7 @@ class FloatingBall(QWidget):
             sa.draw_sprite_screen(sp, content, dict(snap, stage=dict(snap.get("stage") or {}, level=level)), 0.0, animation=dict(vars(frame), sprite_frame=QImage()))
             sp.end()
             parts.update({"size": size_key, "shell_key": shell_key, "bg": bg, "text": shell_layer})
-        if parts["key"] != key or parts["sprite"].isNull():
+        if parts["key"] != key or parts["sprite"].isNull() or parts["sprite"].width() != pixels:
             pose = dict(
                 blink=blink, mood=mood, wink_side=wink_side, accessory=frame.accessory,
                 sway=frame.sway, arm=frame.arm, wave=frame.wave, bounce=frame.bounce,
@@ -2184,18 +2193,14 @@ class FloatingBall(QWidget):
             parts.update(
                 key=key, grid=grid,
                 sprite=grid.scaled(
-                    parts["sprite"].width(), parts["sprite"].height(),
+                    pixels, pixels,
                     Qt.IgnoreAspectRatio, Qt.FastTransformation,
                 ),
             )
         merged = dict(snap)
         merged["stage"] = dict(snap.get("stage") or {}, level=level)
         merged["equipped"] = frame.accessory
-        painter.drawPixmap(0, 0, parts["bg"])
-        unit = max(1.0, round(max(1.0, min(
-            (content.width() - max(3.0, content.width() * 0.055) * 2) / 22.0,
-            max(20.0, content.height() * 0.58) / 22.0,
-        )), 1))
+        painter.drawPixmap(content.topLeft(), parts["bg"])
         ox = content.center().x() - sprite_art._GRID * unit / 2.0
         oy = content.top() + max(3.0, content.width() * 0.055) + max(7.0, min(11.0, content.width() * 0.105)) * 1.5 + (max(20.0, content.height() * 0.58) - sprite_art._GRID * unit) / 2.0
         dx, dy = sprite_art._sprite_motion(level, now, poke, celebrate, self._hover)
@@ -2211,7 +2216,7 @@ class FloatingBall(QWidget):
         if self._drag_offset is not None or not self._sprite_interactive():
             self._sprite_hit = QRectF()
         painter.restore()
-        painter.drawPixmap(0, 0, parts["text"])
+        painter.drawPixmap(content.topLeft(), parts["text"])
 
     def _advance_danmaku(self, content: QRectF, now: float) -> None:
         """推进弹幕：从屏幕右缘之外匀速左移，滚出左边界后回收。

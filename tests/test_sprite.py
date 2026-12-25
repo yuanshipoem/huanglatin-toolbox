@@ -484,3 +484,96 @@ def test_sprite_ball_double_click_on_blank_does_not_open_sprite_panel(qapp) -> N
     finally:
         ball._sprite_click_timer.stop()
         ball.close()
+
+
+def test_sprite_ball_actually_paints_the_sprite_in_mini_mode(qapp) -> None:
+    """回归：图片曾按自己的 0×0 尺寸缩放，画布非空却永远画不出精灵。"""
+    from PySide6.QtWidgets import QApplication
+    from ui.floating_ball import FloatingBall
+    from ui.sprite_art import _GRID
+
+    ball = FloatingBall("测试")
+    try:
+        ball.set_mini_mode("sprite")
+        ball._apply_size()
+        ball.show()
+        ball._enter = 1.0
+        QApplication.processEvents()
+        rendered = ball.grab().toImage()
+        frame = ball._sprite_frame_cache
+        sprite = frame["sprite"]
+        assert not sprite.isNull()
+        assert sprite.width() == sprite.height()
+        assert sprite.width() >= _GRID
+        # 最终合成图（经过屏幕玻璃与扫描线）的命中区里确实有金色精灵像素。
+        ratio = rendered.width() / ball.width()
+        hit = ball._sprite_hit
+        warm_pixels = 0
+        for y in range(max(0, int(hit.top() * ratio)), min(rendered.height(), int(hit.bottom() * ratio) + 1)):
+            for x in range(max(0, int(hit.left() * ratio)), min(rendered.width(), int(hit.right() * ratio) + 1)):
+                r, g, b, a = rendered.pixelColor(x, y).getRgb()
+                if a > 200 and r > 90 and r > g + 12 and g > b + 20:
+                    warm_pixels += 1
+        assert warm_pixels > 50
+    finally:
+        ball.close()
+
+
+def test_sprite_screen_footer_shows_stage_progress() -> None:
+    """进度不应只存在于文字提示：底部信息区会随阶段进度真正填色。"""
+    from PySide6.QtCore import QRectF, Qt
+    from PySide6.QtGui import QImage, QPainter
+    from ui.sprite_art import draw_sprite_screen
+
+    def footer_bytes(progress: float) -> bytes:
+        stage = dict(stage_for_xp(0), progress=progress)
+        snapshot = {"name": "黄鼹鼠", "docs_words": 1200, "today_words": 80, "stage": stage}
+        image = QImage(260, 220, QImage.Format_ARGB32_Premultiplied)
+        image.fill(Qt.transparent)
+        painter = QPainter(image)
+        try:
+            draw_sprite_screen(painter, QRectF(0, 0, 260, 220), snapshot, 0.0)
+        finally:
+            painter.end()
+        return bytes(image.copy(0, int(image.height() * 0.80), image.width(), image.height() - int(image.height() * 0.80)).constBits())
+
+    idle = footer_bytes(0.0)
+    half = footer_bytes(0.5)
+    assert idle != half
+
+
+def test_sprite_ball_snap_helpers_move_to_target_top_left(qapp, monkeypatch) -> None:
+    """回归：吸附目标本来是 QRect，曾误调用 QPoint 才有的 topLeft。"""
+    from PySide6.QtCore import QRect
+    from PySide6.QtWidgets import QApplication
+    from ui import window_snap
+    from ui.floating_ball import FloatingBall
+
+    ball = FloatingBall("测试")
+    try:
+        ball.set_mini_mode("sprite")
+        ball._apply_size()
+        ball.show()
+        ball.set_style("crt")
+        ball._snap_enabled = True
+        moved: list[tuple[int, int]] = []
+        ball.movedTo.connect(lambda point: moved.append((point.x(), point.y())))
+        target = QRect(120, 90, ball.width(), ball.height())
+        host = QRect(200, 100, 300, 300)
+        monkeypatch.setattr(window_snap, "find_snap", lambda geometry, threshold: (4242, host, "left"))
+        monkeypatch.setattr(window_snap, "snap_position", lambda geometry, rect, side: target)
+        ball.move(60, 60)
+        QApplication.processEvents()
+        assert ball._try_snap() is True
+        assert ball.pos() == target.topLeft()
+        assert moved == [(target.x(), target.y())]
+        follow = QRect(140, 110, ball.width(), ball.height())
+        monkeypatch.setattr(window_snap, "rect_of", lambda hwnd: QRect(260, 120, 300, 300))
+        monkeypatch.setattr(window_snap, "snap_position", lambda geometry, rect, side: follow)
+        ball._follow_snap()
+        assert ball.pos() == follow.topLeft()
+        assert moved[-1] == (follow.x(), follow.y())
+    finally:
+        ball._snap_timer.stop()
+        ball._release_snap()
+        ball.close()

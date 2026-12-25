@@ -17,6 +17,19 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
+if "--apply-update" in sys.argv[1:]:
+    # 自更新 worker：不初始化 Qt、不建窗口、不碰单实例锁，只负责替换与启动自检。
+    try:
+        from core.self_update import run_update_job
+
+        _index = sys.argv.index("--apply-update")
+        _result = run_update_job(Path(sys.argv[_index + 1]))
+        raise SystemExit(0 if _result.get("status") == "installed" else 1)
+    except SystemExit:
+        raise
+    except Exception:
+        raise SystemExit(1)
+
 from core.paths import resolve_data_dir  # noqa: E402  （只依赖标准库，必须在 Qt 之前）
 
 # 用户数据放用户目录：onefile 打包后程序目录是临时解压目录，写进去重启就丢；
@@ -112,6 +125,15 @@ def _parse_start_args(argv: list[str]) -> tuple[bool, bool, float]:
 
 
 def main() -> None:
+    from core.self_update import complete_health_check, parse_health_token
+
+    health_token = parse_health_token(sys.argv)
+    if health_token:
+        # 自检实例只写回执：不启动更新恢复、检查、下载或退出安装。
+        os.environ["HUANGLATIN_HEALTH_CHECK"] = "1"
+        silent, autostart, cli_delay = True, False, 0.0
+    else:
+        silent, autostart, cli_delay = _parse_start_args(sys.argv)
     QGuiApplication.setHighDpiScaleFactorRoundingPolicy(
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
     )
@@ -161,8 +183,6 @@ def main() -> None:
 
     app.aboutToQuit.connect(instance.release)
 
-    silent, autostart, cli_delay = _parse_start_args(sys.argv)
-
     # 「启动延迟」只对开机自启生效：手动点开还等 30 秒就没道理了
     delay = cli_delay
     if delay <= 0 and autostart:
@@ -180,6 +200,11 @@ def main() -> None:
             return
         # 首帧显示什么由主窗口按「启动时显示」决定，不再无条件 show()
         window.boot(silent=silent, autostart=autostart)
+        if health_token:
+            # 只写自检回执后立即退出；真正的版本可用性由脱离的 worker 判定。
+            if complete_health_check(health_token):
+                window._force_quit = True
+                QTimer.singleShot(0, app.quit)
         # 清单回退 / 文件损坏这类问题不能只写日志——用户得知道发生了什么
         if catalog.warnings:
             print("\n".join(catalog.warnings), file=sys.stderr)

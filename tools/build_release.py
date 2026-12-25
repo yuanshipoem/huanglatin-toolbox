@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import importlib.util
+import json
 import os
 import shutil
 import subprocess
@@ -30,6 +31,7 @@ if str(ROOT) not in sys.path:
 
 from core.models import APP_VERSION  # noqa: E402
 from tools.version_info import numeric_version  # noqa: E402
+from ui.update_download import UpdateFileError  # noqa: E402
 
 APP_NAME = "黄拉丁工具箱"
 EXE_NAME = f"{APP_NAME}.exe"
@@ -217,6 +219,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--skip-installer", action="store_true", help="只构建 exe")
     parser.add_argument("--skip-sign", action="store_true", help="跳过代码签名")
     parser.add_argument("--require-sign", action="store_true", help="缺少签名配置时直接失败")
+    parser.add_argument(
+        "--require-update-signing",
+        action="store_true",
+        help="要求配置 Ed25519 更新签名私钥并生成 dist/update-manifest.json",
+    )
     parser.add_argument("--bundle-dir", type=Path, help="可选的绿色工具目录，整体打进包内 bundle/")
     parser.add_argument(
         "--timestamp-url",
@@ -227,6 +234,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.skip_sign and args.require_sign:
         parser.error("--skip-sign 与 --require-sign 不能同时使用")
+    update_key = os.environ.get("HUANGLATIN_UPDATE_SIGNING_KEY", "").strip()
+    if args.require_update_signing and not update_key:
+        print("错误：要求签名更新清单，但未配置 HUANGLATIN_UPDATE_SIGNING_KEY", file=sys.stderr)
+        return 2
 
     cert, _password = _signing_config()
     if args.dry_run:
@@ -243,6 +254,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  Inno Setup : {iscc if iscc else '未安装'}")
         print(f"  signtool   : {find_signtool() or '未找到'}")
         print(f"  签名配置   : {'已配置' if cert else '未配置'}")
+        print(f"  更新签名   : {'已配置' if update_key else '未配置'}")
         if cert:
             print("  证书/指纹  : ***")  # 不回显密钥材料或路径
         if args.require_sign and not cert and not args.skip_sign:
@@ -281,8 +293,36 @@ def main(argv: list[str] | None = None) -> int:
             # 本地一次构建不会悄悄修改一份已有、可能是另一个版本的发布清单。
             from tools.make_update_manifest import manifest_for_installer
             manifest_for_installer(manifest, installer, checksums)
+        if update_key or args.require_update_signing:
+            from datetime import datetime, timezone
+            from tools.make_update_manifest import build_signed_manifest, verify_signed_release
+            from core import update_signing
+
+            tag = f"v{APP_VERSION}"
+            release_base = "https://github.com/yuanshipoem/huanglatin-toolbox/releases"
+            notes_path = ROOT / "docs" / "release-notes.md"
+            notes = notes_path.read_text(encoding="utf-8") if notes_path.is_file() else ""
+            manifest = build_signed_manifest(
+                APP_VERSION,
+                exe,
+                asset_url=f"{release_base}/download/{tag}/HuangLatinToolbox.exe",
+                release_url=f"{release_base}/tag/{tag}",
+                notes=notes,
+                published_at=datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+                seed=update_signing.load_signing_seed(),
+                filename="HuangLatinToolbox.exe",
+            )
+            # 发布用资产使用 ASCII 文件名，避免 GitHub 对中文附件的 URL 编码差异；
+            # 与界面直接下载的 黄拉丁工具箱.exe 是同一份已签名字节。
+            update_asset = DIST / "HuangLatinToolbox.exe"
+            if exe.resolve() != update_asset.resolve():
+                shutil.copy2(exe, update_asset)
+            manifest_path = DIST / "update-manifest.json"
+            manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            verify_signed_release(manifest_path, update_asset)
+            print(f"  {manifest_path}（Ed25519 签名，key_id={manifest['signature']['key_id']}）")
         return 0
-    except ReleaseError as exc:
+    except (ReleaseError, UpdateFileError) as exc:
         print(f"构建失败：{exc}", file=sys.stderr)
         return 1
     except subprocess.CalledProcessError as exc:
