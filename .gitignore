@@ -22,6 +22,11 @@ data/sounds/
 data/passwords.txt
 .env
 .env.*
+# 运行时账本与锁文件：离屏自检或本地探针可能把默认数据目录落在仓库根。
+/sprite.json
+/sprite.json.lock
+/weekly_report.json
+/weekly_report.json.lock
 
 # 预览与临时产物
 preview/
