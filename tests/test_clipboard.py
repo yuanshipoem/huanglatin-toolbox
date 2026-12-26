@@ -165,3 +165,19 @@ def test_image_clipboard_limit_enabled_persist_and_remove(qapp, tmp_path: Path):
     assert reloaded.items == []
     assert not image_file.exists()
     assert not path.with_name(path.name + ".bak").exists()
+
+
+def test_copy_sensitive_writes_clipboard_without_changing_history(qapp, tmp_path: Path):
+    path = tmp_path / "clipboard_history.json"
+    store = ClipboardStore(path)
+    store.record("普通内容", "", "记事本")
+    store.flush()
+    before = path.read_bytes()
+
+    assert store.copy_sensitive("  654321  ") is True
+    assert qapp.clipboard().text() == "654321"
+    assert [item["text"] for item in store.items] == ["普通内容"]
+    assert store._dirty is False
+    assert store.copy_sensitive("   ") is False
+    store.flush()
+    assert path.read_bytes() == before

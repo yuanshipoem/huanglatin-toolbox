@@ -6,15 +6,19 @@
 外观延续工具箱的语言：柔和的主题自适应投影、圆角外壳、像素风的辉光点缀。
 列表里每条显示来源应用 + 内容摘要 + 时间，回车或点击把该条写回剪贴板（保持原格式）。
 标题栏可拖动（像普通窗口一样搬位置）。
+
+打开期间还会只读查看手机连接最近收到的短信；仍在有效期内的验证码显示成醒目卡片，
+点卡片临时写回剪贴板并粘贴，但不进入剪贴板历史。隐藏/退出即从内存清掉。
 """
 
 from __future__ import annotations
 
 import math
 import sys
+import threading
 import time
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, Callable, List, Optional
 
 from PySide6.QtCore import (
     QEvent,
@@ -45,6 +49,7 @@ from PySide6.QtWidgets import (
 
 from core.clipboard import ClipboardStore, is_image_item
 from core.storage import atomic_write_json, read_json_object
+from core.verification_codes import CodeSnapshot
 
 from .theme import Theme, glyph_icon
 
@@ -454,10 +459,125 @@ class _ClipRow(QFrame):
         super().mousePressEvent(event)
 
 
+class _OtpCard(QFrame):
+    """临时验证码卡片：只活在面板显示期间，点按才写回剪贴板。"""
+
+    picked = Signal(str)
+
+    def __init__(
+        self, code: str, service: str, expires_at: float, parent: Optional[QWidget] = None
+    ):
+        super().__init__(parent)
+        self._code = str(code)
+        self.expires_at = float(expires_at)
+        self.setObjectName("clipOtpCard")
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFixedHeight(64)
+        self.setAccessibleName(f"手机验证码 {self._code}，{service}，点按粘贴")
+        self.setAccessibleDescription("点按后直接粘贴到刚才的应用")
+        self.setToolTip("点按复制并粘贴验证码（不会记入剪贴板历史）")
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(12, 8, 12, 8)
+        layout.setSpacing(10)
+        self.icon = QLabel()
+        self.icon.setObjectName("clipOtpIcon")
+        self.icon.setFixedSize(34, 34)
+        self.icon.setAlignment(Qt.AlignCenter)
+        layout.addWidget(self.icon, 0, Qt.AlignVCenter)
+
+        column = QVBoxLayout()
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(1)
+        top = QHBoxLayout()
+        top.setContentsMargins(0, 0, 0, 0)
+        top.setSpacing(6)
+        self.source_label = QLabel(f"手机验证码 · {service}")
+        self.source_label.setObjectName("clipOtpSource")
+        self.source_label.setMinimumWidth(0)
+        top.addWidget(self.source_label)
+        top.addStretch(1)
+        self.action_label = QLabel("点按粘贴")
+        self.action_label.setObjectName("clipOtpAction")
+        top.addWidget(self.action_label)
+        column.addLayout(top)
+
+        bottom = QHBoxLayout()
+        bottom.setContentsMargins(0, 0, 0, 0)
+        bottom.setSpacing(6)
+        self.code_label = QLabel(self._code)
+        self.code_label.setObjectName("clipOtpCode")
+        code_font = QFont(self.code_label.font())
+        code_font.setPixelSize(23)
+        code_font.setBold(True)
+        code_font.setLetterSpacing(QFont.AbsoluteSpacing, 1.5)
+        self.code_label.setFont(code_font)
+        bottom.addWidget(self.code_label)
+        bottom.addStretch(1)
+        self.count_label = QLabel("")
+        self.count_label.setObjectName("clipOtpCount")
+        self.count_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        bottom.addWidget(self.count_label)
+        column.addLayout(bottom)
+        layout.addLayout(column, 1)
+
+        for child in (self.icon, self.source_label, self.action_label, self.code_label, self.count_label):
+            child.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self._apply_sheet()
+
+    def _apply_sheet(self) -> None:
+        p = Theme.palette()
+        self.icon.setPixmap(glyph_icon("lock", 18, p.accent).pixmap(18, 18))
+        self.setStyleSheet(
+            f"QFrame#clipOtpCard {{ background:{p.surface}; border:1px solid {p.accent}; border-radius:10px; }}"
+            f"QFrame#clipOtpCard:hover {{ background:{p.accent_soft}; }}"
+            f"QLabel#clipOtpIcon {{ background:{p.accent_soft}; border-radius:8px; }}"
+            f"QLabel#clipOtpSource {{ color:{p.text_tertiary}; font-size:10px; font-weight:700; }}"
+            f"QLabel#clipOtpAction {{ color:{p.accent}; font-size:10px; font-weight:700; }}"
+            f"QLabel#clipOtpCode {{ color:{p.text}; }}"
+            f"QLabel#clipOtpCount {{ color:{p.text_secondary}; font-size:11px; font-weight:600; }}"
+        )
+
+    def refresh_theme(self) -> None:
+        self._apply_sheet()
+
+    def update_countdown(self, now: float) -> bool:
+        remaining = self.expires_at - now
+        if remaining <= 0:
+            self.count_label.setText("已过期")
+            return False
+        seconds = int(math.ceil(remaining))
+        hours, remainder = divmod(seconds, 3600)
+        minutes, secs = divmod(remainder, 60)
+        if hours:
+            self.count_label.setText(f"剩余 {hours}:{minutes:02d}:{secs:02d}")
+        else:
+            self.count_label.setText(f"剩余 {minutes:02d}:{secs:02d}")
+        return True
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.LeftButton:
+            # 和剪贴板行一致：让点击先脱离 Qt 鼠标事件链，避免关闭透明浮层时崩溃。
+            QTimer.singleShot(0, self._emit_pick)
+        event.accept()
+
+    def _emit_pick(self) -> None:
+        self.picked.emit(self._code)
+
+
 class ClipboardPanel(QWidget):
     """剪贴板历史浮层：无边框、透明背景、自绘柔和投影，快捷键切换。"""
 
-    def __init__(self, store: ClipboardStore, parent: Optional[QWidget] = None):
+    _phone_codes_ready = Signal(int, object)
+
+    def __init__(
+        self,
+        store: ClipboardStore,
+        parent: Optional[QWidget] = None,
+        code_reader: Any = None,
+        code_clock: Optional[Callable[[], float]] = None,
+    ):
         super().__init__(None)  # 顶层窗口，不挂父控件，否则会被裁掉
         self.store = store
         self._rows: List[_ClipRow] = []
@@ -469,11 +589,25 @@ class ClipboardPanel(QWidget):
         self._shown_at = 0.0  # 最近一次显示的时间，用于失焦关闭的宽限
         self._paste_target = 0  # 唤出面板前的前台窗口，点击历史项时把内容粘回这里
         self._saved_pos = _load_saved_pos(store)  # 上次拖到的位置，跨启动保留
+        self._code_reader = code_reader
+        self._code_clock = code_clock or time.time
+        self._phone_snapshot: Optional[CodeSnapshot] = None
+        self._phone_request_id = 0
+        self._phone_loading = False
+        self._otp_cards: List[_OtpCard] = []
+        self._otp_signature: tuple = ()
+        self._phone_codes_ready.connect(self._on_phone_codes_ready)
 
         # 面板开着时也保持同步：剪贴板 dataChanged 跨进程可能漏发，用轻量轮询兜底
         self._sync_timer = QTimer(self)
         self._sync_timer.setInterval(600)
         self._sync_timer.timeout.connect(self._sync_now)
+        self._phone_refresh_timer = QTimer(self)
+        self._phone_refresh_timer.setInterval(5000)
+        self._phone_refresh_timer.timeout.connect(self._request_phone_codes)
+        self._phone_tick_timer = QTimer(self)
+        self._phone_tick_timer.setInterval(1000)
+        self._phone_tick_timer.timeout.connect(self._tick_phone_cards)
 
         self.setWindowFlags(
             Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
@@ -541,6 +675,18 @@ class ClipboardPanel(QWidget):
         tool_layout.addWidget(self.source_combo, 0)
         shell_layout.addWidget(self.toolbar)
 
+        # 顶部临时验证码卡片：只有读到仍在有效期内的验证码时才展开
+        self.phone_codes_section = QWidget()
+        phone_layout = QVBoxLayout(self.phone_codes_section)
+        phone_layout.setContentsMargins(0, 2, 0, 2)
+        phone_layout.setSpacing(0)
+        self.phone_codes_layout = QVBoxLayout()
+        self.phone_codes_layout.setContentsMargins(0, 0, 0, 0)
+        self.phone_codes_layout.setSpacing(6)
+        phone_layout.addLayout(self.phone_codes_layout)
+        self.phone_codes_section.hide()
+        shell_layout.addWidget(self.phone_codes_section)
+
         # 列表
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
@@ -593,6 +739,8 @@ class ClipboardPanel(QWidget):
         )
         for row in self._rows:
             row.refresh_theme()
+        for card in self._otp_cards:
+            card.refresh_theme()
 
     def refresh_theme(self) -> None:
         self._apply_sheet()
@@ -759,7 +907,15 @@ class ClipboardPanel(QWidget):
         rows = len(self._rows)
         content = min(rows, 6) * (ROW_HEIGHT + 6) + self._group_count * GROUP_HEIGHT
         extra = 60 if rows == 0 else 0
-        target = min(PANEL_MAX_HEIGHT, 160 + content + extra)
+        codes_height = (
+            self.phone_codes_section.sizeHint().height() + 8
+            if not self.phone_codes_section.isHidden()
+            else 0
+        )
+        target = min(
+            PANEL_MAX_HEIGHT + codes_height,
+            160 + content + extra + codes_height,
+        )
         self.setFixedSize(PANEL_WIDTH + SHADOW * 2, target + SHADOW * 2)
         self._make_shadow()
 
@@ -847,10 +1003,19 @@ class ClipboardPanel(QWidget):
         # 焦点给到面板，方向键 / 回车 / P 才可用；Ctrl+F 再切到搜索框
         self.setFocus()
         self._sync_timer.start()
+        self._phone_refresh_timer.start()
+        self._phone_tick_timer.start()
+        self._request_phone_codes()
 
     def hide_panel(self) -> None:
         self._visible = False
         self._sync_timer.stop()
+        self._phone_refresh_timer.stop()
+        self._phone_tick_timer.stop()
+        self._phone_request_id += 1
+        self._phone_loading = False
+        self._phone_snapshot = None
+        self._clear_phone_cards()
         self.hide()
 
     def _sync_now(self) -> None:
@@ -859,6 +1024,118 @@ class ClipboardPanel(QWidget):
             return
         if self.store.poll_current():
             self._build_rows()
+
+    # ---------- 临时手机验证码 ----------
+
+    def _clear_phone_cards(self) -> None:
+        while self.phone_codes_layout.count():
+            item = self.phone_codes_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.hide()
+                widget.setParent(None)
+                widget.deleteLater()
+        self._otp_cards = []
+        self._otp_signature = ()
+        self.phone_codes_section.hide()
+
+    def _show_phone_snapshot(self, snapshot: CodeSnapshot) -> None:
+        """只把未过期的候选渲染成卡片；旧签名不变就不重建，避免每 5 秒闪烁。"""
+        self._phone_snapshot = snapshot
+        now = self._code_clock()
+        codes = (
+            [item for item in snapshot.codes if item.expires_at > now]
+            if snapshot.status == "ok"
+            else []
+        )
+        signature = tuple(
+            (item.code, item.service, item.sent_at, item.expires_at) for item in codes
+        )
+        was_visible = not self.phone_codes_section.isHidden()
+        if signature != self._otp_signature:
+            self._clear_phone_cards()
+            for item in codes:
+                card = _OtpCard(
+                    item.code,
+                    item.service,
+                    item.expires_at,
+                )
+                card.picked.connect(self._on_phone_code_picked)
+                card.update_countdown(now)
+                self.phone_codes_layout.addWidget(card)
+                self._otp_cards.append(card)
+            self._otp_signature = signature
+        else:
+            for card in self._otp_cards:
+                card.update_countdown(now)
+        visible = bool(codes)
+        self.phone_codes_section.setVisible(visible)
+        if visible != was_visible:
+            self._fit_height()
+
+    def _request_phone_codes(self) -> None:
+        """在后台只读一次手机连接；同一时刻只跑一个读取任务。"""
+        if not self._visible or self._phone_loading:
+            return
+        try:
+            if self._code_reader is None:
+                from core.phone_link import PhoneLinkCodeReader
+
+                self._code_reader = PhoneLinkCodeReader()
+            reader = self._code_reader
+        except Exception:
+            self._show_phone_snapshot(
+                CodeSnapshot("unavailable", message="手机连接读取不可用", checked_at=time.time())
+            )
+            return
+        self._phone_request_id += 1
+        request_id = self._phone_request_id
+        self._phone_loading = True
+
+        def work() -> None:
+            try:
+                snapshot = reader.read()
+                if not isinstance(snapshot, CodeSnapshot):
+                    snapshot = CodeSnapshot("error", message="读取手机连接失败", checked_at=time.time())
+            except Exception:
+                snapshot = CodeSnapshot("error", message="读取手机连接失败", checked_at=time.time())
+            try:
+                self._phone_codes_ready.emit(request_id, snapshot)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=work, name="clipboard-phone-codes", daemon=True).start()
+
+    def _on_phone_codes_ready(self, request_id: int, snapshot: object) -> None:
+        if not self._visible or request_id != self._phone_request_id:
+            return
+        self._phone_loading = False
+        if not isinstance(snapshot, CodeSnapshot):
+            return
+        self._show_phone_snapshot(snapshot)
+
+    def _tick_phone_cards(self) -> None:
+        if not self._visible:
+            return
+        now = self._code_clock()
+        expired = False
+        for card in self._otp_cards:
+            if not card.update_countdown(now):
+                expired = True
+        if expired and self._phone_snapshot is not None:
+            snapshot = self._phone_snapshot
+            active = tuple(item for item in snapshot.codes if item.expires_at > now)
+            self._show_phone_snapshot(
+                CodeSnapshot(snapshot.status, active, snapshot.message, snapshot.checked_at)
+            )
+
+    def _on_phone_code_picked(self, code: str) -> None:
+        if not self.store.copy_sensitive(code):
+            return
+        target = self._paste_target
+        self.hide_panel()
+        if target:
+            QTimer.singleShot(90, lambda h=target: _paste_into(h))
 
     def _on_drag_finished(self, pos: QPoint) -> None:
         """松手后记下位置，下一次（含下次启动）唤出就回到这里。"""

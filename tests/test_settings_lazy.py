@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from ui.settings_dialogs import AppSettingsDialog
 
-EXPECTED_KEYS = 52
+EXPECTED_KEYS = 55
 
 
 def test_settings_dialog_builds_pages_and_queries_stats_lazily(qapp):
@@ -91,6 +91,7 @@ def test_unopened_settings_keep_their_ui_values_and_full_result_matches(qapp):
         "clip_images": True,
         "clip_image_max_kb": 2048,
         "weather_interval": 60,
+        "weekly_enabled": False,
         "theme_mode": "dark",
         "light_theme": "cream",
         "dark_theme": "retro",
@@ -112,6 +113,7 @@ def test_unopened_settings_keep_their_ui_values_and_full_result_matches(qapp):
         assert partial["clip_images"] is True
         assert partial["sprite_name"] == "小墨"
         assert partial["weather_interval"] == 60
+        assert partial["weekly_enabled"] is False
         assert partial["name"] == "黄拉丁工具箱"
         assert partial["subtitle"] == "TOOLS"
         assert dialog._built_pages == {0}

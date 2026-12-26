@@ -2138,6 +2138,45 @@ class SpriteTracker:
                 "last_scan": str(snapshot.get("last_scan") or ""),
             }
 
+    def writing_daily_series(self, now: Optional[float] = None) -> List[Dict[str, Any]]:
+        """返回逐自然日的写作字数与时长，供周报的日汇总取数。
+
+        历史日只保留到一位小数的分钟数；今天直接使用 active_seconds，避免先取整再还原。
+        这里与 writing_report 一样只读，不触发文档扫描。
+        """
+        now = float(now if now is not None else datetime.now().timestamp())
+        with _file_lock(self.path):
+            data, _migrated = self._load_locked(now)
+            _roll_day(data, now)
+            snapshot = self._build_snapshot(data, now)
+            today_key = _day_key(now)
+            rows: Dict[str, Dict[str, Any]] = {}
+            for item in data["history"]:
+                if not isinstance(item, dict):
+                    continue
+                day = str(item.get("date") or "")
+                if not day or day == today_key:
+                    continue
+                try:
+                    parsed = datetime.strptime(day, "%Y-%m-%d").date().isoformat()
+                    words = max(0, int(item.get("words", 0) or 0))
+                    minutes = max(0.0, float(item.get("minutes", 0) or 0))
+                except (TypeError, ValueError):
+                    continue
+                rows[parsed] = {
+                    "date": parsed,
+                    "words": words,
+                    "seconds": round(minutes * 60.0, 1),
+                }
+            today_words = int(snapshot.get("today_words", 0) or 0)
+            today_seconds = float((data.get("today") or {}).get("active_seconds", 0.0) or 0.0)
+            rows[today_key] = {
+                "date": today_key,
+                "words": max(0, today_words),
+                "seconds": round(max(0.0, today_seconds), 1),
+            }
+            return [rows[day] for day in sorted(rows)]
+
 
 def reset_progress_file(path: str | Path) -> None:
     """把成长账本归零；保留文件本身，下一次扫描会重新建基线。"""

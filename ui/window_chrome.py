@@ -18,6 +18,7 @@ from PySide6.QtCore import (
     QPoint,
     QPointF,
     QRect,
+    QRectF,
     Qt,
     QTimer,
     Signal,
@@ -167,6 +168,7 @@ class NavButton(_MotionMixin, QFrame):
         self.callback = callback
         self.selected = False
         self.hovered = False
+        self._badge = False
         self._setup_motion()
         self.setFixedHeight(42)
         self.setCursor(Qt.PointingHandCursor)
@@ -177,6 +179,13 @@ class NavButton(_MotionMixin, QFrame):
             return
         self.selected = selected
         self._animate_selected(1.0 if selected else 0.0)
+
+    def set_badge(self, visible: bool) -> None:
+        """侧栏提醒只放一个小圆点；不改变文字、不弹窗。"""
+        visible = bool(visible)
+        if self._badge != visible:
+            self._badge = visible
+            self.update()
 
     def enterEvent(self, event) -> None:
         self.hovered = True
@@ -222,6 +231,10 @@ class NavButton(_MotionMixin, QFrame):
         painter.setFont(font)
         painter.setPen(mix_color(QColor(p.text), QColor(p.accent), sel))
         painter.drawText(45, 27, self.text)
+        if self._badge:
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(p.accent))
+            painter.drawEllipse(QRectF(self.width() - 22.0, 17.0, 7.0, 7.0))
         painter.end()
 
 

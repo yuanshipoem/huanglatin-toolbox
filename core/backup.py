@@ -38,6 +38,7 @@ CORE_FILES = (
     "agent_activity.json",
     "sprite.json",
     "scenes.json",
+    "weekly_report.json",
 )
 CLIPBOARD_FILES = ("clipboard_history.json", "clipboard_panel.json")
 ALLOWED_FILES = CORE_FILES + CLIPBOARD_FILES
@@ -74,6 +75,7 @@ class BackupInfo:
     clipboard_items: int = 0
     scenes: int = 0
     automations: int = 0
+    weeks: int = 0
 
 
 @dataclass
@@ -143,6 +145,7 @@ def _summary_from_files(files: Dict[str, bytes]) -> Dict[str, Any]:
         "has_activity": "agent_activity.json" in files,
         "scenes": 0,
         "automations": 0,
+        "weeks": 0,
         "clipboard_items": 0,
     }
     if "user_tools.json" in files:
@@ -193,6 +196,11 @@ def _summary_from_files(files: Dict[str, bytes]) -> Dict[str, Any]:
             summary["scenes"] = len(scenes)
         if isinstance(automations, list):
             summary["automations"] = len(automations)
+    if "weekly_report.json" in files:
+        data = _read_json_bytes(files["weekly_report.json"], "weekly_report.json")
+        reports = data.get("reports")
+        if isinstance(reports, dict):
+            summary["weeks"] = len(reports)
     return summary
 
 
@@ -388,6 +396,7 @@ def _read_archive(path: Path) -> Tuple[BackupInfo, Dict[str, bytes], Dict[str, A
         clipboard_items=_int_or_zero(summary.get("clipboard_items")),
         scenes=_int_or_zero(summary.get("scenes")),
         automations=_int_or_zero(summary.get("automations")),
+        weeks=_int_or_zero(summary.get("weeks")),
     )
     return info, files, manifest
 
@@ -671,6 +680,16 @@ def _merge_scenes(local: Dict[str, Any], incoming: Dict[str, Any]) -> Dict[str, 
         raise BackupError("场景压缩包结构异常，未修改本机场景") from exc
 
 
+def _merge_weekly(local: Dict[str, Any], incoming: Dict[str, Any]) -> Dict[str, Any]:
+    """周报沿用本地账本和快照，只补入本机尚无的周，不静默丢格式异常的旧文件。"""
+    from .weekly import merge_weekly_payload
+
+    try:
+        return merge_weekly_payload(local, incoming)
+    except (ValueError, TypeError, KeyError, AttributeError) as exc:
+        raise BackupError("本机或备份中的周报文件结构异常，未修改本机周报") from exc
+
+
 def backup_dir(data_dir: Path) -> Path:
     return Path(data_dir) / BACKUP_DIR_NAME
 
@@ -797,6 +816,8 @@ def import_backup(
                 payload = _merge_activity(local_payload, incoming)
             elif name == "scenes.json":
                 payload = _merge_scenes(local_payload, incoming)
+            elif name == "weekly_report.json":
+                payload = _merge_weekly(local_payload, incoming)
             elif name in CLIPBOARD_FILES:
                 payload = _merge_clipboard(local_payload, incoming) if name == "clipboard_history.json" else incoming
             else:

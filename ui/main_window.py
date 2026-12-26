@@ -92,6 +92,8 @@ from core.clipboard import (
     ClipboardWatcher,
     clamp_image_max_kb,
 )
+from core.hotkeys import human_hotkey, parse_hotkey
+from core.otp_alerts import is_windows_session_locked
 from core.launcher import (
     FILE_DIALOG_FILTER,
     find_replacement,
@@ -114,6 +116,7 @@ from core.sprite import (
 from core.sprite_rules import DEFAULT_DAILY_GOAL, INTERACTION_LABELS, daily_goal_value
 from core.update import UpdateInfo
 from core.weather import WeatherService
+from core.weekly import WeeklyReportStore
 
 from .activity_page import ActivityPage
 from .agent_watch import AgentWatchThread
@@ -121,6 +124,7 @@ from . import agent_art as art
 from .clipboard_panel import ClipboardPanel
 from .floating_ball import FloatingBall
 from .hardware_page import HardwarePage
+from .otp_runtime import OtpRuntime
 from .quit_dialog import QuitDialog
 from .scene_executor import SceneExecutor, describe_report
 from .scene_scheduler import SceneScheduler
@@ -132,6 +136,7 @@ from .sprite_panel import SpritePanel
 from .sprite_watch import SpriteWatchThread
 from .weather_page import WeatherPage
 from .hydration_page import HydrationPage
+from .weekly_page import WeeklyPage
 from core.hydration import HydrationTracker
 from .theme import (
     Theme,
@@ -387,6 +392,11 @@ class MainWindow(QWidget):
         self.scenes_store = SceneStore(catalog.user_path.parent / "scenes.json")
         for warning in self.scenes_store.warnings:
             print(warning, file=sys.stderr)
+        self._weekly_store = WeeklyReportStore(catalog.user_path.parent / "weekly_report.json")
+        for warning in self._weekly_store.warnings:
+            print(warning, file=sys.stderr)
+        self._weekly_timer: Optional[QTimer] = None
+        self._weekly_was_enabled = bool(catalog.ui.get("weekly_enabled", True))
         self.scene_executor: Optional[SceneExecutor] = None
         self._scene_scheduler: Optional[SceneScheduler] = None
         self._scene_shutting_down = False
@@ -422,6 +432,16 @@ class MainWindow(QWidget):
         self._clip_store: Optional[ClipboardStore] = None
         self._clip_watcher: Optional[ClipboardWatcher] = None
         self._clip_panel: Optional[ClipboardPanel] = None
+        # 验证码提醒只读系统通知；数字不进入通知正文、历史或磁盘。
+        self.OTP_HOTKEY_ID = 0xB10A
+        self._otp_runtime: Optional[OtpRuntime] = None
+        self._otp_hotkey_filter: Optional[GlobalHotkeyFilter] = None
+        self._otp_clipboard_code = ""
+        self._otp_clipboard_expires_at = 0.0
+        self._otp_pending_codes: tuple = ()
+        self._otp_last_alert_code = None
+        self._otp_last_alert_at = 0.0
+        self._otp_timer: Optional[QTimer] = None
         # 自更新只通过 UpdateManager：签名清单检查、后台下载和校验结果共用一份状态。
         try:
             self._update_manager = UpdateManager(
@@ -496,8 +516,10 @@ class MainWindow(QWidget):
             app.aboutToQuit.connect(self._about_to_quit_clipboard)
             app.aboutToQuit.connect(self._shutdown_update_manager)
             app.aboutToQuit.connect(self._shutdown_scenes)
+            app.aboutToQuit.connect(self._shutdown_otp_alerts)
         self.hardware_page.reportSaved.connect(self._on_report_saved)
         self._setup_scene_runtime()
+        self._setup_weekly_reports()
         self._install_shortcuts()
         self._rebuild_sidebar()
         self._boot_stage(0.50, "载入分类与工具")
@@ -506,6 +528,7 @@ class MainWindow(QWidget):
         self._setup_tray()
         self._register_global_hotkey()
         self._setup_clipboard()
+        self._setup_otp_alerts()
         self._sync_agent_watch()
         self._sync_sprite_watch()
         self._setup_weather_timer()
@@ -590,7 +613,7 @@ class MainWindow(QWidget):
 
         # 使用明细与统计报表合并为一个入口，页内用分段条切换
         self.usage_nav = NavButton("使用记录", "clock", self._show_usage)
-        self.usage_nav.setToolTip("使用明细与统计报表，一页看完")
+        self.usage_nav.setToolTip("使用明细、统计报表与每周回顾，一页看完")
         layout.addWidget(self.usage_nav)
 
         self.scenes_nav = NavButton("场景与定时", "layers", self._show_scenes)
@@ -696,8 +719,8 @@ class MainWindow(QWidget):
         self.usage_segment_host = QWidget()
         segment_row = QHBoxLayout(self.usage_segment_host)
         segment_row.setContentsMargins(0, 14, 0, 0)
-        self.usage_segment_detail = SegmentBar(["使用明细", "统计报表"])
-        self.usage_segment_detail.setFixedWidth(228)
+        self.usage_segment_detail = SegmentBar(["使用明细", "统计报表", "周报"])
+        self.usage_segment_detail.setFixedWidth(342)
         self.usage_segment_detail.changed.connect(self._on_usage_segment)
         segment_row.addWidget(self.usage_segment_detail)
         segment_row.addStretch()
@@ -897,8 +920,8 @@ class MainWindow(QWidget):
         self.hardware_page = HardwarePage()
         self.activity_page = ActivityPage(self.catalog, self._agent_log)
         # 统计报表页顶部放同一条分段控件，选中态与明细页互相同步
-        self.usage_segment_report = SegmentBar(["使用明细", "统计报表"])
-        self.usage_segment_report.setFixedWidth(228)
+        self.usage_segment_report = SegmentBar(["使用明细", "统计报表", "周报"])
+        self.usage_segment_report.setFixedWidth(342)
         self.usage_segment_report.set_current(1)
         self.usage_segment_report.changed.connect(self._on_usage_segment)
         self.activity_page.layout().insertWidget(1, self.usage_segment_report)
@@ -918,6 +941,10 @@ class MainWindow(QWidget):
         self.scenes_page.runRequested.connect(self._run_scene_manually)
         self.scenes_page.stopRequested.connect(self._stop_scene_run)
         self.scenes_page.notice.connect(self._on_scene_notice)
+        self.weekly_page = WeeklyPage(self._weekly_store, self.catalog)
+        self.weekly_page.segment_bar.changed.connect(self._on_usage_segment)
+        self.weekly_page.notice.connect(self._on_weekly_notice)
+        self.weekly_page.dataChanged.connect(self._on_weekly_data_changed)
         self.view_stack = QStackedWidget()
         self.view_stack.addWidget(self.tools_page)
         self.view_stack.addWidget(self.hardware_page)
@@ -925,6 +952,7 @@ class MainWindow(QWidget):
         self.view_stack.addWidget(self.weather_page)
         self.view_stack.addWidget(self.hydration_page)
         self.view_stack.addWidget(self.scenes_page)
+        self.view_stack.addWidget(self.weekly_page)
         return self.view_stack
 
     def _set_empty_state(
@@ -1071,14 +1099,112 @@ class MainWindow(QWidget):
             bar.blockSignals(True)
             bar.set_current(index)
             bar.blockSignals(False)
+        weekly_bar = getattr(self, "weekly_page", None)
+        if weekly_bar is not None:
+            weekly_bar.sync_segment(index)
 
     def _on_usage_segment(self, index: int) -> None:
-        """分段条点击：0 使用明细 / 1 统计报表。"""
+        """分段条点击：0 使用明细 / 1 统计报表 / 2 周报。"""
         self._sync_usage_segment(index)
         if index == 1:
             self._show_activity()
+        elif index == 2:
+            self._show_weekly()
         else:
             self._show_usage()
+
+    # ------------------------------------------------------------------
+    # 周报：日汇总同步、安静提醒与页面切换
+    # ------------------------------------------------------------------
+
+    def _setup_weekly_reports(self) -> None:
+        if self._weekly_timer is None:
+            self._weekly_timer = QTimer(self)
+            self._weekly_timer.setInterval(60_000)
+            self._weekly_timer.timeout.connect(self._tick_weekly_reports)
+            self._weekly_timer.start()
+        # 启动骨架完成后先同步一次；不阻塞首屏。
+        QTimer.singleShot(900, self._tick_weekly_reports)
+        self._refresh_weekly_badge()
+
+    def _weekly_enabled(self) -> bool:
+        # 只是打开设置面板、还没点保存时，预览开关不能改变后台统计或消费提醒。
+        return bool(self.catalog.ui.get("weekly_enabled", True))
+
+    def _tick_weekly_reports(self) -> None:
+        """从三份原始活动记录取数到日汇总；每分钟一次，数据没变不写盘。"""
+        if not self._weekly_enabled() or getattr(self, "_weekly_store", None) is None:
+            self._refresh_weekly_badge()
+            return
+        try:
+            tracker = SpriteTracker(self._sprite_state_path())
+            changed = self._weekly_store.sync(
+                catalog=self.catalog,
+                tracker=tracker,
+                agent_log=self._agent_log,
+                now=time.time(),
+            )
+        except Exception as exc:  # 周报永远不能拖垮工具启动或其他页面
+            print(f"周报同步失败：{exc}", file=sys.stderr)
+            return
+        if self.view_stack.currentWidget() is self.weekly_page:
+            # 正看着周报时，新生成的快照直接算已读并刷新。
+            if self._weekly_store.mark_seen(self.weekly_page.view_key):
+                self.weekly_page.refresh()
+            elif changed:
+                self.weekly_page.refresh()
+        self._refresh_weekly_badge()
+
+    def _refresh_weekly_badge(self) -> None:
+        store = getattr(self, "_weekly_store", None)
+        nav = getattr(self, "usage_nav", None)
+        if store is None or nav is None:
+            return
+        unread = store.unread_count() if self._weekly_enabled() else 0
+        nav.set_badge(unread > 0)
+        nav.setToolTip(
+            "本周回顾已生成 · 点开使用记录查看"
+            if unread > 0
+            else "使用明细、统计报表与每周回顾，一页看完"
+        )
+
+    def _on_weekly_notice(self, message: str, ok: bool) -> None:
+        self.toast.show_message(str(message), bool(ok))
+
+    def _on_weekly_data_changed(self) -> None:
+        self._refresh_weekly_badge()
+
+    def _show_weekly(self) -> None:
+        """周报分页：进入即同步一次，并把当前查看的回顾标为已读。"""
+        self.search_edit.blockSignals(True)
+        self.search_edit.clear()
+        self.search_edit.blockSignals(False)
+        self.search_action.setVisible(False)
+        self._searching = False
+        self._clear_smart_state()
+        self._switch_page(self.weekly_page)
+        self.hardware_nav.set_selected(False)
+        self.scenes_nav.set_selected(False)
+        self.usage_nav.set_selected(True)
+        self._sync_window_title()
+        for button in self.category_buttons.values():
+            button.set_selected(False)
+        self._sync_usage_segment(2)
+        enabled = self._weekly_enabled()
+        if enabled:
+            try:
+                self._weekly_store.sync(
+                    catalog=self.catalog,
+                    tracker=SpriteTracker(self._sprite_state_path()),
+                    agent_log=self._agent_log,
+                    now=time.time(),
+                )
+            except Exception as exc:
+                print(f"周报同步失败：{exc}", file=sys.stderr)
+        self.weekly_page.refresh()
+        if enabled:
+            self._weekly_store.mark_seen(self.weekly_page.view_key)
+        self._refresh_weekly_badge()
 
     def _show_weather(self) -> None:
         """天气页：进入时按记住的城市取数（没有则提示输入）。"""
@@ -1517,6 +1643,8 @@ class MainWindow(QWidget):
     def _switch_page(self, page: QWidget) -> None:
         if self.view_stack.currentWidget() is page:
             return
+        if self.view_stack.currentWidget() is self.weekly_page:
+            self.weekly_page.commit_pending_message()
         # 小电脑屏幕跟随页面：进入喝水页切像素水屏，离开自动切回
         self._sync_ball_water_view(page)
         self.view_stack.setCurrentWidget(page)
@@ -2623,6 +2751,9 @@ class MainWindow(QWidget):
             "clip_image_max_kb": clamp_image_max_kb(
                 values.get("clip_image_max_kb", DEFAULT_IMAGE_MAX_KB)
             ),
+            "otp_enabled": bool(values.get("otp_enabled", True)),
+            "otp_hotkey": str(values.get("otp_hotkey") or "ctrl+alt+c").strip() or "ctrl+alt+c",
+            "weekly_enabled": bool(values.get("weekly_enabled", True)),
         }
         # 先把全局主题状态对齐，再刷样式表：否则设置里选深色要等下次启动才生效
         Theme.set_pair(
@@ -2658,6 +2789,15 @@ class MainWindow(QWidget):
         self._sync_ball()  # 悬浮球开关立即生效
         self._setup_weather_timer()  # 刷新间隔改了要按新节拍重排
         self._apply_clip_settings(values)
+        self._apply_otp_settings(values)
+        weekly_now = bool(payload["weekly_enabled"])
+        if persist:
+            # 预览和取消不改运行态；只有真正存盘的开关变化才重启捕获窗口。
+            if weekly_now and not self._weekly_was_enabled:
+                # 关闭期间没记日汇总；重新打开从今天起算，不把空白周伪装成没有活动。
+                self._weekly_store.restart_tracking(tracker=SpriteTracker(self._sprite_state_path()))
+            self._weekly_was_enabled = weekly_now
+        self._refresh_weekly_badge()
         if notify:
             self.toast.show_message("设置已保存", True)
 
@@ -2922,7 +3062,7 @@ class MainWindow(QWidget):
         answer = QMessageBox.question(
             self,
             "清空活动记录",
-            "将删除全部启动次数、使用时长、Agent 活动统计与最近动态，确定继续吗？",
+            "将删除全部启动次数、使用时长、Agent 活动统计、周报日汇总、已经生成的每周回顾与留言，确定继续吗？\n\n剪贴板历史不在这里清理。",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )
@@ -2930,6 +3070,10 @@ class MainWindow(QWidget):
             return
         self.catalog.state.clear_activity()
         self._agent_log.clear()
+        self._weekly_store.clear_activity(tracker=SpriteTracker(self._sprite_state_path()))
+        self.weekly_page.view_key = None
+        self.weekly_page.refresh()
+        self._refresh_weekly_badge()
         self.activity_page.refresh()
         if self._smart_view == "usage":
             self._render_usage()
@@ -4551,29 +4695,7 @@ class MainWindow(QWidget):
     def _clip_hotkey_parts(self):
         """把设置里的快捷键字符串解析成 (mods, vk)。默认 Alt+`（反引号）。"""
         spec = str(self._ui_setting("clip_hotkey", "alt+`") or "").strip()
-        mods = 0
-        vk = 0xC0  # VK_OEM_3，反引号 / 波浪号键
-        tokens = [t.strip().lower() for t in spec.split("+")]
-        # Windows 虚拟键码映射（只覆盖常用可配置键）
-        vk_map = {
-            "`": 0xC0, "~": 0xC0, "space": 0x20, "v": 0x56, "b": 0x42,
-            "f1": 0x70, "f2": 0x71, "f3": 0x72, "f4": 0x73,
-        }
-        for tok in tokens:
-            if tok in ("ctrl", "control"):
-                mods |= 0x0002
-            elif tok == "alt":
-                mods |= 0x0001
-            elif tok in ("shift",):
-                mods |= 0x0004
-            elif tok in ("win", "meta", "cmd"):
-                mods |= 0x0008
-            else:
-                vk = vk_map.get(tok, vk)
-        if mods == 0:
-            # 没有修饰键的纯单键会误触，强制补 Alt
-            mods = 0x0001
-        return mods, vk
+        return parse_hotkey(spec)
 
     def _register_clip_hotkey(self) -> None:
         """注册粘贴面板的全局唤出热键；被占用时静默降级为不可用。"""
@@ -4643,6 +4765,212 @@ class MainWindow(QWidget):
         if self._clip_panel is not None:
             self._clip_panel.refresh_theme()
 
+    # ------------------------------------------------------------------
+    # 验证码到达提醒：只读系统通知；快捷键只读手机连接并临时复制
+    # ------------------------------------------------------------------
+
+    def _setup_otp_alerts(self) -> None:
+        self._otp_runtime = OtpRuntime(parent=self)
+        self._otp_runtime.newCodes.connect(self._on_otp_codes)
+        self._otp_runtime.hotkeyReady.connect(self._on_otp_hotkey_ready)
+        self._otp_timer = QTimer(self)
+        self._otp_timer.setInterval(1000)
+        self._otp_timer.timeout.connect(self._tick_otp_privacy)
+        self._otp_timer.start()
+        if self._tray is not None:
+            self._tray.messageClicked.connect(self._on_tray_message_clicked)
+        if bool(self._ui_setting("otp_enabled", True)):
+            self._otp_runtime.start()
+            self._register_otp_hotkey()
+
+    def _register_otp_hotkey(self) -> None:
+        if sys.platform != "win32" or self._otp_runtime is None:
+            return
+        self._unregister_otp_hotkey()
+        try:
+            import ctypes
+
+            spec = str(self._ui_setting("otp_hotkey", "ctrl+alt+c") or "ctrl+alt+c")
+            mods, vk = parse_hotkey(spec, default_vk=0x43)
+            if ctypes.windll.user32.RegisterHotKey(None, self.OTP_HOTKEY_ID, mods, vk):
+                self._otp_hotkey_filter = GlobalHotkeyFilter(
+                    self.OTP_HOTKEY_ID, self._on_otp_hotkey
+                )
+                app = QApplication.instance()
+                if app is not None:
+                    app.installNativeEventFilter(self._otp_hotkey_filter)
+        except Exception:
+            self._otp_hotkey_filter = None
+
+    def _unregister_otp_hotkey(self) -> None:
+        if self._otp_hotkey_filter is not None:
+            try:
+                app = QApplication.instance()
+                if app is not None:
+                    app.removeNativeEventFilter(self._otp_hotkey_filter)
+            except Exception:
+                pass
+            self._otp_hotkey_filter = None
+        if sys.platform == "win32":
+            try:
+                import ctypes
+
+                ctypes.windll.user32.UnregisterHotKey(None, self.OTP_HOTKEY_ID)
+            except Exception:
+                pass
+
+    def _apply_otp_settings(self, values: dict) -> None:
+        if self._otp_runtime is None:
+            return
+        if "otp_enabled" in values:
+            enabled = bool(values["otp_enabled"])
+            if enabled:
+                self._otp_runtime.start()
+                self._register_otp_hotkey()
+            else:
+                self._unregister_otp_hotkey()
+                self._otp_runtime.stop()
+                self._otp_pending_codes = ()
+                self._otp_last_alert_code = None
+                self._clear_tracked_otp(clear_clipboard=True)
+        elif "otp_hotkey" in values and bool(self._ui_setting("otp_enabled", True)):
+            self._register_otp_hotkey()
+
+    def _clear_tracked_otp(self, *, clear_clipboard: bool = True) -> None:
+        code = self._otp_clipboard_code
+        self._otp_clipboard_code = ""
+        self._otp_clipboard_expires_at = 0.0
+        if not clear_clipboard or not code:
+            return
+        try:
+            clipboard = QApplication.clipboard()
+            if clipboard is not None and clipboard.text() == code:
+                clipboard.clear()
+        except Exception:
+            pass
+
+    def _tick_otp_privacy(self) -> None:
+        now = time.time()
+        if self._otp_clipboard_code and now >= self._otp_clipboard_expires_at:
+            self._clear_tracked_otp(clear_clipboard=True)
+        if is_windows_session_locked():
+            if self._clip_panel is not None and self._clip_panel.isVisible():
+                self._clip_panel.hide_panel()
+            return
+        pending = self._otp_pending_codes
+        self._otp_pending_codes = ()
+        if pending and bool(self._ui_setting("otp_enabled", True)):
+            active = tuple(c for c in pending if c.expires_at > now)
+            if active:
+                self._present_otp_alert(active)
+
+    def _on_otp_codes(self, codes) -> None:
+        items = tuple(codes or ())
+        if not items or not bool(self._ui_setting("otp_enabled", True)):
+            return
+        if is_windows_session_locked():
+            self._otp_pending_codes = items
+            return
+        self._present_otp_alert(items)
+
+    def _present_otp_alert(self, codes: tuple) -> None:
+        now = time.time()
+        active = tuple(c for c in codes if c.expires_at > now)
+        if not active:
+            return
+        latest = active[0]
+        self._otp_last_alert_code = latest
+        self._otp_last_alert_at = time.monotonic()
+        hotkey = human_hotkey(str(self._ui_setting("otp_hotkey", "ctrl+alt+c") or "ctrl+alt+c"))
+        if self._tray is not None and QSystemTrayIcon.supportsMessages():
+            extra = f"（另有 {len(active) - 1} 个新验证码）" if len(active) > 1 else ""
+            # 通知只写来源与动作，数字留在内存里等点击/快捷键复制。
+            self._tray.showMessage(
+                f"新验证码 · {latest.service}",
+                f"点此复制验证码，或按 {hotkey}{extra}",
+                QSystemTrayIcon.Information,
+                9000,
+            )
+        else:
+            self.toast.show_message(f"新验证码 · {latest.service}，按 {hotkey} 复制", True)
+
+    def _on_tray_message_clicked(self) -> None:
+        code = self._otp_last_alert_code
+        if code is None or time.monotonic() - self._otp_last_alert_at > 15.0:
+            return
+        if not bool(self._ui_setting("otp_enabled", True)) or is_windows_session_locked():
+            return
+        if code.expires_at <= time.time():
+            self._otp_last_alert_code = None
+            self._notify_otp_feedback("验证码已过期", "可以稍后重试或重新获取验证码")
+            return
+        self._copy_otp_code(code)
+
+    def _on_otp_hotkey(self) -> None:
+        if self._otp_runtime is None or not bool(self._ui_setting("otp_enabled", True)):
+            return
+        if is_windows_session_locked():
+            return
+        self._otp_runtime.request_hotkey_read()
+
+    def _on_otp_hotkey_ready(self, snapshot) -> None:
+        if not bool(self._ui_setting("otp_enabled", True)) or is_windows_session_locked():
+            return
+        now = time.time()
+        codes = tuple(
+            c for c in (getattr(snapshot, "codes", ()) or ())
+            if c.expires_at > now and c.sent_at <= now + 120
+        )
+        if not codes and self._otp_runtime is not None:
+            codes = tuple(c for c in self._otp_runtime.peek_active() if c.expires_at > now)
+        if not codes:
+            self._notify_otp_feedback("暂无有效验证码", "请确认手机连接已打开并收到短信")
+            return
+        latest = max(codes, key=lambda c: (c.sent_at, c.expires_at))
+        self._copy_otp_code(latest)
+
+    def _notify_otp_feedback(self, title: str, message: str) -> None:
+        if self._tray is not None and QSystemTrayIcon.supportsMessages():
+            self._tray.showMessage(title, message, QSystemTrayIcon.Information, 2400)
+        else:
+            self.toast.show_message(f"{title}：{message}", True)
+
+    def _copy_otp_code(self, code) -> None:
+        if self._clip_store is None:
+            self._notify_otp_feedback("暂时无法复制", "粘贴管理器尚未就绪")
+            return
+        try:
+            ok = self._clip_store.copy_sensitive(code.code)
+        except Exception:
+            ok = False
+        if not ok:
+            self._notify_otp_feedback("暂时无法复制", "剪贴板当前不可用")
+            return
+        self._otp_clipboard_code = code.code
+        self._otp_clipboard_expires_at = code.expires_at
+        seconds = max(1, int(code.expires_at - time.time()))
+        self._notify_otp_feedback(
+            f"验证码已复制 · {code.service}",
+            f"约 {seconds} 秒内有效；到期自动清除，不进粘贴历史",
+        )
+
+    def _shutdown_otp_alerts(self) -> None:
+        self._unregister_otp_hotkey()
+        if self._otp_timer is not None:
+            try:
+                self._otp_timer.stop()
+            except Exception:
+                pass
+        if self._otp_runtime is not None:
+            try:
+                self._otp_runtime.stop()
+            except Exception:
+                pass
+        self._otp_last_alert_code = None
+        self._otp_pending_codes = ()
+        self._otp_clipboard_code = ""
+        self._otp_clipboard_expires_at = 0.0
+
     def _log_exit(self, source: str) -> None:
         """记录退出请求来源，便于区分「误触/主动退出」和「真崩溃」。"""
         try:
@@ -4692,6 +5020,8 @@ class MainWindow(QWidget):
             self._quit_app()
 
     def _quit_app(self) -> None:
+        if getattr(self, "weekly_page", None) is not None:
+            self.weekly_page.commit_pending_message()
         self._save_window_geometry()
         self._shutdown_scenes()
         # 退出时自动安装：只在用户正常退出、且已有下载验签通过的新版时触发。
@@ -4716,6 +5046,7 @@ class MainWindow(QWidget):
             self.hardware_page.shutdown()
         except Exception:
             pass
+        self._shutdown_otp_alerts()
         self._unregister_clip_hotkey()
         if self._clip_watcher is not None:
             self._clip_watcher.unbind()
@@ -4727,6 +5058,8 @@ class MainWindow(QWidget):
         QApplication.instance().quit()
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        if getattr(self, "weekly_page", None) is not None:
+            self.weekly_page.commit_pending_message()
         self._save_window_geometry()
         if self._force_quit:
             # 自检/强制退出不经过 _quit_app，线程得在这里收掉：否则窗口析构后
@@ -4738,6 +5071,7 @@ class MainWindow(QWidget):
                 self.hardware_page.shutdown()
             except Exception:
                 pass
+            self._shutdown_otp_alerts()
             event.accept()
             return
         # 设置里关掉「关闭时最小化到托盘」→ 关闭即退出
@@ -4989,6 +5323,9 @@ class MainWindow(QWidget):
             return
         if self.view_stack.currentWidget() is self.scenes_page:
             self.scenes_page.refresh_theme()
+            return
+        if self.view_stack.currentWidget() is self.weekly_page:
+            self.weekly_page.refresh()
             return
         if self._searching:
             previous = self._search_index

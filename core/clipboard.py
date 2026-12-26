@@ -627,6 +627,22 @@ class ClipboardStore(QObject):
 
     # ---------- 写回 ----------
 
+    def copy_sensitive(self, text: str) -> bool:
+        """临时写回验证码等敏感文本：不记历史、不落盘，也不改动待保存内容。
+
+        提前把指纹记为“刚由本程序写回”，让 ClipboardWatcher / poll_current
+        即使同步收到系统回调也不会把它当作用户新复制的内容。
+        """
+        text = (text or "").strip()
+        if not text:
+            return False
+        app = QApplication.instance()
+        if app is None:
+            return False
+        self._last_sig = self._signature(text)
+        app.clipboard().setText(text)
+        return True
+
     def restore(self, index: int) -> bool:
         """把第 index 条写回系统剪贴板（文本保持原格式，图片按 PNG 放回）。"""
         if index < 0 or index >= len(self.items):

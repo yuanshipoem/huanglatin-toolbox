@@ -1,3 +1,13 @@
 PySide6-Essentials>=6.6,<7
 psutil>=5.9,<8
 zstandard>=0.22
+uiautomation>=2.0.29,<2.1
+comtypes>=1.5.1,<2
+winrt-runtime==4.2.1
+winrt-Windows.ApplicationModel==4!10.0.28000.3231
+winrt-Windows.Data.Xml.Dom==4!10.0.28000.3231
+winrt-Windows.Foundation==4!10.0.28000.3231
+winrt-Windows.Foundation.Collections==4!10.0.28000.3231
+winrt-Windows.Storage.Streams==4!10.0.28000.3231
+winrt-Windows.UI.Notifications==4!10.0.28000.3231
+winrt-Windows.UI.Notifications.Management==4!10.0.28000.3231

@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller onefile 打包配置。
+r"""PyInstaller onefile 打包配置。
 
 用法（从仓库根目录）：python tools/build_release.py
 或直接：pyinstaller packaging/huanglatin_toolbox.spec --noconfirm --clean
@@ -30,6 +30,13 @@ datas = [
     (str(PROJECT_ROOT / "data" / "tools.json"), "data"),
     (str(PROJECT_ROOT / "assets"), "assets"),
 ]
+# uiautomation 通过 __file__/bin 直接装载随包 DLL；PyInstaller 的 ctypes
+# 静态扫描不会自动收集它们，需按原包相对位置带进 onefile 包。
+import uiautomation  # noqa: E402
+
+datas.append(
+    (str(Path(uiautomation.__file__).resolve().parent / "bin"), "uiautomation/bin")
+)
 # 可选：`--bundle-dir <dir>` 交给 build_release.py 时，把整理好的绿色工具
 # 目录整体带进包（默认不带；敏感文件与用户数据绝不在这里）。
 bundle_dir = os.environ.get("HUANGLATIN_BUNDLE_DIR", "").strip()
@@ -39,7 +46,13 @@ if bundle_dir:
         raise SystemExit(f"HUANGLATIN_BUNDLE_DIR 不是目录：{bundle_path}")
     datas.append((str(bundle_path), "bundle"))
 
-hiddenimports = collect_submodules("core") + collect_submodules("ui")
+hiddenimports = (
+    collect_submodules("core")
+    + collect_submodules("ui")
+    # 手机连接的可选读取按需延迟导入，显式带上供 onefile 包使用。
+    + collect_submodules("uiautomation")
+    + ["comtypes", "comtypes.automation", "comtypes.client"]
+)
 
 a = Analysis(
     [str(PROJECT_ROOT / "main.py")],

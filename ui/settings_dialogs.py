@@ -959,8 +959,33 @@ class AppSettingsDialog(_DialogBase):
         body.addWidget(
             self._row(
                 "唤出快捷键",
-                "支持 ctrl / alt / shift / win 组合；键可用 ` v b space f1~f4",
+                "支持 ctrl / alt / shift / win 组合与字母、数字、space、F1~F12",
                 self.clip_hotkey_edit,
+            )
+        )
+        self.otp_switch = ToggleSwitch(bool(ui.get("otp_enabled", True)))
+        self.otp_switch.toggled.connect(
+            lambda checked: self._emit_live({"otp_enabled": bool(checked)})
+        )
+        body.addWidget(
+            self._row(
+                "验证码到达提醒",
+                "只读系统「手机连接」通知；提醒不含数字，点击通知或按快捷键可复制最新有效验证码，不写入粘贴历史",
+                self.otp_switch,
+            )
+        )
+        self.otp_hotkey_edit = QLineEdit(str(ui.get("otp_hotkey", "ctrl+alt+c")))
+        self.otp_hotkey_edit.setObjectName("field")
+        self.otp_hotkey_edit.setPlaceholderText("ctrl+alt+c")
+        self.otp_hotkey_edit.setMaximumWidth(140)
+        self.otp_hotkey_edit.textChanged.connect(
+            lambda _v: self._emit_live({"otp_hotkey": self.otp_hotkey_edit.text().strip() or "ctrl+alt+c"})
+        )
+        body.addWidget(
+            self._row(
+                "复制验证码快捷键",
+                "按下时从手机连接读取最新未过期验证码，只放进剪贴板；到期自动清掉，不进历史",
+                self.otp_hotkey_edit,
             )
         )
         layout.addWidget(card)
@@ -1168,6 +1193,17 @@ class AppSettingsDialog(_DialogBase):
         layout.addWidget(card)
 
         card, body = self._section_card("活动记录")
+        self.weekly_switch = ToggleSwitch(bool(ui.get("weekly_enabled", True)))
+        self.weekly_switch.toggled.connect(
+            lambda checked: self._emit_live({"weekly_enabled": bool(checked)})
+        )
+        body.addWidget(
+            self._row(
+                "每周生成回顾",
+                "自然周结束后，用本机记录整理一页周报，只在「使用记录」留一个小圆点；不弹窗、不上传、不造历史",
+                self.weekly_switch,
+            )
+        )
         self.stats_label = QLabel(
             f"已记录 {int(stats.get('launches', 0))} 次启动 · "
             f"{int(stats.get('tools_used', 0))} 个工具 · "
@@ -1222,7 +1258,7 @@ class AppSettingsDialog(_DialogBase):
         )
         body.addWidget(self.backup_status_label)
         backup_note = QLabel(
-            "备份是一个 .hlbackup 文件（清单、主题、使用记录、喝水、天气、Agent 活动），"
+            "备份是一个 .hlbackup 文件（清单、主题、使用记录、周报与本周留言、喝水、天气、Agent 活动），"
             "不含程序本体；导入前会自动保存当前数据，导入后工具箱会自动重新打开。"
         )
         backup_note.setWordWrap(True)
@@ -1670,6 +1706,9 @@ class AppSettingsDialog(_DialogBase):
             "clip_clear_on_exit": bool(ui.get("clip_clear_on_exit", False)),
             "clip_images": bool(ui.get("clip_images", False)),
             "clip_image_max_kb": int(choice_kb),
+            "otp_enabled": bool(ui.get("otp_enabled", True)),
+            "otp_hotkey": str(ui.get("otp_hotkey", "ctrl+alt+c")).strip() or "ctrl+alt+c",
+            "weekly_enabled": bool(ui.get("weekly_enabled", True)),
         }
 
     def result(self) -> dict:
@@ -1752,6 +1791,8 @@ class AppSettingsDialog(_DialogBase):
                     "clip_clear_on_exit": self.clip_clear_switch.isChecked(),
                     "clip_images": self.clip_images_switch.isChecked(),
                     "clip_image_max_kb": int(IMAGE_MAX_CHOICES_KB[self.clip_image_segment.current()]),
+                    "otp_enabled": self.otp_switch.isChecked(),
+                    "otp_hotkey": self.otp_hotkey_edit.text().strip() or "ctrl+alt+c",
                 }
             )
         if 3 in self._built_pages:
@@ -1760,6 +1801,7 @@ class AppSettingsDialog(_DialogBase):
                     "name": self.name_edit.text().strip() or "黄拉丁工具箱",
                     "subtitle": self.subtitle_edit.text().strip() or "TOOLS & RESEARCH",
                     "weather_interval": (15, 30, 60)[self.weather_interval_segment.current()],
+                    "weekly_enabled": self.weekly_switch.isChecked(),
                 }
             )
         return values

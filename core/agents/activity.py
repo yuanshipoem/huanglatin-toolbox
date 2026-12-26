@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -92,12 +93,53 @@ class AgentActivityLog:
             self.segments = [s for s in segments if isinstance(s, dict) and s.get("start")]
         if isinstance(events, list):
             self.events = [e for e in events if isinstance(e, dict) and e.get("ts")]
+        # 重启后不能把仍在运行的会话和已经完成的 done_at 当成新事件重复记账。
+        # 这些字段是旧版本文件的向后兼容增量；旧文件没有时仍能正常加载。
+        loaded_seen = payload.get("last_seen")
+        if isinstance(loaded_seen, dict):
+            for sid, stamp in loaded_seen.items():
+                try:
+                    value = float(stamp)
+                except (TypeError, ValueError):
+                    continue
+                if sid and not isinstance(stamp, bool) and math.isfinite(value) and value > 0:
+                    self._seen[str(sid)] = value
+        loaded_done = payload.get("last_done")
+        if isinstance(loaded_done, dict):
+            for sid, stamp in loaded_done.items():
+                try:
+                    value = float(stamp)
+                except (TypeError, ValueError):
+                    continue
+                if sid and not isinstance(stamp, bool) and math.isfinite(value) and value > 0:
+                    self._last_done[str(sid)] = value
+        # 新版事件附带 sid；缺少状态字段时可从事件恢复。
+        for event in self.events:
+            sid = event.get("sid")
+            if not sid:
+                continue
+            try:
+                stamp = float(event.get("ts", 0))
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(stamp) or stamp <= 0:
+                continue
+            if event.get("type") == "done":
+                self._last_done[str(sid)] = max(self._last_done.get(str(sid), 0.0), stamp)
+            elif event.get("type") == "session":
+                self._seen[str(sid)] = max(self._seen.get(str(sid), 0.0), stamp)
 
     def save(self) -> None:
         try:
             atomic_write_json(
                 self.path,
-                {"version": 1, "segments": self.segments, "events": self.events},
+                {
+                    "version": 1,
+                    "segments": self.segments,
+                    "events": self.events,
+                    "last_seen": self._seen,
+                    "last_done": self._last_done,
+                },
             )
             self._last_save = time.time()
         except OSError:
@@ -141,7 +183,7 @@ class AgentActivityLog:
             # 离开超过 5 分钟再回来，算新一轮会话
             last_seen = self._seen.get(sid, 0.0)
             if not last_seen or now - last_seen > REAPPEAR_AFTER:
-                self._add_event(now, "session", title, provider, project)
+                self._add_event(now, "session", title, provider, project, sid=sid)
                 changed = True
             self._seen[sid] = now
 
@@ -149,7 +191,7 @@ class AgentActivityLog:
             done_at = float(getattr(session, "done_at", 0) or 0)
             if done_at > self._last_done.get(sid, 0.0):
                 self._last_done[sid] = done_at
-                self._add_event(done_at, "done", title, provider, project)
+                self._add_event(done_at, "done", title, provider, project, sid=sid)
                 changed = True
 
             busy = bool(getattr(session, "is_busy", False))
@@ -179,15 +221,18 @@ class AgentActivityLog:
         if changed or now - self._last_save >= FLUSH_INTERVAL:
             self.save()
 
-    def _add_event(self, ts: float, kind: str, title: str, provider: str, project: str) -> None:
-        self.events.append(
-            {
-                "ts": float(ts),
-                "type": kind,
-                "title": title or project or "未命名会话",
-                "provider": provider,
-            }
-        )
+    def _add_event(
+        self, ts: float, kind: str, title: str, provider: str, project: str, sid: str = ""
+    ) -> None:
+        event: Dict[str, Any] = {
+            "ts": float(ts),
+            "type": kind,
+            "title": title or project or "未命名会话",
+            "provider": provider,
+        }
+        if sid:
+            event["sid"] = sid
+        self.events.append(event)
         del self.events[:-MAX_EVENTS]
 
     def _close_segment(self, sid: str, now: float) -> bool:
