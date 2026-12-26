@@ -131,9 +131,7 @@ def main() -> None:
     if health_token:
         # 自检实例只写回执：不启动更新恢复、检查、下载或退出安装。
         os.environ["HUANGLATIN_HEALTH_CHECK"] = "1"
-        silent, autostart, cli_delay = True, False, 0.0
-    else:
-        silent, autostart, cli_delay = _parse_start_args(sys.argv)
+    silent, autostart, cli_delay = _parse_start_args(sys.argv)
     QGuiApplication.setHighDpiScaleFactorRoundingPolicy(
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
     )
@@ -149,6 +147,17 @@ def main() -> None:
         QFont.StyleStrategy.NoSubpixelAntialias | QFont.StyleStrategy.PreferAntialias
     )
     app.setFont(base_font)
+
+    if health_token:
+        # 升级自检只验证「新程序能解包并拉起 Qt 事件循环」；不加载主窗口的
+        # 托盘、热键、天气、场景、Agent 监视线程和用户数据。旧版本把自检
+        # 送进完整主窗口，窗关闭后仍在析构期触发 Qt6Core 0xC0000409，使
+        # worker 把已安装的新版误判为损坏并回滚。轻量自检退出清晰、可重复，
+        # 且主窗口依赖在模块导入时已经全部验证可用。
+        if not complete_health_check(health_token):
+            raise SystemExit(1)
+        QTimer.singleShot(0, app.quit)
+        raise SystemExit(app.exec())
 
     # 单实例：第二次启动只把已有窗口叫到前台，避免两个进程同时写数据文件
     # HUANGLATIN_INSTANCE_KEY 只给并行测试/打包冒烟用，正式用户保持默认 key。
@@ -200,11 +209,6 @@ def main() -> None:
             return
         # 首帧显示什么由主窗口按「启动时显示」决定，不再无条件 show()
         window.boot(silent=silent, autostart=autostart)
-        if health_token:
-            # 只写自检回执后立即退出；真正的版本可用性由脱离的 worker 判定。
-            if complete_health_check(health_token):
-                window._force_quit = True
-                QTimer.singleShot(0, app.quit)
         # 清单回退 / 文件损坏这类问题不能只写日志——用户得知道发生了什么
         if catalog.warnings:
             print("\n".join(catalog.warnings), file=sys.stderr)

@@ -417,7 +417,7 @@ def parse_health_token(argv: Optional[list[str]] = None) -> str:
 
 
 def complete_health_check(token: str, *, root: Optional[Path] = None) -> bool:
-    """新版本主窗口完成初始化后调用：写自检回执，worker 据此保留新版本。"""
+    """新版本启动到 Qt 事件循环后调用：写自检回执，worker 据此保留新版本。"""
     if not token:
         return False
     try:
