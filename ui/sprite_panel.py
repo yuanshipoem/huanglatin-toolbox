@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
 from core.sprite_rules import ACCESSORIES, INTERACTION_LABELS
 
 from . import sprite_art
+from .medal_gallery import MedalGallery
 from .theme import CONTROL, RADIUS, TYPE, Theme, app_font, style_control
 
 _INTERACTION_GLYPHS = {
@@ -1101,25 +1102,10 @@ class SpritePanel(QDialog):
         return page
 
     def _build_achievements_tab(self) -> QWidget:
-        c = self._colors
-        page = QWidget()
-        page_layout = QVBoxLayout(page)
-        page_layout.setContentsMargins(12, 12, 12, 12)
-        page_layout.setSpacing(8)
-        card = PixelFrame(c, "card", shadow=True)
-        card_layout = QVBoxLayout(card)
-        card_layout.setContentsMargins(15, 12, 19, 16)
-        card_layout.setSpacing(8)
-        card_layout.addWidget(self._section_title("◆ 成就徽章"))
-        self.achievement_summary = QLabel()
-        self.achievement_summary.setObjectName("achievementSummary")
-        card_layout.addWidget(self.achievement_summary)
-        self.achievement_list = QListWidget()
-        self.achievement_list.setWordWrap(True)
-        self.achievement_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        card_layout.addWidget(self.achievement_list, 1)
-        page_layout.addWidget(card, 1)
-        return page
+        self.medal_gallery = MedalGallery(self._colors, sprite_name=self._name)
+        self.achievement_summary = self.medal_gallery.summary_label
+        self.medal_gallery.exportRequested.connect(self._export_medal_collection)
+        return self._scroll_page(self.medal_gallery)
 
     # ---------------------------------------------------------------- 行为
     def _apply_name(self) -> None:
@@ -1376,20 +1362,7 @@ class SpritePanel(QDialog):
         self.memory_summary.setText(f"成长纪念册 · 最近 {len(memories)} 条（最多保留 50 条）")
 
         achievements = snap.get("achievements") or []
-        unlocked = [item for item in achievements if item.get("unlocked")]
-        self.achievement_list.clear()
-        for item in achievements:
-            is_unlocked = bool(item.get("unlocked"))
-            mark = "★" if is_unlocked else "☆"
-            when = str(item.get("at") or "").replace("T", " ")[:10]
-            suffix = f"（{when}）" if when else ""
-            achievement_item = QListWidgetItem(
-                f"{mark} {item.get('title', '')} — {item.get('desc', '')}{suffix}"
-            )
-            color = QColor(self._colors["orange"] if is_unlocked else self._colors["muted"])
-            achievement_item.setForeground(color)
-            self.achievement_list.addItem(achievement_item)
-        self.achievement_summary.setText(f"已解锁 {len(unlocked)}/{len(achievements)} 个成就")
+        self.medal_gallery.set_snapshot(achievements, self._name)
         self._render_focus(snap.get("focus") or {})
         self._render_diary(snap.get("diary") or {})
 
@@ -1642,6 +1615,10 @@ class SpritePanel(QDialog):
     def _export_growth(self) -> None:
         if callable(self._on_export_card):
             self._on_export_card("growth", None)
+
+    def _export_medal_collection(self) -> None:
+        if callable(self._on_export_card):
+            self._on_export_card("medals", None)
 
     def _export_selected_diary(self) -> None:
         if self._diary_entry and callable(self._on_export_card):

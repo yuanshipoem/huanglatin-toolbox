@@ -132,6 +132,7 @@ from .scenes_page import ScenesPage
 from .session_focus import focus_session
 from .sound import SoundKit
 from .sprite_card import growth_card_image, postcard_image, save_image
+from .medal_collection import medal_collection_image
 from .sprite_panel import SpritePanel
 from .sprite_watch import SpriteWatchThread
 from .weather_page import WeatherPage
@@ -1323,7 +1324,7 @@ class MainWindow(QWidget):
                 ball_visible = False
             if ball_visible and self._ball_mini_mode() == "sprite" and not self._sprite_quiet():
                 try:
-                    if self._ball.set_sprite_speech(text, 5.0) is not None:
+                    if self._ball.set_sprite_speech(text, 5.0) is True:
                         shown = True
                 except Exception:
                     pass
@@ -2230,6 +2231,12 @@ class MainWindow(QWidget):
         if kind == "growth":
             suggested = f"{self._sprite_name()}-成长卡.png"
             image = growth_card_image(self._sprite_snapshot_with_name(), self._sprite_name())
+        elif kind == "medals":
+            suggested = f"{self._sprite_name()}-徽章收藏画片.png"
+            image = medal_collection_image(
+                self._sprite_snapshot_with_name().get("achievements") or [],
+                self._sprite_name(),
+            )
         elif kind == "postcard" and isinstance(payload, dict):
             title = str(payload.get("title") or "小精灵明信片")
             suggested = f"{title}-明信片.png"

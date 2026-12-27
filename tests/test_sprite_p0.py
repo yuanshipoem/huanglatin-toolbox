@@ -99,6 +99,8 @@ def test_sprite_panel_focus_diary_and_export_callbacks(qapp, tmp_path: Path) -> 
     assert "黄鼹鼠" not in panel.letter_body.text()
     panel.diary_export_button.click()
     assert exports[-1][0] == "postcard"
+    panel.medal_gallery.export_button.click()
+    assert exports[-1] == ("medals", None)
 
     started = tracker.start_focus(25, now=base)
     panel.update_snapshot(started["snapshot"], "阿团")
@@ -124,3 +126,37 @@ def test_growth_card_and_postcard_render_to_png(qapp, tmp_path: Path) -> None:
     target = tmp_path / "card.png"
     assert save_image(postcard, target) is True
     assert target.exists() and target.stat().st_size > 0
+
+
+def test_enlarged_sprite_fills_every_pixel_cell_even_with_antialiasing(qapp) -> None:
+    """立绘放大后不能把 20×20 网格画成中间漏缝的碎像素。"""
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QImage, QPainter
+
+    from ui import sprite_art
+
+    unit = 5
+    image = QImage(unit * 20, unit * 20, QImage.Format_ARGB32_Premultiplied)
+    image.fill(Qt.transparent)
+    painter = QPainter(image)
+    # 成长卡和圆角画布会开启平滑；像素本体仍必须笔直、填满自己的色块。
+    painter.setRenderHint(QPainter.Antialiasing, True)
+    canvas = sprite_art._build_canvas(3, False, sway=0, wave=0)
+    sprite_art._render_canvas(painter, 0.0, 0.0, float(unit), canvas)
+    assert painter.testRenderHint(QPainter.Antialiasing) is True
+    painter.end()
+
+    filled = 0
+    for cy, row in enumerate(canvas.cells):
+        for cx, char in enumerate(row):
+            pixels = {
+                image.pixelColor(x, y).alpha()
+                for y in range(cy * unit, (cy + 1) * unit)
+                for x in range(cx * unit, (cx + 1) * unit)
+            }
+            if char == ".":
+                assert pixels == {0}, (cx, cy)
+            else:
+                assert pixels == {255}, (cx, cy)
+                filled += 1
+    assert filled > 120

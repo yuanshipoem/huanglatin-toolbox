@@ -49,6 +49,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QApplication, QMenu, QWidget
 
 from core.agents.models import AgentSession, AgentState, Provider
+from core.sprite_medals import MEDAL_BY_ID
 from core.sprite_rules import INTERACTION_LABELS
 
 from . import agent_art as art
@@ -61,6 +62,8 @@ from .sprite_anim import EVENT_ACTIONS, SpriteAnimator
 BALL_SIZE = 84  # 圆片直径（逻辑像素）
 SHADOW = 18  # 圆片画布留给投影的余量
 _HOT = "#E8605A"  # 高负载警示色，与卡片「路径失效」同一支红
+_BADGE_SPEECH_SECONDS = 5.5
+_BADGE_SPEECH_GAP_MS = 180
 
 STATE_COLOR = {
     AgentState.WORKING: art.AMBER,
@@ -512,6 +515,196 @@ class _AgentCard(QWidget):
         )
 
 
+class _SpriteSpeechBubble(QWidget):
+    """小精灵的台词气泡：单独浮在桌宠身旁，不遮住屏幕里正在表演的小精灵。"""
+
+    _TEXT_WIDTH = 292.0
+    _MARGIN = 5
+    _TAIL = 10
+    _PAD_X = 13
+    _PAD_Y = 10
+    _RADIUS = 11
+    _BADGE_PX = 42.0
+    _BADGE_GAP = 9.0
+
+    def __init__(self, anchor: QWidget):
+        flags = (
+            Qt.ToolTip
+            | Qt.FramelessWindowHint
+            | Qt.WindowStaysOnTopHint
+            | Qt.WindowDoesNotAcceptFocus
+            | Qt.WindowTransparentForInput
+        )
+        super().__init__(anchor, flags)
+        self._anchor = anchor
+        self._text = ""
+        self._below = False
+        self._tail_x = 0.0
+        self._font = QFont("Microsoft YaHei UI")
+        self._font.setPixelSize(14)
+        self._font.setWeight(QFont.Weight.Medium)
+        self._lines: list[str] = []
+        self._badge_id = ""
+        self._badge_pixmap = QPixmap()
+        self._badge_rect = QRectF()
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self.hide)
+        self.hide()
+
+    def _wrap(self, text: str) -> list[str]:
+        metrics = QFontMetricsF(self._font)
+        lines: list[str] = []
+        current = ""
+        for char in text:
+            trial = current + char
+            if current and metrics.horizontalAdvance(trial) > self._TEXT_WIDTH:
+                # 标点不落在新行开头，宁可让它跟着上一行多伸一点点。
+                if char in "，。！？：；、）」』”’…":
+                    lines.append(trial)
+                    current = ""
+                else:
+                    lines.append(current)
+                    current = char
+            elif char in "！？。：；" and trial:
+                # 一句报完就换行，别把“壳里的光…”拆在半个词中间。
+                lines.append(trial)
+                current = ""
+            else:
+                current = trial
+        if current:
+            lines.append(current)
+        return lines or [""]
+
+    def show_speech(self, text: str, seconds: float, *, badge_id: str = "") -> None:
+        self._text = str(text or "")
+        if not self._text:
+            self.hide()
+            return
+        self._badge_id = str(badge_id or "") if str(badge_id or "") in MEDAL_BY_ID else ""
+        if self._badge_id:
+            # 新徽章报喜时，把刚点亮的那枚彩色像素徽章也亮在气泡里。
+            from .medal_art import medal_pixmap
+
+            self._badge_pixmap = medal_pixmap(
+                self._badge_id,
+                unlocked=True,
+                size=int(self._BADGE_PX),
+                ratio=self.devicePixelRatioF(),
+            )
+        else:
+            self._badge_pixmap = QPixmap()
+        self._badge_rect = QRectF()
+        self._lines = self._wrap(self._text)
+        metrics = QFontMetricsF(self._font)
+        line_height = metrics.lineSpacing()
+        width = max(metrics.horizontalAdvance(line) for line in self._lines)
+        text_w = min(self._TEXT_WIDTH, width)
+        icon_space = self._BADGE_PX + self._BADGE_GAP if self._badge_id else 0.0
+        self._body_h = len(self._lines) * line_height + self._PAD_Y * 2
+        self._line_height = line_height
+        self.resize(
+            int(math.ceil(text_w + icon_space + self._PAD_X * 2 + self._MARGIN * 2)),
+            int(math.ceil(self._body_h + self._TAIL + self._MARGIN * 2)),
+        )
+        self.reposition()
+        self.show()
+        self.raise_()
+        self.update()
+        self._timer.start(max(1000, int(max(1.0, float(seconds)) * 1000)))
+
+    def reposition(self) -> None:
+        if not self.isVisible() and not self._text:
+            return
+        anchor = self._anchor
+        screen = anchor.screen() or QApplication.primaryScreen()
+        if screen is None:
+            return
+        area = screen.availableGeometry()
+        origin = anchor.mapToGlobal(QPoint(0, 0))
+        width, height = self.width(), self.height()
+        x = origin.x() + anchor.width() // 2 - width // 2
+        x = max(area.left() + 8, min(x, area.right() - width - 8))
+        above = origin.y() - height - 2
+        below = origin.y() + anchor.height() + 2
+        if above >= area.top() + 8:
+            self._below = False
+            y = above
+        elif below + height <= area.bottom() - 8:
+            self._below = True
+            y = below
+        else:
+            self._below = False
+            y = max(area.top() + 8, above)
+        self.move(x, y)
+        center = origin.x() + anchor.width() // 2 - x
+        inset = self._MARGIN + self._RADIUS + 9
+        self._tail_x = max(inset, min(center, width - inset))
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.setRenderHint(QPainter.TextAntialiasing, True)
+        margin, tail = self._MARGIN, self._TAIL
+        body = QRectF(
+            margin,
+            margin + (tail if self._below else 0),
+            self.width() - margin * 2,
+            self._body_h,
+        )
+        if self._below:
+            triangle = QPolygonF([
+                QPointF(self._tail_x - 7, body.top() + 1),
+                QPointF(self._tail_x, body.top() - tail),
+                QPointF(self._tail_x + 7, body.top() + 1),
+            ])
+        else:
+            triangle = QPolygonF([
+                QPointF(self._tail_x - 7, body.bottom() - 1),
+                QPointF(self._tail_x, body.bottom() + tail),
+                QPointF(self._tail_x + 7, body.bottom() - 1),
+            ])
+        shape = QPainterPath()
+        shape.addRoundedRect(body, self._RADIUS, self._RADIUS)
+        tail_path = QPainterPath()
+        tail_path.addPolygon(triangle)
+        shape = shape.united(tail_path)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(48, 32, 12, 42))
+        painter.translate(0, 2)
+        painter.drawPath(shape)
+        painter.translate(0, -2)
+        painter.setPen(QPen(QColor("#634622"), 1.35))
+        painter.setBrush(QColor("#FFF5D8"))
+        painter.drawPath(shape)
+        painter.setFont(self._font)
+        painter.setPen(QColor("#3B2917"))
+        metrics = QFontMetricsF(self._font)
+        text_left = body.left() + self._PAD_X
+        if not self._badge_pixmap.isNull():
+            self._badge_rect = QRectF(
+                text_left,
+                body.top() + (body.height() - self._BADGE_PX) / 2,
+                self._BADGE_PX,
+                self._BADGE_PX,
+            )
+            painter.drawPixmap(
+                self._badge_rect,
+                self._badge_pixmap,
+                QRectF(self._badge_pixmap.rect()),
+            )
+            text_left += self._BADGE_PX + self._BADGE_GAP
+        baseline = body.top() + self._PAD_Y + metrics.ascent()
+        for line in self._lines:
+            painter.drawText(QPointF(text_left, baseline), line)
+            baseline += self._line_height
+        painter.end()
+
+
 @_qt_safe_callbacks
 class FloatingBall(QWidget):
     """始终置顶的小窗：桌面小电脑或 CPU 圆片，兼作「界面已收起」的指示器。"""
@@ -582,8 +775,18 @@ class FloatingBall(QWidget):
         self._sprite_animation = "normal"
         # 小精灵台词气泡：日常事件、互动台词和每日任务庆祝都从这里冒出来。
         self._sprite_speech_text = ""
+        self._sprite_speech_badge_id = ""
         self._sprite_speech_until = -1.0
+        self._sprite_speech_popup: Optional[_SpriteSpeechBubble] = None
         self._sprite_event_speech_day = ""
+        # 一次写入可能同时点亮好几枚（例如第一字、第一页和百字）。逐枚念完，
+        # 不把其余徽章当成「已经提醒过」而悄悄咽掉。
+        self._sprite_badge_queue: List[str] = []
+        self._sprite_badge_current = ""
+        self._sprite_badge_paused_remaining: Optional[float] = None
+        self._sprite_badge_timer = QTimer(self)
+        self._sprite_badge_timer.setSingleShot(True)
+        self._sprite_badge_timer.timeout.connect(self._show_next_sprite_badge_announcement)
         # 造型按来源分开存：米色的 WorkBuddy 与蓝色的 Harness 可以各挑各的形状
         self._robot_skins: dict = {}
 
@@ -946,6 +1149,8 @@ class FloatingBall(QWidget):
             self._dragged = False
             self._ease_to(self._press_anim, self._press, 0.0)
         self._mini_mode = mode
+        if mode != "sprite":
+            self._cancel_sprite_badge_playback()
         self._cells = []
         self._pressed = None
         if mode == "sprite":
@@ -956,6 +1161,7 @@ class FloatingBall(QWidget):
                 self.set_style("crt")
             self._sprite_animator.reset()
         self._sync_clock()
+        self._restore_sprite_speech_visibility()
         self._update_sprite_tooltip()
         self.update()
 
@@ -966,7 +1172,10 @@ class FloatingBall(QWidget):
         self._sprite_animation = level
         self._sprite_animator.set_activity(level)
         if self._sprite_quiet:
+            # 勿扰期间不积攒徽章：关掉勿扰后也不要突然补播沉默期间的通知。
+            self._cancel_sprite_badge_playback()
             self._hide_agent_card()
+        self._restore_sprite_speech_visibility()
         self._update_sprite_tooltip()
         self._sync_clock()
         self.update()
@@ -1003,10 +1212,10 @@ class FloatingBall(QWidget):
         level_up = prev_level is not None and level > prev_level
         if grew:
             self._sprite_celebrate_at = now
-        self._consume_sprite_events(now)
+        event_action = self._consume_sprite_events(now)
         if level_up:
             self._sprite_animator.trigger("evolve", now)
-        elif grew and prev_words is not None:
+        elif grew and prev_words is not None and event_action not in ("celebrate", "evolve"):
             self._sprite_animator.trigger("grow", now)
         old_task = previous.get("daily_task") or {}
         new_task = self._sprite_snapshot.get("daily_task") or {}
@@ -1022,7 +1231,7 @@ class FloatingBall(QWidget):
             self._sync_clock()
             self.update()
 
-    def _consume_sprite_events(self, now: float) -> None:
+    def _consume_sprite_events(self, now: float) -> str:
         """把快照里还没播过的成长/成就事件变成一次动作；首次加载不补播历史。"""
         events = self._sprite_snapshot.get("pending_events") or []
         ids = {
@@ -1032,7 +1241,7 @@ class FloatingBall(QWidget):
         }
         if not self._sprite_seen_events and self._sprite_prev_words is None:
             self._sprite_seen_events = ids
-            return
+            return ""
         fresh = [
             event
             for event in events
@@ -1040,7 +1249,7 @@ class FloatingBall(QWidget):
         ]
         self._sprite_seen_events = ids
         if not fresh or self._sprite_quiet:
-            return
+            return ""
         # 一次只播最重要的那个，避免连续触发时动作互相覆盖。
         priority = {"evolve": 4, "achievement": 3, "goal": 3, "tick": 2, "grow": 2}
         kind = max(
@@ -1050,6 +1259,22 @@ class FloatingBall(QWidget):
         action = EVENT_ACTIONS.get(kind, "")
         if action:
             self._sprite_animator.trigger(action, now)
+        # 新徽章点亮时，小精灵亲口把刚刚拿到的每一枚都念出来。
+        # 现在与过去的事件格式都兼容：优先按 id 查画馆里的正式标题和台词。
+        new_badges = [
+            event for event in fresh if str(event.get("kind") or "") == "achievement"
+        ]
+        if new_badges:
+            announcements: List[str] = []
+            for event in new_badges:
+                medal = MEDAL_BY_ID.get(str(event.get("achievement_id") or ""))
+                title = str((medal or {}).get("title") or event.get("title") or "新徽章").strip()
+                line = str((medal or {}).get("sprite") or "").strip()
+                if title:
+                    announcements.append(f"新徽章「{title}」点亮了！{line}")
+            if announcements:
+                self._queue_sprite_badge_announcements(announcements)
+        return action
 
     def play_sprite_event(self, action: str) -> None:
         """外部面板/菜单触发的互动动作：立刻演一遍并启动帧时钟。"""
@@ -1060,15 +1285,193 @@ class FloatingBall(QWidget):
         self._sync_clock()
         self.update()
 
-    def set_sprite_speech(self, text: str, seconds: float = 4.0) -> None:
-        """在小精灵屏幕上冒出一句台词；勿扰模式不打扰。"""
+    def set_sprite_speech(self, text: str, seconds: float = 4.0) -> bool:
+        """在小精灵身旁冒出一句台词；返回气泡这次是否真的显示出来。"""
         clean = " ".join(str(text or "").split())
+        if self._sprite_quiet:
+            self._cancel_sprite_badge_playback()
+            return False
+        if not clean:
+            # 空台词直接忽略，不能借一次空更新把正在报喜的徽章赶到队尾。
+            return False
+        # 新互动/提醒立即显示；正在念的徽章暂放回队首，其余待它说完再接着念。
+        # 不能丢掉刚解锁的徽章：完成互动往往同时触发了新徽章。
+        if self._sprite_badge_current and clean != self._sprite_badge_current:
+            interrupted = self._sprite_badge_current
+            self._sprite_badge_timer.stop()
+            self._sprite_badge_paused_remaining = None
+            if interrupted not in self._sprite_badge_queue:
+                self._sprite_badge_queue.insert(0, interrupted)
+            self._sprite_badge_current = ""
+        badge_id = self._badge_id_for_announcement(clean) if clean == self._sprite_badge_current else ""
+        shown = self._show_sprite_speech(clean, seconds, badge_id=badge_id)
+        self._defer_sprite_badge_queue_to_speech()
+        return shown
+
+    def _show_sprite_speech(self, clean: str, seconds: float, *, badge_id: str = "") -> bool:
         if self._sprite_quiet or not clean:
-            return
+            return False
         self._sprite_speech_text = clean[:56]
-        self._sprite_speech_until = time.time() + max(1.0, float(seconds))
+        self._sprite_speech_badge_id = str(badge_id or "")
+        duration = max(1.0, float(seconds))
+        self._sprite_speech_until = time.time() + duration
+        shown = False
+        if self._sprite_speech_can_show():
+            if self._sprite_speech_popup is None:
+                self._sprite_speech_popup = _SpriteSpeechBubble(self)
+            self._sprite_speech_popup.show_speech(
+                self._sprite_speech_text, duration, badge_id=self._sprite_speech_badge_id
+            )
+            shown = bool(self._sprite_speech_popup.isVisible())
         self._sync_clock()
         self.update()
+        return shown
+
+    def _clear_sprite_badge_queue(self) -> None:
+        self._sprite_badge_timer.stop()
+        self._sprite_badge_queue.clear()
+        self._sprite_badge_current = ""
+        self._sprite_badge_paused_remaining = None
+
+    def _cancel_sprite_badge_playback(self) -> None:
+        """清空徽章队列；若眼前正念着徽章，也收掉它，别在恢复后再闪出来。"""
+        if self._sprite_badge_current and self._sprite_speech_text == self._sprite_badge_current:
+            self._sprite_speech_text = ""
+            self._sprite_speech_until = 0.0
+            self._sprite_speech_badge_id = ""
+        self._clear_sprite_badge_queue()
+
+    @staticmethod
+    def _badge_id_for_announcement(text: str) -> str:
+        """由报喜台词找回对应徽章，供气泡摆上刚点亮的那枚像素图。"""
+        for medal_id, medal in MEDAL_BY_ID.items():
+            title = str(medal.get("title") or "").strip()
+            line = str(medal.get("sprite") or "").strip()
+            if text == f"新徽章「{title}」点亮了！{line}":
+                return medal_id
+        return ""
+
+    def _defer_sprite_badge_queue_to_speech(self) -> bool:
+        """眼前若是新互动/提醒的台词，先把徽章留到它念完，别插话或弄丢。"""
+        if not self._sprite_badge_queue:
+            return False
+        if self._sprite_badge_current and self._sprite_speech_text == self._sprite_badge_current:
+            return False
+        remaining = self._sprite_speech_until - time.time()
+        if not self._sprite_speech_text or remaining <= 0.05:
+            return False
+        if self._sprite_speech_can_show():
+            self._sprite_badge_timer.stop()
+            self._sprite_badge_timer.start(int(remaining * 1000) + _BADGE_SPEECH_GAP_MS)
+        return True
+
+    def _queue_sprite_badge_announcements(self, announcements: List[str]) -> None:
+        if self._sprite_quiet:
+            self._cancel_sprite_badge_playback()
+            return
+        if not announcements:
+            return
+        if self._mini_mode != "sprite" or self._view != "agent":
+            self._cancel_sprite_badge_playback()
+            return
+        # 徽章可能在一个快照里一起点亮，也可能在前一枚还没念完时陆续拿到。
+        # 后续快照接到队尾，不冲掉正在念或还没念的徽章。
+        known = set(self._sprite_badge_queue)
+        if self._sprite_badge_current:
+            known.add(self._sprite_badge_current)
+        for announcement in announcements:
+            text = str(announcement or "").strip()
+            if text and text not in known:
+                self._sprite_badge_queue.append(text)
+                known.add(text)
+        if not self._sprite_badge_queue:
+            return
+        if self._sprite_badge_current and self._sprite_speech_text == self._sprite_badge_current:
+            # 当前这枚还没念完：让它说完整句，再按剩余时长续上后面的。
+            if self._sprite_speech_can_show():
+                remaining = self._sprite_speech_until - time.time()
+                self._sprite_badge_timer.stop()
+                self._sprite_badge_timer.start(
+                    max(0, int(remaining * 1000)) + _BADGE_SPEECH_GAP_MS
+                )
+            return
+        self._show_next_sprite_badge_announcement()
+
+    def _resume_sprite_badge_queue(self) -> None:
+        """窗口重新出现时接上暂停的徽章队列，不把剩下的重新念一遍。"""
+        if (
+            self._sprite_badge_paused_remaining is not None
+            and self._sprite_badge_current
+            and self._sprite_speech_text == self._sprite_badge_current
+        ):
+            # 收起前记下的是真实剩余时长；隐藏期间墙钟照走，不能因此跳过当前徽章。
+            remaining = max(0.0, self._sprite_badge_paused_remaining)
+            self._sprite_badge_paused_remaining = None
+            self._sprite_speech_until = time.time() + remaining
+        if not self._sprite_badge_queue:
+            return
+        if self._sprite_badge_current and self._sprite_speech_text == self._sprite_badge_current:
+            remaining = self._sprite_speech_until - time.time()
+            if remaining > 0.05:
+                self._sprite_badge_timer.start(int(remaining * 1000) + _BADGE_SPEECH_GAP_MS)
+                return
+        self._show_next_sprite_badge_announcement()
+
+    def _show_next_sprite_badge_announcement(self) -> None:
+        self._sprite_badge_timer.stop()
+        if not self._sprite_badge_queue:
+            self._sprite_badge_current = ""
+            return
+        if self._sprite_quiet or self._mini_mode != "sprite" or self._view != "agent":
+            self._cancel_sprite_badge_playback()
+            return
+        if self._defer_sprite_badge_queue_to_speech():
+            return
+        if not self.isVisible() and self._sprite_badge_current:
+            # 已经念着一枚时先暂停，showEvent 再接着念；隐藏期间别偷偷耗掉剩下的。
+            return
+        if self._sprite_badge_current and self._sprite_speech_text != self._sprite_badge_current:
+            self._clear_sprite_badge_queue()
+            return
+        text = self._sprite_badge_queue.pop(0)
+        self._sprite_badge_current = text
+        self._sprite_badge_paused_remaining = None
+        badge_id = self._badge_id_for_announcement(text)
+        self._show_sprite_speech(text, _BADGE_SPEECH_SECONDS, badge_id=badge_id)
+        if self._sprite_badge_queue:
+            self._sprite_badge_timer.start(
+                int(_BADGE_SPEECH_SECONDS * 1000) + _BADGE_SPEECH_GAP_MS
+            )
+
+    def _sprite_speech_can_show(self) -> bool:
+        return bool(
+            self.isVisible()
+            and self._mini_mode == "sprite"
+            and self._view == "agent"
+            and not self._sprite_quiet
+        )
+
+    def _restore_sprite_speech_visibility(self) -> None:
+        popup = self._sprite_speech_popup
+        remaining = self._sprite_speech_until - time.time()
+        if not self._sprite_speech_text or remaining <= 0 or not self._sprite_speech_can_show():
+            if popup is not None and popup.isVisible():
+                popup.hide()
+            return
+        if popup is None:
+            popup = _SpriteSpeechBubble(self)
+            self._sprite_speech_popup = popup
+        if not popup.isVisible():
+            popup.show_speech(
+                self._sprite_speech_text, remaining, badge_id=self._sprite_speech_badge_id
+            )
+        else:
+            popup.reposition()
+
+    def _place_sprite_speech_popup(self) -> None:
+        popup = getattr(self, "_sprite_speech_popup", None)
+        if popup is not None and popup.isVisible():
+            popup.reposition()
 
     def _maybe_show_daily_event_speech(self) -> None:
         """每天第一次靠近或点击时，把今天的小事件当成一句悄悄话冒出来。"""
@@ -1133,6 +1536,9 @@ class FloatingBall(QWidget):
             return
         self._sprite_click_timer.stop()
         self._view = view
+        if view != "agent":
+            self._cancel_sprite_badge_playback()
+        self._restore_sprite_speech_visibility()
         self._sync_clock()
         self.update()
 
@@ -1480,12 +1886,29 @@ class FloatingBall(QWidget):
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
         self._sync_clock()
+        self._resume_sprite_badge_queue()
+        self._restore_sprite_speech_visibility()
 
     def hideEvent(self, event) -> None:  # noqa: N802
         self._sprite_click_timer.stop()
         self._clock.stop()
         self._card.hide()
+        if self._sprite_badge_current and self._sprite_speech_text == self._sprite_badge_current:
+            self._sprite_badge_paused_remaining = max(
+                0.0, self._sprite_speech_until - time.time()
+            )
+        self._sprite_badge_timer.stop()
+        if self._sprite_speech_popup is not None:
+            self._sprite_speech_popup.hide()
         super().hideEvent(event)
+
+    def moveEvent(self, event) -> None:  # noqa: N802
+        super().moveEvent(event)
+        self._place_sprite_speech_popup()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._place_sprite_speech_popup()
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.LeftButton:
@@ -2437,72 +2860,6 @@ class FloatingBall(QWidget):
         if len(self._danmaku_recent) > 24:
             self._danmaku_recent = self._danmaku_recent[-24:]
         return full, color, icon, head, body
-
-    def _paint_sprite_speech(self, painter: QPainter, content: QRectF, now: float) -> None:
-        """在小精灵头顶画一块像素风台词气泡。"""
-        if now >= self._sprite_speech_until:
-            return
-        text = self._sprite_speech_text.strip()
-        if not text:
-            return
-        width = content.width()
-        height = content.height()
-        if width < 42 or height < 30:
-            return
-        font = QFont("Microsoft YaHei UI")
-        font.setPixelSize(max(6, int(round(min(9.0, width / 14.0)))))
-        painter.save()
-        painter.setRenderHint(QPainter.Antialiasing, False)
-        painter.setFont(font)
-        metrics = QFontMetricsF(font)
-        max_width = max(24.0, width - 18.0)
-        max_lines = 3 if height >= 92 else 2
-        lines: list[str] = []
-        remaining = text
-        while remaining and len(lines) < max_lines:
-            if metrics.horizontalAdvance(remaining) <= max_width:
-                lines.append(remaining)
-                break
-            take = remaining
-            while take and metrics.horizontalAdvance(take) > max_width:
-                take = take[:-1]
-            if not take:
-                take = remaining[:1]
-            if len(lines) == max_lines - 1 and len(take) < len(remaining):
-                take = metrics.elidedText(remaining, Qt.ElideRight, max_width)
-                lines.append(take)
-                break
-            lines.append(take)
-            remaining = remaining[len(take):]
-        if not lines:
-            painter.restore()
-            return
-        line_height = max(8.0, metrics.height())
-        box_width = min(width - 8.0, max(metrics.horizontalAdvance(line) for line in lines) + 12.0)
-        box_height = line_height * len(lines) + 8.0
-        left = content.left() + (width - box_width) / 2.0
-        top = content.top() + 4.0
-        bubble = QPainterPath()
-        bubble.addRoundedRect(QRectF(left, top, box_width, box_height), 3.0, 3.0)
-        tail = QPainterPath()
-        tail.moveTo(content.center().x() - 3.5, top + box_height)
-        tail.lineTo(content.center().x() + 3.5, top + box_height)
-        tail.lineTo(content.center().x(), top + box_height + 4.0)
-        tail.closeSubpath()
-        painter.setPen(Qt.NoPen)
-        painter.setBrush(QColor(30, 22, 14, 70))
-        painter.drawPath(bubble.translated(1.0, 1.0))
-        painter.drawPath(tail.translated(1.0, 1.0))
-        painter.setPen(QPen(QColor("#4A3421"), 1.1))
-        painter.setBrush(QColor(255, 246, 220, 240))
-        painter.drawPath(bubble)
-        painter.drawPath(tail)
-        painter.setPen(QColor("#3C2A18"))
-        baseline = top + 4.0 + metrics.ascent()
-        for line in lines:
-            painter.drawText(QPointF(left + 6.0, baseline), line)
-            baseline += line_height
-        painter.restore()
 
     def _paint_screen(self, painter: QPainter, content: QRectF, now: float) -> None:
         self._sprite_hit = QRectF()

@@ -5,6 +5,7 @@ from __future__ import annotations
 import zipfile
 from pathlib import Path
 
+from core.sprite_medals import MEDAL_BY_ID
 from core.sprite import SpriteTracker, sprite_file_for_data_dir
 from core.sprite_rules import (
     ACCESSORIES,
@@ -107,7 +108,11 @@ def test_achievements_and_memories_are_created(tmp_path: Path) -> None:
     grown = tracker.scan(tools, now=1_700_000_010.0)
     unlocked = {item["id"] for item in grown["achievements"] if item["unlocked"]}
     assert "first_word" in unlocked
-    assert any(event.get("kind") == "achievement" for event in grown["pending_events"])
+    badge_events = [event for event in grown["pending_events"] if event.get("kind") == "achievement"]
+    assert badge_events
+    # 实时解锁事件带着画馆里的同一枚徽章 id 与标题，屏幕小精灵才能叫对名字。
+    assert all(event.get("achievement_id") in MEDAL_BY_ID for event in badge_events)
+    assert all(event.get("title") == MEDAL_BY_ID[event["achievement_id"]]["title"] for event in badge_events)
     assert any(item.get("kind") == "achievement" for item in grown["memories"])
 
 

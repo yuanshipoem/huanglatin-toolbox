@@ -531,14 +531,25 @@ def _build_canvas(
 
 
 def _render_canvas(p: QPainter, ox: float, oy: float, u: float, c: _Canvas) -> None:
-    pixel_size = max(0.5, min(u, 4.0))
-    for y in range(_GRID):
-        y0 = oy + y * u
-        for x in range(_GRID):
-            ch = c.cells[y][x]
-            if ch == ".":
-                continue
-            p.fillRect(QRectF(ox + x * u, y0, pixel_size, pixel_size), _PALETTE[ch])
+    """把网格画成连续色块：放大时每一格都要填满，不能留下棋盘格白缝。
+
+    精灵面板的立绘带抗锯齿背景，而像素本体必须关闭平滑；这里独立保存
+    绘制状态，调用方即使开了 Antialiasing 也不会把放大后的像素块磨碎。
+    """
+    pixel_size = max(0.5, u)
+    p.save()
+    p.setRenderHint(QPainter.Antialiasing, False)
+    p.setRenderHint(QPainter.SmoothPixmapTransform, False)
+    try:
+        for y in range(_GRID):
+            y0 = oy + y * u
+            for x in range(_GRID):
+                ch = c.cells[y][x]
+                if ch == ".":
+                    continue
+                p.fillRect(QRectF(ox + x * u, y0, pixel_size, pixel_size), _PALETTE[ch])
+    finally:
+        p.restore()
 
 
 def _draw_blob(

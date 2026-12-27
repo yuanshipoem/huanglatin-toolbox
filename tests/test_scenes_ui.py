@@ -401,6 +401,45 @@ def test_main_window_scenes_navigation_manual_and_scheduled(qapp, tmp_path: Path
         qapp.processEvents()
 
 
+def test_scene_notify_through_the_real_sprite_bubble_reports_delivery_truthfully(
+    qapp, tmp_path: Path
+) -> None:
+    """不靠替身：真气泡亮出来才算交付，真实小精灵静默时不能算成功。"""
+    import ui.main_window as main_window
+    from ui.floating_ball import FloatingBall
+
+    window = main_window.MainWindow(_catalog(tmp_path))
+    original_ball, original_tray = window._ball, window._tray
+    ball = FloatingBall("测试")
+    try:
+        window.hide()
+        window._ball, window._tray = ball, None
+        window._ball_mini_mode = lambda: "sprite"
+        window._sprite_quiet = lambda: False
+        ball.set_mini_mode("sprite")
+        ball.show()
+        qapp.processEvents()
+        assert window._scene_notify("场景已经完成，桌面提醒来啦。", True) is True
+        popup = ball._sprite_speech_popup
+        assert popup is not None and popup.isVisible()
+        assert popup._text == "场景已经完成，桌面提醒来啦。"
+        assert popup._badge_id == ""
+
+        # 即使主窗仍以为可说话，真小精灵自身的静默也必须判为未显示。
+        ball.set_sprite_preferences(quiet=True)
+        assert window._scene_notify("这一条不该显示。", True) is False
+        assert not popup.isVisible()
+    finally:
+        window._ball, window._tray = original_ball, original_tray
+        ball.close()
+        window._force_quit = True
+        window._shutdown_scenes()
+        window.hide()
+        window.close()
+        window.deleteLater()
+        qapp.processEvents()
+
+
 def test_scene_focus_guard_settles_expired_timer(qapp, tmp_path: Path) -> None:
     import ui.main_window as main_window
 
@@ -441,7 +480,7 @@ def test_scene_notify_only_reports_a_surface_that_actually_shows(qapp, tmp_path:
         class BallStub:
             def __init__(self) -> None:
                 self.calls: list[str] = []
-                self.result: object = "shown"
+                self.result: object = True
 
             def isVisible(self) -> bool:
                 return True
@@ -461,9 +500,11 @@ def test_scene_notify_only_reports_a_surface_that_actually_shows(qapp, tmp_path:
         assert ball.calls == ["精灵气泡"]
         ball.result = None
         assert window._scene_notify("气泡被静默", True) is False
+        ball.result = False
+        assert window._scene_notify("气泡没显示", True) is False
         window._sprite_quiet = lambda: True
         assert window._scene_notify("小精灵不想说话", True) is False
-        assert ball.calls == ["精灵气泡", "气泡被静默"]
+        assert ball.calls == ["精灵气泡", "气泡被静默", "气泡没显示"]
     finally:
         window._ball, window._tray = original_ball, original_tray
         window._force_quit = True
