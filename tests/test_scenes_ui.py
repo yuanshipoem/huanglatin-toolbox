@@ -4,7 +4,7 @@ import time
 from datetime import datetime, time as clock_time
 from pathlib import Path
 
-from PySide6.QtWidgets import QLabel, QPushButton
+from PySide6.QtWidgets import QFrame, QLabel, QPushButton
 
 from core.models import Catalog, Category, Tool
 from core.scenes import Automation, Scene, SceneAction, SceneStore
@@ -318,6 +318,40 @@ def test_scenes_page_buttons_stay_compact_in_all_themes(qapp, tmp_path: Path):
         qapp.processEvents()
         Theme.set_pair(old[0], old[1], dark=old[3], theme_mode=old[2])
         qapp.setStyleSheet(stylesheet())
+
+
+def test_scenes_page_overview_counts_follow_saved_schedule(qapp, tmp_path: Path):
+    store = SceneStore(tmp_path / "scenes.json")
+    page = ScenesPage(store, _catalog(tmp_path))
+    try:
+        assert page._hero_scene_value.text() == "00"
+        assert page._hero_auto_value.text() == "00"
+
+        first = store.add_scene("晨间写作", "整理好桌面再开始", [SceneAction(kind="notify", text="开工")])
+        second = store.add_scene("午间休息", "离开屏幕歇一会儿", [SceneAction(kind="notify", text="喝水")])
+        active = store.add_automation("工作日写作", first.id, "08:30", [0, 1, 2, 3, 4])
+        paused = store.add_automation("周末休息", second.id, "13:00", [5, 6])
+        assert active is not None and paused is not None
+        assert store.set_automation_enabled(paused.id, False) is True
+        page.refresh_data()
+
+        assert (page._hero_scene_value.text(), page._hero_auto_value.text()) == ("02", "01")
+        assert page.findChild(QFrame, "sceneHero") is page.hero
+        assert page.hero.accessibleName() == "场景与定时概览"
+        assert len([b for b in page.findChildren(QPushButton) if b.text() == "立即执行"]) == 2
+
+        auto_cards = [page.auto_layout.itemAt(i).widget() for i in range(page.auto_layout.count())]
+        auto_text = "\n".join(_texts(card) for card in auto_cards)
+        assert "工作日 08:30" in auto_text and "周末 13:00" in auto_text
+        assert "已启用" in _buttons(auto_cards[0]) and "已暂停" in _buttons(auto_cards[1])
+
+        assert store.delete_scene(second.id)[0] is True
+        page.refresh_data()
+        assert (page._hero_scene_value.text(), page._hero_auto_value.text()) == ("01", "01")
+    finally:
+        page.hide()
+        page.deleteLater()
+        qapp.processEvents()
 
 
 def test_main_window_scenes_navigation_manual_and_scheduled(qapp, tmp_path: Path):

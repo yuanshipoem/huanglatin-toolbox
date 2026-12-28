@@ -113,3 +113,8 @@ def test_runtime_polls_in_background_and_stops(qapp):
     runtime.stop()
     assert len(seen) == 1 and seen[0][0].code == "555555"
     assert runtime.request_hotkey_read() is False  # 停止后不再启动读取
+
+
+def test_runtime_default_interval_avoids_constant_winrt_enumeration(qapp):
+    runtime = OtpRuntime(monitor_factory=lambda: None)
+    assert runtime._interval == 4.0

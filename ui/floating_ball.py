@@ -807,6 +807,8 @@ class FloatingBall(QWidget):
         self._shell_key: Optional[tuple] = None
         self._overlay_cache: Optional[QPixmap] = None
         self._overlay_key: Optional[tuple] = None
+        self._orb_base_cache: Optional[QPixmap] = None
+        self._orb_base_key: Optional[tuple] = None
         self._sprite_cache: dict = {}
         self._robot_cache: dict = {}
         self._sprite_frame_cache: Optional[tuple] = None
@@ -879,6 +881,9 @@ class FloatingBall(QWidget):
 
         # 动画时钟：30fps 忙时 / 可配置闲时 / 无会话停表
         self._clock = QTimer(self)
+        # 默认 CoarseTimer 允许提前/延后数毫秒触发，叠在透明窗口上会看出节奏发飘。
+        # 动画本来就只在可见且需要运动时运行，用精确计时换稳定的帧间隔。
+        self._clock.setTimerType(Qt.PreciseTimer)
         self._clock.setInterval(33)
         self._clock.timeout.connect(self._on_clock_tick)
 
@@ -2516,16 +2521,41 @@ class FloatingBall(QWidget):
         seed: float,
         skin: str,
         look: Optional[art.RobotLook] = None,
+        session_id: str = "",
     ) -> QPixmap:
-        """按帧缓存机器人：这些状态只随固定帧率变化，没必要每帧重画几十个矩形。"""
-        frame = int(since * art.ROBOT_FPS)
-        closed = state is AgentState.IDLE or art.blink_at(now, seed)
+        """按会话保留当前帧的机器人成图。
+
+        等待和完成状态也有辉光、时钟或跳闪动画。此前只缓存了三种状态，
+        其它机器人会跟着 30fps 的整窗刷新逐帧重画几十个像素矩形。
+        这里把依赖墙钟的动画也量化到同一帧率；每个会话只留最新一帧，
+        姿势交替不会把缓存顶满，也不会周期性整表清空造成掉帧。
+        """
+        # 姿势帧与光环/眨眼这些墙钟动画统一在同一个 12fps 时间栅格上取样。
+        # 若分别用原始 since 和 now 计算，两套取整边界错开，缓存会被
+        # 交替失效到近 24fps，既费 CPU 又没带来更顺的观感。
+        tick = int(now * art.ROBOT_FPS)
+        render_t = tick / art.ROBOT_FPS
+        render_since = max(0.0, render_t - (now - since))
+        frame = int(render_since * art.ROBOT_FPS)
+        closed = state is AgentState.IDLE or art.blink_at(render_t, seed)
         dpr = self.devicePixelRatioF()
-        key = (provider, state, unit, frame, closed, round(seed, 4), round(dpr, 4), skin, look)
-        if key in self._robot_cache:
-            # 重排为最近使用；姿势交替时不能整表清空，否则每帧都要重画。
-            self._robot_cache[key] = self._robot_cache.pop(key)
-            return self._robot_cache[key]
+        key = (
+            session_id,
+            provider,
+            state,
+            unit,
+            frame,
+            tick,
+            closed,
+            round(seed, 4),
+            round(dpr, 4),
+            skin,
+            look,
+        )
+        slot = session_id or key
+        cached = self._robot_cache.get(slot)
+        if cached is not None and cached[0] == key:
+            return cached[1]
 
         side, top = 1, 8  # 给思考点、Zzz 与完成碎光留出上方余量
         pixmap = art.device_pixmap(
@@ -2536,12 +2566,22 @@ class FloatingBall(QWidget):
         # 整个机器人就糊成一块——这里必须吸整
         painter.translate(art.snap(side * unit, dpr), art.snap(top * unit, dpr))
         art.draw_robot(
-            painter, QPointF(0, 0), unit, provider, state, since, now, seed, skin, look=look
+            painter,
+            QPointF(0, 0),
+            unit,
+            provider,
+            state,
+            render_since,
+            render_t,
+            seed,
+            skin,
+            look=look,
         )
         painter.end()
-        if len(self._robot_cache) >= 96:
-            self._robot_cache.clear()
-        self._robot_cache[key] = pixmap
+        self._robot_cache[slot] = (key, pixmap)
+        # 正常最多同时展示 8 个会话；给切换尺寸、换肤时的旧槽留一点余量。
+        while len(self._robot_cache) > 32:
+            self._robot_cache.pop(next(iter(self._robot_cache)))
         return pixmap
 
     def _paint_sprite_screen(self, painter: QPainter, content: QRectF, now: float) -> None:
@@ -2968,32 +3008,27 @@ class FloatingBall(QWidget):
             seed = (hash(session.id) % 100) / 10.0
             look = looks.get(id(session))
             skin = look.skin if look is not None else self.skin_for(session.provider)
-            if session.state in (AgentState.WORKING, AgentState.THINKING, AgentState.IDLE):
-                # 姿势随帧号、眨眼随墙钟；按透明的角色小图合成，弹幕和名牌仍独立绘制。
-                pixmap = self._robot_pixmap(
-                    session.provider, session.state, unit, since, now, seed, skin, look
-                )
-                # 角色偶尔会把手、道具或思考点伸到本格之外；只让成图
-                # 越过屏幕边缘的部分被裁掉，不截到旁边的会话或名牌上。
-                painter.save()
-                painter.setClipRect(content)
-                painter.drawPixmap(
-                    QPointF(sn(origin_x - unit), sn(origin_y - 8 * unit)), pixmap
-                )
-                painter.restore()
-            else:
-                art.draw_robot(
-                    painter,
-                    QPointF(origin_x, origin_y),
-                    unit,
-                    session.provider,
-                    session.state,
-                    since,
-                    now,
-                    seed,
-                    skin,
-                    look=look,
-                )
+            # 姿势随帧号、眨眼/等待/完成动效随墙钟；按透明的角色小图合成，
+            # 弹幕和名牌仍独立绘制。
+            pixmap = self._robot_pixmap(
+                session.provider,
+                session.state,
+                unit,
+                since,
+                now,
+                seed,
+                skin,
+                look,
+                session_id=session.id,
+            )
+            # 角色偶尔会把手、道具或思考点伸到本格之外；只让成图
+            # 越过屏幕边缘的部分被裁掉，不截到旁边的会话或名牌上。
+            painter.save()
+            painter.setClipRect(content)
+            painter.drawPixmap(
+                QPointF(sn(origin_x - unit), sn(origin_y - 8 * unit)), pixmap
+            )
+            painter.restore()
             if show_tape:
                 art.draw_tape(
                     painter,
@@ -3048,13 +3083,31 @@ class FloatingBall(QWidget):
     # ---------------------------------------------------------- 圆片
 
     def _paint_orb(self, painter: QPainter) -> None:
-        p = Theme.palette()
         scale = self._enter * (1.0 + 0.026 * self._hover - 0.030 * self._press) * self._scale
         radius = BALL_SIZE / 2 * scale
         center = QPointF(self.width() / 2.0, self.height() / 2.0)
 
-        self._paint_shadow(painter, center, radius)
-        self._paint_watch_case(painter, center, radius)
+        # 投影和表壳是静态的渐变/金属层，只有改变尺寸、主题或悬停形变才需要重画。
+        # 30fps 时把这两层提前合成一次，远比重画径向渐变省 CPU。
+        key = (
+            self.width(),
+            self.height(),
+            round(radius, 3),
+            round(self._scale, 3),
+            round(self._hover, 3),
+            Theme.dark,
+            round(self.devicePixelRatioF(), 3),
+        )
+        if self._orb_base_cache is None or self._orb_base_key != key:
+            pixmap = art.device_pixmap(self.width(), self.height(), self.devicePixelRatioF())
+            base = QPainter(pixmap)
+            base.setRenderHint(QPainter.Antialiasing, True)
+            self._paint_shadow(base, center, radius)
+            self._paint_watch_case(base, center, radius)
+            base.end()
+            self._orb_base_cache = pixmap
+            self._orb_base_key = key
+        painter.drawPixmap(QPointF(0, 0), self._orb_base_cache)
 
         # 有 agent 会话：辉光管显示活跃会话数 + 状态刻度；没有则回落 CPU 占用表
         active = [s for s in self._sessions if s.state is not AgentState.OFFLINE]
@@ -3318,6 +3371,10 @@ class FloatingBall(QWidget):
             glow_alpha = 0.30   # 泛光主层 alpha 起点（深色 0.55，浅色减半再减）
         else:
             glow_alpha = 0.55
+        # 呼吸、微颤和偶尔的灯丝闪烁峰值会叠到 1.4 左右。颜色 alpha 只能
+        # 落在 [0, 1]；不钳制时 Qt 会拒绝 setAlphaF 并报 invalid value，
+        # 受影响的柔光层要么保持上一次的强度、要么直接丢失渐变。
+        glow_k = max(0.0, min(1.0, glow_k))
 
         # 1. 大范围泛光：以数字为中心的径向渐变，向外晕开，强度随电流波动
         # 浅色泛光收小、更淡，避免白盘上糊成一片压住秒针
@@ -3341,7 +3398,10 @@ class FloatingBall(QWidget):
         # 2. 柔光文字：几层略大的字，逐层淡出，制造阴极丝的晕开
         painter.setFont(font)
         soft_k = 0.55 if not dark else 1.0   # 浅色柔光层减半，白盘上更清透
-        for layer, alpha, grow in ((0.30, 3.0, 3), (0.16, 1.5, 2), (0.10, 0.5, 1)):
+        # 原先把 alpha 与字号增量错位解包：第一层拿 3.0 当 alpha，后两层拿
+        # 1.5 / 0.5 当 alpha，前两层几乎一直超过 1，Qt 拒绝变色并持续刷警告。
+        # 这里直接按真实含义解包。
+        for alpha, grow in ((0.30, 3), (0.16, 2), (0.10, 1)):
             col = QColor(glow_c)
             col.setAlphaF(alpha * glow_k * soft_k)
             painter.setPen(col)

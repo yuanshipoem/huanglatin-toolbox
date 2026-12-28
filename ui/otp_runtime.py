@@ -42,7 +42,9 @@ class OtpRuntime(QObject):
         monitor_factory: Callable[[], OtpNotificationMonitor] | None = None,
         reader_factory: Callable[[], object] | None = None,
         requester: Callable[[], bool] = request_windows_notification_access,
-        interval: float = 2.0,
+        # WinRT 枚举一次系统通知通常要 0.35～0.6 秒；高频轮询会在后台
+        # 周期性抢 GIL/COM 时间。验证码有效数分钟，4 秒一次仍足够及时。
+        interval: float = 4.0,
         parent=None,
     ) -> None:
         super().__init__(parent)

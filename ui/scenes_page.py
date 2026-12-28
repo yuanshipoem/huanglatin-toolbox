@@ -6,7 +6,7 @@ from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional
 
 from PySide6.QtCore import QEvent, Qt, QTimer, Signal
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
     QComboBox,
     QFrame,
@@ -35,6 +35,24 @@ from .scene_motion import (
     settle_reveal,
 )
 from .theme import Theme, glyph_icon, themed_tint
+
+
+def _mix(first: str, second: str, amount: float) -> str:
+    """在两种主题色之间取一个稳定中间色，供纸面上的浅底和发丝线使用。"""
+    a, b = QColor(first), QColor(second)
+    t = max(0.0, min(1.0, amount))
+    return QColor(
+        round(a.red() + (b.red() - a.red()) * t),
+        round(a.green() + (b.green() - a.green()) * t),
+        round(a.blue() + (b.blue() - a.blue()) * t),
+    ).name()
+
+
+def _serif(widget: QWidget) -> None:
+    """标题用宋体承接纸面气质；正文仍走界面默认的无衬线字体。"""
+    font = QFont(widget.font())
+    font.setFamilies(["Noto Serif SC", "Source Han Serif SC", "STSong", "SimSun"])
+    widget.setFont(font)
 
 
 def _clear_layout(layout) -> None:
@@ -91,10 +109,44 @@ class ScenesPage(QWidget):
         outer.addWidget(self.scroll)
 
         self.content = QVBoxLayout(self.body)
-        self.content.setContentsMargins(0, 0, 10, 12)
-        self.content.setSpacing(8)
+        self.content.setContentsMargins(2, 4, 10, 18)
+        self.content.setSpacing(10)
+
+        # 页首不是又一条工具栏，而是一张编排手记的扉页：标题、用途和今日规模。
+        self.hero = QFrame()
+        self.hero.setObjectName("sceneHero")
+        self.hero.setAccessibleName("场景与定时概览")
+        hero_layout = QHBoxLayout(self.hero)
+        hero_layout.setContentsMargins(24, 17, 22, 18)
+        hero_layout.setSpacing(18)
+        hero_copy = QVBoxLayout()
+        hero_copy.setSpacing(2)
+        eyebrow = QLabel("SCENES & RHYTHMS  /  日常编排")
+        eyebrow.setObjectName("heroEyebrow")
+        hero_copy.addWidget(eyebrow)
+        headline = QLabel("场景与定时")
+        headline.setObjectName("heroTitle")
+        _serif(headline)
+        hero_copy.addWidget(headline)
+        tagline = QLabel("把开工、收尾和那些容易忘记的小事，编排成顺手的日常节奏。")
+        tagline.setObjectName("heroSubtitle")
+        tagline.setWordWrap(True)
+        hero_copy.addWidget(tagline)
+        hero_layout.addLayout(hero_copy, 1)
+
+        stats = QHBoxLayout()
+        stats.setSpacing(8)
+        self._hero_scene_value = QLabel("00")
+        self._hero_auto_value = QLabel("00")
+        scene_stat = self._hero_stat(self._hero_scene_value, "个手动场景", "手动场景数量")
+        auto_stat = self._hero_stat(self._hero_auto_value, "条启用定时", "已启用的定时任务数量")
+        stats.addWidget(scene_stat)
+        stats.addWidget(auto_stat)
+        hero_layout.addLayout(stats)
+        self.content.addWidget(self.hero)
 
         scene_header, self.new_scene_button = self._section_header(
+            "01",
             "手动场景",
             "一次点击，按顺序做完几件事；等待不会挡住窗口。",
             "新建场景",
@@ -109,6 +161,7 @@ class ScenesPage(QWidget):
         self.content.addSpacing(8)
 
         auto_header, self.new_automation_button = self._section_header(
+            "02",
             "定时任务",
             "按本地时间运行；到点只触发一次，错过不补，专注中跳过。",
             "新建定时",
@@ -125,11 +178,16 @@ class ScenesPage(QWidget):
         self.startup_label.setWordWrap(True)
         self.startup_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.content.addWidget(self.startup_label)
-        self.content.addSpacing(8)
+        self.content.addSpacing(2)
 
-        report_title = QLabel("最近执行")
-        report_title.setObjectName("sectionTitle")
-        self.content.addWidget(report_title)
+        report_header, _ = self._section_header(
+            "03",
+            "最近执行",
+            "每一次执行都会留下过程与结果，失败的原因也写在这里。",
+            None,
+            lambda: None,
+        )
+        self.content.addWidget(report_header)
         self.report_host = QWidget()
         self.report_layout = QVBoxLayout(self.report_host)
         self.report_layout.setContentsMargins(0, 0, 0, 0)
@@ -138,6 +196,23 @@ class ScenesPage(QWidget):
         self.content.addStretch(1)
 
         self.refresh_data()
+
+    @staticmethod
+    def _hero_stat(value_label: QLabel, caption: str, accessible_name: str) -> QFrame:
+        box = QFrame()
+        box.setObjectName("heroStat")
+        box.setAccessibleName(accessible_name)
+        layout = QVBoxLayout(box)
+        layout.setContentsMargins(14, 9, 14, 10)
+        layout.setSpacing(0)
+        value_label.setObjectName("heroValue")
+        value_label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        value_label.setFont(QFont("Georgia", 22, QFont.Weight.DemiBold))
+        layout.addWidget(value_label)
+        caption_label = QLabel(caption)
+        caption_label.setObjectName("heroCaption")
+        layout.addWidget(caption_label)
+        return box
 
     # ---- 动效生命周期 ----
 
@@ -206,28 +281,40 @@ class ScenesPage(QWidget):
     # ---- 外观 ----
 
     def _section_header(
-        self, title: str, hint: str, button_text: str, handler: Callable[[], None]
+        self,
+        index: str,
+        title: str,
+        hint: str,
+        button_text: Optional[str],
+        handler: Callable[[], None],
     ):
         holder = QWidget()
         box = QVBoxLayout(holder)
-        box.setContentsMargins(0, 0, 0, 2)
+        box.setContentsMargins(2, 4, 2, 2)
         box.setSpacing(3)
         top = QHBoxLayout()
-        top.setSpacing(8)
+        top.setSpacing(9)
+        ordinal = QLabel(index)
+        ordinal.setObjectName("sectionIndex")
+        top.addWidget(ordinal, 0, Qt.AlignVCenter)
         label = QLabel(title)
         label.setObjectName("sectionTitle")
+        _serif(label)
         top.addWidget(label)
         top.addStretch(1)
-        button = QPushButton(button_text)
-        button.setObjectName("scenesSecondary")
-        button.setIcon(glyph_icon("plus", 14, Theme.palette().text))
-        button.setCursor(Qt.PointingHandCursor)
-        button.clicked.connect(lambda checked=False: handler())
-        top.addWidget(button)
+        button: Optional[QPushButton] = None
+        if button_text is not None:
+            button = QPushButton(button_text)
+            button.setObjectName("scenesSecondary")
+            button.setIcon(glyph_icon("plus", 14, Theme.palette().text))
+            button.setCursor(Qt.PointingHandCursor)
+            button.clicked.connect(lambda checked=False: handler())
+            top.addWidget(button)
         box.addLayout(top)
         caption = QLabel(hint)
         caption.setObjectName("sectionHint")
         caption.setWordWrap(True)
+        caption.setContentsMargins(31, 0, 0, 0)
         box.addWidget(caption)
         return holder, button
 
@@ -236,63 +323,101 @@ class ScenesPage(QWidget):
         px = Theme.px
         dark = Theme.mode() == "dark"
         good = "#6FD0A3" if dark else "#2D855E"
+        on_soft = p.accent_on_soft or p.accent
+        hero_end = _mix(p.surface, p.accent_soft, 0.42)
+        stat_bg = _mix(p.surface, p.accent_soft, 0.27)
+        stat_border = _mix(p.border, p.accent, 0.18)
+        step_bg = _mix(p.surface, p.surface_alt, 0.68)
+        plate_bg = _mix(p.accent_soft, p.surface, 0.24)
+        rule = _mix(p.border, p.accent, 0.22)
         self.setStyleSheet(
             f"""
             QWidget#scenesPage {{ background:transparent; }}
             QScrollArea#scenesScroll {{ background:transparent; border:none; }}
             QWidget#scenesBody {{ background:transparent; }}
-            QLabel#sectionTitle {{ color:{p.text}; font-size:{px(16)}px; font-weight:700; }}
-            QLabel#sectionHint {{ color:{p.text_tertiary}; font-size:{px(11)}px; }}
+            QFrame#sceneHero {{
+                background:qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 {p.surface},stop:0.58 {p.surface},stop:1 {hero_end});
+                border:1px solid {rule}; border-left:3px solid {p.accent}; border-radius:18px;
+            }}
+            QLabel#heroEyebrow {{ color:{p.accent}; font-size:{px(10)}px; font-weight:700; letter-spacing:1.3px; }}
+            QLabel#heroTitle {{ color:{p.text}; font-family:"Noto Serif SC","Source Han Serif SC","STSong","SimSun"; font-size:{px(30)}px; font-weight:700; }}
+            QLabel#heroSubtitle {{ color:{p.text_secondary}; font-size:{px(12)}px; }}
+            QFrame#heroStat {{ background:{stat_bg}; border:1px solid {stat_border}; border-radius:12px; }}
+            QLabel#heroValue {{ color:{on_soft}; font-family:"Noto Serif SC","Source Han Serif SC","STSong","SimSun"; font-size:{px(25)}px; font-weight:700; }}
+            QLabel#heroCaption {{ color:{p.text_secondary}; font-size:{px(10)}px; }}
+
+            QLabel#sectionIndex {{
+                color:{on_soft}; background:{p.accent_soft}; border:1px solid {stat_border};
+                border-radius:9px; padding:1px 7px; font-size:{px(10)}px; font-weight:700;
+            }}
+            QLabel#sectionTitle {{ color:{p.text}; font-family:"Noto Serif SC","Source Han Serif SC","STSong","SimSun"; font-size:{px(19)}px; font-weight:700; }}
+            QLabel#sectionHint {{ color:{p.text_secondary}; font-size:{px(11)}px; }}
             QLabel#scheduleNotice {{
-                color:{p.text_secondary}; background:{p.surface_alt}; border:1px solid {p.border};
-                border-radius:8px; padding:7px 10px; font-size:{px(11)}px;
+                color:{p.text_secondary}; background:{step_bg}; border:1px solid {p.border};
+                border-left:3px solid {p.accent}; border-radius:10px; padding:9px 12px; font-size:{px(10.5)}px;
             }}
             QFrame#sceneCard, QFrame#automationCard, QFrame#reportCard {{
-                background:{p.surface}; border:1px solid {p.border}; border-radius:13px;
+                background:{p.surface}; border:1px solid {p.border}; border-radius:16px;
             }}
             QFrame#emptyPanel {{
-                background:{p.surface}; border:1px dashed {p.border}; border-radius:13px;
+                background:qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 {p.surface},stop:1 {_mix(p.surface, p.accent_soft, 0.26)});
+                border:1px dashed {_mix(p.border, p.accent, 0.32)}; border-radius:16px;
             }}
-            QFrame#emptyInline {{ background:{p.surface_alt}; border:none; border-radius:10px; }}
+            QFrame#emptyInline {{ background:{step_bg}; border:1px solid {p.border}; border-radius:12px; }}
+            QFrame#reportEmpty {{ background:transparent; border:1px dashed {_mix(p.border, p.accent, 0.24)}; border-radius:14px; }}
+            QFrame#automationTimePlate {{ background:{plate_bg}; border:1px solid {stat_border}; border-radius:12px; }}
+            QLabel#emptySeal, QLabel#emptyInlineIcon, QLabel#reportEmptyIcon {{
+                background:{p.accent_soft}; color:{on_soft}; border:1px solid {stat_border}; border-radius:12px;
+            }}
             QLabel#tileBadge {{
-                background:{p.accent_soft}; color:{p.accent_on_soft or p.accent}; border-radius:10px;
+                background:{p.accent_soft}; color:{on_soft}; border-radius:12px;
             }}
-            QLabel#sceneName {{ color:{p.text}; font-size:{px(14)}px; font-weight:700; }}
+            QLabel#sceneKicker {{ color:{p.accent}; font-size:{px(9)}px; font-weight:700; letter-spacing:1.1px; }}
+            QLabel#sceneName {{ color:{p.text}; font-family:"Noto Serif SC","Source Han Serif SC","STSong","SimSun"; font-size:{px(18)}px; font-weight:700; }}
             QLabel#sceneDesc {{ color:{p.text_secondary}; font-size:{px(11.5)}px; }}
-            QLabel#sceneSteps {{ color:{p.text_secondary}; font-size:{px(11.5)}px; }}
+            QLabel#sceneSteps {{
+                color:{p.text_secondary}; background:{step_bg}; border:1px solid {p.border};
+                border-radius:10px; padding:8px 11px; font-size:{px(11.3)}px;
+            }}
+            QLabel#sceneDoubleHint {{ color:{p.text_tertiary}; font-size:{px(9.5)}px; }}
+            QLabel#automationTime {{ color:{on_soft}; font-size:{px(17)}px; font-weight:700; }}
+            QLabel#automationTimeCaption {{ color:{p.text_secondary}; font-size:{px(9)}px; }}
+            QLabel#automationRun {{ color:{p.text}; font-size:{px(12)}px; font-weight:600; }}
+            QLabel#automationNext {{ color:{p.accent}; font-size:{px(11.5)}px; font-weight:600; }}
             QLabel#scheduleText {{ color:{p.text}; font-size:{px(13)}px; font-weight:600; }}
-            QLabel#mutedText {{ color:{p.text_tertiary}; font-size:{px(11)}px; }}
-            QLabel#emptyTitle {{ color:{p.text}; font-size:{px(14)}px; font-weight:600; }}
+            QLabel#mutedText {{ color:{p.text_tertiary}; font-size:{px(10.5)}px; }}
+            QLabel#emptyKicker {{ color:{p.accent}; font-size:{px(9.5)}px; font-weight:700; letter-spacing:1px; }}
+            QLabel#emptyTitle {{ color:{p.text}; font-family:"Noto Serif SC","Source Han Serif SC","STSong","SimSun"; font-size:{px(18)}px; font-weight:700; }}
             QLabel#emptyHint {{ color:{p.text_secondary}; font-size:{px(11.5)}px; }}
             QPushButton#scenesPrimary {{
-                background:{p.accent}; color:{p.accent_text}; border:none; border-radius:8px;
-                padding:7px 15px; font-weight:600; min-height:18px; max-height:18px;
+                background:{p.accent}; color:{p.accent_text}; border:none; border-radius:9px;
+                padding:7px 17px; font-weight:700; min-height:18px; max-height:18px;
             }}
             QPushButton#scenesPrimary:hover {{ background:{p.primary_hover}; }}
             QPushButton#scenesPrimary:pressed {{ background:{p.primary_pressed}; }}
             QPushButton#scenesPrimary:disabled {{ background:{p.surface_alt}; color:{p.text_tertiary}; }}
             QPushButton#scenesSecondary {{
-                background:{p.surface}; color:{p.text}; border:1px solid {p.border}; border-radius:8px;
-                padding:6px 11px; min-height:18px; max-height:18px;
+                background:{p.surface}; color:{p.text_secondary}; border:1px solid {p.border}; border-radius:9px;
+                padding:6px 12px; min-height:18px; max-height:18px; font-weight:600;
             }}
-            QPushButton#scenesSecondary:hover {{ border-color:{p.accent}; color:{p.accent}; }}
+            QPushButton#scenesSecondary:hover {{ border-color:{p.accent}; color:{p.accent}; background:{p.surface_hover}; }}
             QPushButton#scenesSecondary:disabled {{ color:{p.text_tertiary}; border-color:{p.border}; }}
             QPushButton#scenesDanger {{
-                background:{p.surface}; color:{p.danger}; border:1px solid {p.danger}; border-radius:8px;
-                padding:6px 11px; min-height:18px; max-height:18px;
+                background:{p.surface}; color:{p.danger}; border:1px solid {p.danger}; border-radius:9px;
+                padding:6px 12px; min-height:18px; max-height:18px; font-weight:600;
             }}
             QPushButton#scenesDanger:hover {{ background:{p.danger_soft}; }}
-            QPushButton#scenesIcon {{ background:transparent; border:none; border-radius:7px; padding:4px; }}
-            QPushButton#scenesIcon:hover {{ background:{p.surface_hover}; }}
+            QPushButton#scenesIcon {{ background:transparent; border:none; border-radius:8px; padding:4px; }}
+            QPushButton#scenesIcon:hover {{ background:{p.accent_soft}; }}
             QPushButton#scenesIcon:disabled {{ background:transparent; }}
             QPushButton#toggleOn, QPushButton#toggleOff {{
-                border-radius:12px; padding:4px 12px; font-size:{px(11)}px; font-weight:600; min-height:17px; max-height:17px;
+                border-radius:13px; padding:4px 12px; font-size:{px(10.5)}px; font-weight:700; min-height:17px; max-height:17px;
             }}
-            QPushButton#toggleOn {{ background:{p.accent_soft}; color:{p.accent_on_soft or p.accent}; border:1px solid {p.accent}; }}
-            QPushButton#toggleOff {{ background:{p.surface_alt}; color:{p.text_tertiary}; border:1px solid {p.border}; }}
+            QPushButton#toggleOn {{ background:{p.accent_soft}; color:{on_soft}; border:1px solid {p.accent}; }}
+            QPushButton#toggleOff {{ background:{p.surface_alt}; color:{p.text_secondary}; border:1px solid {p.border}; }}
             QComboBox#scenesCombo {{
                 background:{p.surface}; color:{p.text}; border:1px solid {p.border};
-                border-radius:8px; padding:5px 10px; min-height:22px;
+                border-radius:9px; padding:5px 11px; min-height:22px;
             }}
             QComboBox#scenesCombo:focus {{ border:1px solid {p.accent}; }}
             QComboBox#scenesCombo QAbstractItemView {{
@@ -305,6 +430,7 @@ class ScenesPage(QWidget):
             QLabel#warningBadge {{ color:{p.accent}; font-size:{px(12)}px; font-weight:700; }}
             QLabel#okMark {{ color:{good}; font-size:{px(13)}px; font-weight:700; }}
             QLabel#failMark {{ color:{p.danger}; font-size:{px(13)}px; font-weight:700; }}
+            QLabel#reportTitle {{ color:{p.text_secondary}; font-size:{px(10.5)}px; }}
             QLabel#reportItemTitle {{ color:{p.text}; font-size:{px(12)}px; font-weight:600; }}
             QLabel#reportMessage {{ color:{p.text_secondary}; font-size:{px(11)}px; }}
             """
@@ -318,10 +444,17 @@ class ScenesPage(QWidget):
         self.refresh_data()
 
     def refresh_data(self) -> None:
+        self._refresh_overview()
         self._render_scenes()
         self._render_automations()
         self._render_report()
         self._refresh_startup_notice()
+
+    def _refresh_overview(self) -> None:
+        scenes = len(self.store.scenes)
+        enabled = sum(1 for item in self.store.automations if item.enabled)
+        self._hero_scene_value.setText(f"{scenes:02d}")
+        self._hero_auto_value.setText(f"{enabled:02d}")
 
     def _refresh_startup_notice(self) -> None:
         try:
@@ -374,25 +507,41 @@ class ScenesPage(QWidget):
         if not scenes:
             empty = QFrame()
             empty.setObjectName("emptyPanel")
+            empty.setMinimumHeight(224)
             box = QVBoxLayout(empty)
-            box.setContentsMargins(18, 16, 18, 16)
-            box.setSpacing(5)
+            box.setContentsMargins(30, 24, 30, 24)
+            box.setSpacing(6)
+            seal = QLabel("01")
+            seal.setObjectName("emptySeal")
+            seal.setFixedSize(54, 54)
+            seal.setAlignment(Qt.AlignCenter)
+            seal.setFont(QFont("Georgia", 17, QFont.Weight.DemiBold))
+            box.addWidget(seal, 0, Qt.AlignHCenter)
+            kicker = QLabel("从第一件小事开始")
+            kicker.setObjectName("emptyKicker")
+            kicker.setAlignment(Qt.AlignCenter)
+            box.addWidget(kicker)
             title = QLabel("把一个常用流程收成一个按钮")
             title.setObjectName("emptyTitle")
+            title.setAlignment(Qt.AlignCenter)
+            title.setWordWrap(True)
+            _serif(title)
+            box.addWidget(title)
             hint = QLabel("例如：启动工具 → 等待 5 秒 → 开始专注。失败时仍会继续后面的步骤，并在报告里说明原因。")
             hint.setObjectName("emptyHint")
             hint.setWordWrap(True)
+            hint.setAlignment(Qt.AlignCenter)
+            box.addWidget(hint)
+            box.addSpacing(6)
             create = QPushButton("新建第一个场景")
             create.setObjectName("scenesPrimary")
             create.setIcon(glyph_icon("plus", 15))
             create.setCursor(Qt.PointingHandCursor)
             create.clicked.connect(lambda checked=False: self._new_scene())
             row = QHBoxLayout()
+            row.addStretch(1)
             row.addWidget(create)
             row.addStretch(1)
-            box.addWidget(title)
-            box.addWidget(hint)
-            box.addSpacing(5)
             box.addLayout(row)
             self.scene_layout.addWidget(empty)
             self._sync_motion_driver()
@@ -411,43 +560,67 @@ class ScenesPage(QWidget):
             card.doubleClicked.connect(
                 lambda sid=scene.id: self._request_manual_run(sid)
             )
-            layout = QHBoxLayout(card)
-            layout.setContentsMargins(14, 11, 12, 11)
-            layout.setSpacing(11)
+            layout = QVBoxLayout(card)
+            layout.setContentsMargins(20, 17, 18, 13)
+            layout.setSpacing(12)
+
+            top = QHBoxLayout()
+            top.setSpacing(13)
             tile = QLabel()
             tile.setObjectName("tileBadge")
-            tile.setFixedSize(40, 40)
+            tile.setFixedSize(46, 46)
             tile.setAlignment(Qt.AlignCenter)
             tint, soft, _on_tint = themed_tint(scene.color)
             tile.setStyleSheet(f"background:{soft}; border-radius:12px;")
-            tile.setPixmap(glyph_icon(scene.icon, 21, tint).pixmap(21, 21))
-            layout.addWidget(tile, 0, Qt.AlignTop)
+            tile.setPixmap(glyph_icon(scene.icon, 23, tint).pixmap(23, 23))
+            top.addWidget(tile, 0, Qt.AlignTop)
 
             middle = QVBoxLayout()
-            middle.setSpacing(3)
+            middle.setSpacing(2)
+            kicker = QLabel(f"手动场景   /   {index + 1:02d}")
+            kicker.setObjectName("sceneKicker")
+            middle.addWidget(kicker)
             name = QLabel(scene.name)
             name.setObjectName("sceneName")
             name.setWordWrap(True)
+            _serif(name)
             middle.addWidget(name)
             if scene.description:
                 desc = QLabel(scene.description)
                 desc.setObjectName("sceneDesc")
                 desc.setWordWrap(True)
                 middle.addWidget(desc)
+            top.addLayout(middle, 1)
+
+            run = QPushButton("执行中…" if busy else "立即执行")
+            run.setObjectName("scenesPrimary")
+            run.setEnabled(not busy)
+            run.setMinimumWidth(110)
+            run.setAccessibleName(f"立即执行场景：{scene.name}")
+            run.setToolTip("正在执行另一个场景，等它结束后再试" if busy else "按顺序执行这个场景，不打断当前工作")
+            if not busy:
+                run.setIcon(glyph_icon("launch", 15, Theme.palette().accent_text))
+                run.setCursor(Qt.PointingHandCursor)
+                run.clicked.connect(lambda checked=False, sid=scene.id: self._request_manual_run(sid))
+            top.addWidget(run, 0, Qt.AlignTop)
+            layout.addLayout(top)
+
             steps = QLabel(
                 "\n".join(f"{i + 1}. {action_summary(action)}" for i, action in enumerate(scene.actions))
             )
             steps.setObjectName("sceneSteps")
             steps.setWordWrap(True)
             steps.setTextInteractionFlags(Qt.TextSelectableByMouse)
-            middle.addWidget(steps)
-            layout.addLayout(middle, 1)
+            layout.addWidget(steps)
 
-            side = QVBoxLayout()
-            side.setSpacing(7)
+            footer = QHBoxLayout()
+            footer.setSpacing(5)
+            double_hint = QLabel("双击卡片也能启动")
+            double_hint.setObjectName("sceneDoubleHint")
+            footer.addWidget(double_hint)
+            footer.addStretch(1)
             icons = QHBoxLayout()
             icons.setSpacing(2)
-            icons.addStretch(1)
             icons.addWidget(self._small_icon_button("up", "上移场景", lambda sid=scene.id: self._move_scene(sid, -1), index > 0))
             icons.addWidget(self._small_icon_button("down", "下移场景", lambda sid=scene.id: self._move_scene(sid, 1), index < total - 1))
             copy_button = QPushButton("复制")
@@ -460,18 +633,8 @@ class ScenesPage(QWidget):
             icons.addWidget(copy_button)
             icons.addWidget(self._small_icon_button("edit", "编辑场景", lambda sid=scene.id: self._edit_scene(sid)))
             icons.addWidget(self._small_icon_button("trash", "删除场景", lambda sid=scene.id: self._delete_scene(sid)))
-            side.addLayout(icons)
-            side.addStretch(1)
-            run = QPushButton("执行中…" if busy else "立即执行")
-            run.setObjectName("scenesPrimary")
-            run.setEnabled(not busy)
-            run.setToolTip("正在执行另一个场景，等它结束后再试" if busy else "按顺序执行这个场景，不打断当前工作")
-            if not busy:
-                run.setIcon(glyph_icon("launch", 15, Theme.palette().accent_text))
-                run.setCursor(Qt.PointingHandCursor)
-                run.clicked.connect(lambda checked=False, sid=scene.id: self._request_manual_run(sid))
-            side.addWidget(run)
-            layout.addLayout(side)
+            footer.addLayout(icons)
+            layout.addLayout(footer)
             self.scene_layout.addWidget(card)
             self._scene_cards.append(card)
             active = live is not None and live.get("scene_id") == scene.id
@@ -568,51 +731,80 @@ class ScenesPage(QWidget):
             empty = QFrame()
             empty.setObjectName("emptyInline")
             row = QHBoxLayout(empty)
-            row.setContentsMargins(13, 10, 13, 10)
+            row.setContentsMargins(16, 13, 16, 13)
+            row.setSpacing(12)
+            seal = QLabel()
+            seal.setObjectName("emptyInlineIcon")
+            seal.setFixedSize(38, 38)
+            seal.setAlignment(Qt.AlignCenter)
+            seal.setPixmap(glyph_icon("clock", 18, Theme.palette().accent_on_soft or Theme.palette().accent).pixmap(18, 18))
+            row.addWidget(seal, 0, Qt.AlignVCenter)
+            copy = QVBoxLayout()
+            copy.setSpacing(2)
+            kicker = QLabel("还没有排期")
+            kicker.setObjectName("emptyKicker")
+            copy.addWidget(kicker)
             hint = QLabel(
                 "还没有定时任务。先编排一个场景，再让它按时间自动运行。"
                 if has_scenes
                 else "还没有场景。新建场景后，可以把它安排在指定时间自动运行。"
             )
-            hint.setObjectName("mutedText")
+            hint.setObjectName("emptyHint")
             hint.setWordWrap(True)
-            row.addWidget(hint)
+            copy.addWidget(hint)
+            row.addLayout(copy, 1)
             self.auto_layout.addWidget(empty)
             return
 
-        for item in automations:
-            card = self._automation_card(item)
+        for index, item in enumerate(automations):
+            card = self._automation_card(item, index)
             self.auto_layout.addWidget(card)
             self._auto_cards.append(card)
 
-    def _automation_card(self, item: Automation) -> QFrame:
+    def _automation_card(self, item: Automation, index: int = 0) -> QFrame:
         card = QFrame()
         card.setObjectName("automationCard")
         card.setAttribute(Qt.WA_StyledBackground, True)
         layout = QHBoxLayout(card)
-        layout.setContentsMargins(14, 10, 12, 10)
-        layout.setSpacing(11)
-        tile = QLabel()
-        tile.setObjectName("tileBadge")
-        tile.setFixedSize(38, 38)
-        tile.setAlignment(Qt.AlignCenter)
-        tile.setPixmap(glyph_icon("clock", 20, Theme.palette().accent_on_soft or Theme.palette().accent).pixmap(20, 20))
-        layout.addWidget(tile, 0, Qt.AlignTop)
+        layout.setContentsMargins(18, 15, 16, 15)
+        layout.setSpacing(16)
+
+        plate = QFrame()
+        plate.setObjectName("automationTimePlate")
+        plate.setMinimumWidth(134)
+        plate_layout = QVBoxLayout(plate)
+        plate_layout.setContentsMargins(12, 11, 12, 10)
+        plate_layout.setSpacing(1)
+        schedule = QLabel(item.schedule_text)
+        schedule.setObjectName("automationTime")
+        schedule.setWordWrap(True)
+        schedule.setAlignment(Qt.AlignCenter)
+        _serif(schedule)
+        plate_layout.addWidget(schedule)
+        time_caption = QLabel("本地时间触发")
+        time_caption.setObjectName("automationTimeCaption")
+        time_caption.setAlignment(Qt.AlignCenter)
+        plate_layout.addWidget(time_caption)
+        layout.addWidget(plate, 0, Qt.AlignVCenter)
 
         middle = QVBoxLayout()
-        middle.setSpacing(3)
+        middle.setSpacing(2)
+        kicker = QLabel(f"定时任务   /   {index + 1:02d}")
+        kicker.setObjectName("sceneKicker")
+        middle.addWidget(kicker)
         name = QLabel(item.name)
         name.setObjectName("sceneName")
         name.setWordWrap(True)
+        _serif(name)
         middle.addWidget(name)
         scene = self.store.scene(item.scene_id)
         scene_name = scene.name if scene is not None else "场景已不存在"
-        schedule = QLabel(f"{item.schedule_text}  ·  运行「{scene_name}」")
-        schedule.setObjectName("scheduleText")
-        schedule.setWordWrap(True)
-        middle.addWidget(schedule)
+        linked = QLabel(f"运行「{scene_name}」")
+        linked.setObjectName("automationRun")
+        linked.setWordWrap(True)
+        middle.addWidget(linked)
         next_label = QLabel(f"下次触发：{next_run_text(item)}")
-        next_label.setObjectName("scheduleText")
+        next_label.setObjectName("automationNext")
         next_label.setWordWrap(True)
         middle.addWidget(next_label)
         result_names = {
@@ -634,7 +826,7 @@ class ScenesPage(QWidget):
         layout.addLayout(middle, 1)
 
         side = QVBoxLayout()
-        side.setSpacing(5)
+        side.setSpacing(8)
         toggle = QPushButton("已启用" if item.enabled else "已暂停")
         toggle.setObjectName("toggleOn" if item.enabled else "toggleOff")
         toggle.setCheckable(True)
@@ -643,10 +835,10 @@ class ScenesPage(QWidget):
         toggle.setAccessibleName(f"{item.name}：{'已启用' if item.enabled else '已暂停'}")
         toggle.setCursor(Qt.PointingHandCursor)
         toggle.clicked.connect(lambda checked, aid=item.id: self._toggle_automation(aid, checked))
-        side.addWidget(toggle)
+        side.addWidget(toggle, 0, Qt.AlignRight)
+        side.addStretch(1)
         buttons = QHBoxLayout()
         buttons.setSpacing(2)
-        buttons.addStretch(1)
         buttons.addWidget(self._small_icon_button("edit", "编辑定时任务", lambda aid=item.id: self._edit_automation(aid)))
         buttons.addWidget(self._small_icon_button("trash", "删除定时任务", lambda aid=item.id: self._delete_automation(aid)))
         side.addLayout(buttons)
@@ -771,12 +963,25 @@ class ScenesPage(QWidget):
         self._rendered_step_count = 0
         if not self.reports:
             empty = QFrame()
-            empty.setObjectName("emptyInline")
-            box = QHBoxLayout(empty)
-            box.setContentsMargins(13, 10, 13, 10)
+            empty.setObjectName("reportEmpty")
+            empty.setMinimumHeight(112)
+            box = QVBoxLayout(empty)
+            box.setContentsMargins(20, 16, 20, 17)
+            box.setSpacing(4)
+            seal = QLabel("记")
+            seal.setObjectName("reportEmptyIcon")
+            seal.setFixedSize(38, 38)
+            seal.setAlignment(Qt.AlignCenter)
+            seal.setFont(QFont("SimSun", 16, QFont.Weight.DemiBold))
+            box.addWidget(seal, 0, Qt.AlignHCenter)
+            kicker = QLabel("过程与结果，都会留在这里")
+            kicker.setObjectName("emptyKicker")
+            kicker.setAlignment(Qt.AlignCenter)
+            box.addWidget(kicker)
             hint = QLabel("还没有执行记录。点上面的「立即执行」，每一步的结果都会留在这里。")
-            hint.setObjectName("mutedText")
+            hint.setObjectName("emptyHint")
             hint.setWordWrap(True)
+            hint.setAlignment(Qt.AlignCenter)
             box.addWidget(hint)
             self.report_layout.addWidget(empty)
             self._sync_motion_driver()
@@ -868,8 +1073,8 @@ class ScenesPage(QWidget):
         card.setObjectName("reportCard")
         card.setAttribute(Qt.WA_StyledBackground, True)
         outer = QVBoxLayout(card)
-        outer.setContentsMargins(16, 13, 15, 13)
-        outer.setSpacing(8)
+        outer.setContentsMargins(18, 15, 16, 14)
+        outer.setSpacing(9)
 
         running = self._live_report is report
         skipped = bool(report.get("skipped"))
