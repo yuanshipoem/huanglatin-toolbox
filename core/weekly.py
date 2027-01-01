@@ -1410,7 +1410,11 @@ def merge_weekly_payload(local: Mapping[str, Any], incoming: Mapping[str, Any]) 
         for payload in (local, incoming)
         if _finite_number(value := payload.get("capture_after"))
     ]
-    capture_after = max(cutoffs) if cutoffs else 0.0
+    # capture_after 是“从何时开始计入”的边界，不是最后处理到某个事件的水位。
+    # 另一台设备可能已经记下原始事件，却还没来得及写入周账本；合并时若取
+    # max，本机更晚的清除/重启边界会永久跳过这些事件。取 min 让下一次
+    # capture_* 用合并后的原始记录重放并补齐；日汇总只取 max，不会重复相加。
+    capture_after = min(cutoffs) if cutoffs else 0.0
 
     baseline: Dict[str, Dict[str, Any]] = {}
     for payload in (incoming, local):

@@ -1,0 +1,30 @@
+# 冻结的正式发布环境（Windows x64 / CPython 3.12，2026-12-31）。
+# 升级任何依赖后，重新安装并在干净环境运行全量测试与打包烟测，再更新此文件。
+PySide6_Essentials==6.12.1
+altgraph==0.17.5
+colorama==0.4.6
+comtypes==1.5.1
+iniconfig==2.3.1
+packaging==26.4
+pefile==2024.8.26
+pluggy==1.7.0
+psutil==7.2.2
+Pygments==2.21.0
+pyinstaller==6.22.3
+pyinstaller-hooks-contrib==2026.11
+pytest==9.2.0
+pytest-qt==4.5.0
+pywin32-ctypes==0.2.3
+setuptools==84.2.1
+shiboken6==6.12.1
+typing_extensions==4.16.0
+uiautomation==2.0.29
+winrt-runtime==4.2.1
+winrt-Windows.ApplicationModel==4!10.0.28000.3231
+winrt-Windows.Data.Xml.Dom==4!10.0.28000.3231
+winrt-Windows.Foundation==4!10.0.28000.3231
+winrt-Windows.Foundation.Collections==4!10.0.28000.3231
+winrt-Windows.Storage.Streams==4!10.0.28000.3231
+winrt-Windows.UI.Notifications==4!10.0.28000.3231
+winrt-Windows.UI.Notifications.Management==4!10.0.28000.3231
+zstandard==0.26.0

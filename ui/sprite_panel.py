@@ -679,6 +679,18 @@ class SpritePanel(QDialog):
         header_layout.addLayout(right, 1)
         root.addWidget(header)
 
+        self.storage_warning = QLabel("")
+        self.storage_warning.setObjectName("spriteStorageWarning")
+        self.storage_warning.setWordWrap(True)
+        self.storage_warning.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        p = Theme.palette()
+        self.storage_warning.setStyleSheet(
+            f"color:{p.danger}; background:{p.danger_soft}; border:1px solid {p.danger}; "
+            f"border-radius:8px; padding:8px 10px; font-size:{Theme.px(TYPE['badge'])}px;"
+        )
+        self.storage_warning.hide()
+        root.addWidget(self.storage_warning)
+
         self.tabs = QTabWidget()
         self.tabs.setUsesScrollButtons(False)
         self.tabs.tabBar().setExpanding(True)
@@ -1207,6 +1219,9 @@ class SpritePanel(QDialog):
 
     def update_snapshot(self, snapshot: Dict[str, Any], name: str = "") -> None:
         self._snapshot = dict(snapshot or {})
+        warning = str(self._snapshot.get("storage_warning") or "").strip()
+        self.storage_warning.setText(warning)
+        self.storage_warning.setVisible(bool(warning))
         if name:
             self._name = str(name)
         if self.name_edit.text().strip() != self._name and not self.name_edit.hasFocus():

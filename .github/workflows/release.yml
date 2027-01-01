@@ -4,33 +4,39 @@ on:
   push:
     tags:
       - "v*"
-  workflow_dispatch:
 
+# 构建任务只读；只有校验产物后的独立发布任务可以写 Release。
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build:
     runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
     env:
       PYTHONUTF8: "1"
       QT_QPA_PLATFORM: offscreen
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements-dev.txt -r requirements-build.txt
+      - name: Install locked release dependencies
+        run: python -m pip install --disable-pip-version-check -r requirements-release.txt
 
       - name: Verify tag matches APP_VERSION
-        if: startsWith(github.ref, 'refs/tags/')
         shell: pwsh
         run: |
           $version = python -c "import sys; sys.path.insert(0, '.'); from core.models import APP_VERSION; print(APP_VERSION)"
@@ -51,21 +57,23 @@ jobs:
           choco install innosetup -y --no-progress
           $iscc = Get-ChildItem "${env:ProgramFiles(x86)}\Inno Setup *\ISCC.exe" -ErrorAction SilentlyContinue |
             Sort-Object FullName -Descending | Select-Object -First 1
-          if ($iscc) {
-            "HUANGLATIN_ISCC=$($iscc.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8NoBOM
+          if (-not $iscc) {
+            Write-Error "找不到 Inno Setup 的 ISCC.exe"
+            exit 1
           }
+          "HUANGLATIN_ISCC=$($iscc.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8NoBOM
 
-      - name: Decode signing certificate
+      - name: Decode required signing certificate
         shell: pwsh
         env:
           SIGN_B64: ${{ secrets.HUANGLATIN_SIGN_CERT_BASE64 }}
         run: |
           if ([string]::IsNullOrWhiteSpace($env:SIGN_B64)) {
-            Write-Host "未配置签名证书，本次生成未签名构建"
-            exit 0
+            Write-Error "未配置 HUANGLATIN_SIGN_CERT_BASE64，拒绝生成未签名正式版本"
+            exit 1
           }
           $path = Join-Path $env:RUNNER_TEMP "huanglatin-signing.pfx"
-          [IO.File]::WriteAllBytes($path, [Convert]::FromBase64String($env.SIGN_B64))
+          [IO.File]::WriteAllBytes($path, [Convert]::FromBase64String($env:SIGN_B64))
           "HUANGLATIN_SIGN_CERT=$path" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8NoBOM
 
       - name: Build release
@@ -78,22 +86,74 @@ jobs:
             Write-Error "未配置 HUANGLATIN_UPDATE_SIGNING_KEY，拒绝发布无法自动更新的版本"
             exit 1
           }
-          $cert = Join-Path $env:RUNNER_TEMP "huanglatin-signing.pfx"
-          if (Test-Path $cert) {
-            python tools/build_release.py --require-sign --require-update-signing
-          } else {
-            Write-Warning "未配置签名证书，本次生成未签名构建"
-            python tools/build_release.py --skip-sign --require-update-signing
-          }
+          python tools/build_release.py --require-sign --require-update-signing
 
       - name: Verify signed update manifest
-        if: startsWith(github.ref, 'refs/tags/')
         shell: pwsh
         run: |
           python tools/verify_update_manifest.py --manifest dist/update-manifest.json --asset dist/HuangLatinToolbox.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $version = python -c "import sys; sys.path.insert(0, '.'); from core.models import APP_VERSION; print(APP_VERSION)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $files = @(
+            "dist/黄拉丁工具箱.exe",
+            "dist/HuangLatinToolbox.exe",
+            "dist/HuangLatinToolbox-Setup-$version.exe"
+          )
+          foreach ($file in $files) {
+            $sig = Get-AuthenticodeSignature -FilePath $file
+            if ($sig.Status -ne "Valid") {
+              Write-Error "$file 的 Authenticode 签名无效：$($sig.Status)"
+              exit 1
+            }
+          }
+          $expected = Get-Content "dist/SHA256SUMS.txt" -Encoding utf8
+          $manifest = Get-Content "dist/update-manifest.json" -Raw -Encoding utf8 | ConvertFrom-Json
+          $assetLine = $expected | Where-Object { $_ -match '  HuangLatinToolbox\.exe$' }
+          if (-not $assetLine -or $assetLine.Split()[0] -ne $manifest.asset.sha256) {
+            Write-Error "SHA256SUMS.txt 与 update-manifest.json 的程序摘要不一致"
+            exit 1
+          }
+
+      - name: Smoke packaged executable
+        shell: pwsh
+        run: python tools/smoke_release.py --exe "dist/黄拉丁工具箱.exe" --timeout 75
+
+      - name: Locate previous official installer for upgrade smoke
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $releases = gh release list --exclude-drafts --exclude-pre-releases --limit 30 --json tagName,isDraft,isPrerelease | ConvertFrom-Json
+          $previous = $releases | Where-Object {
+            $_.tagName -like "v*" -and $_.tagName -ne "${{ github.ref_name }}" -and -not $_.isDraft -and -not $_.isPrerelease
+          } | Select-Object -First 1
+          if (-not $previous) {
+            Write-Error "找不到可验证跨版本升级的上一份正式安装包"
+            exit 1
+          }
+          $dir = Join-Path $env:RUNNER_TEMP "huanglatin-previous-release"
+          New-Item -ItemType Directory -Path $dir -Force | Out-Null
+          gh release download $previous.tagName --pattern "HuangLatinToolbox-Setup-*.exe" --dir $dir
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $old = Get-ChildItem -LiteralPath $dir -Filter "HuangLatinToolbox-Setup-*.exe" | Select-Object -First 1
+          if (-not $old) {
+            Write-Error "$($previous.tagName) 没有可用的安装包附件"
+            exit 1
+          }
+          "HUANGLATIN_PREVIOUS_INSTALLER=$($old.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8NoBOM
+
+      - name: Smoke real install, upgrade and uninstall
+        shell: pwsh
+        run: |
+          $version = python -c "import sys; sys.path.insert(0, '.'); from core.models import APP_VERSION; print(APP_VERSION)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/smoke_installer.py --installer "dist/HuangLatinToolbox-Setup-$version.exe" --expected-version "$version" --previous-installer "$env:HUANGLATIN_PREVIOUS_INSTALLER"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: huanglatin-toolbox-windows
           path: |
@@ -102,15 +162,51 @@ jobs:
             dist/HuangLatinToolbox.exe
             dist/SHA256SUMS.txt
             dist/update-manifest.json
-          if-no-files-found: warn
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Preserve failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-failure-diagnostics-${{ github.run_attempt }}
+          path: |
+            .pytest_cache/v/cache/lastfailed
+            build/**/*.txt
+            dist/*.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check out release notes
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Download verified files
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: huanglatin-toolbox-windows
+          path: release-files
 
       - name: Create GitHub release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
-        with:
-          body_path: docs/release-notes.md
-          files: |
-            dist/HuangLatinToolbox-Setup-*.exe
-            dist/HuangLatinToolbox.exe
-            dist/SHA256SUMS.txt
-            dist/update-manifest.json
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          gh release create "$GITHUB_REF_NAME" \
+            --verify-tag \
+            --title "黄拉丁工具箱 $version" \
+            --notes-file docs/release-notes.md \
+            release-files/HuangLatinToolbox-Setup-*.exe \
+            release-files/HuangLatinToolbox.exe \
+            release-files/SHA256SUMS.txt \
+            release-files/update-manifest.json

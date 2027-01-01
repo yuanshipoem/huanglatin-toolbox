@@ -20,7 +20,7 @@ from .state import StateStore
 from .storage import atomic_write_json, quarantine, read_json_object
 
 # 版本号：关于面板与标题栏读取同一处，避免多处手改不一致
-APP_VERSION = "1.5.13"
+APP_VERSION = "1.5.14"
 
 # 使用记录的容量上限：只留最近的明细，避免 user_tools.json 无限膨胀
 ACTIVITY_LIMIT = 800
@@ -58,6 +58,7 @@ class Tool:
     detail: str = ""       # 详细介绍，卡片悬浮框展示（可多行）
     favorite: bool = False  # 收藏置顶：显示时排在同分类其它工具之前
     section_id: str = ""   # 所属分栏；空字符串表示“未分栏”
+    needs_confirmation: bool = False  # 从备份/清单新导入的可执行项，须本人确认一次
 
     @property
     def is_ready(self) -> bool:
@@ -85,6 +86,7 @@ class Tool:
             detail=str(data.get("detail") or ""),
             favorite=bool(data.get("favorite", False)),
             section_id=str(data.get("section_id") or ""),
+            needs_confirmation=bool(data.get("needs_confirmation", False)) and bool(data.get("path")),
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -100,6 +102,7 @@ class Tool:
             "detail": self.detail,
             "favorite": self.favorite,
             "section_id": self.section_id,
+            "needs_confirmation": bool(self.needs_confirmation),
         }
 
 

@@ -162,6 +162,8 @@ def launch_tool(tool: Tool) -> tuple[bool, str, int]:
 
     进程号用于使用记录统计这次使用的时长；取不到时为 0。
     """
+    if getattr(tool, "needs_confirmation", False):
+        return False, f"「{tool.name}」来自导入的清单，请先在主界面确认后再启动", 0
     if not tool.path:
         return False, "该工具尚未绑定程序，双击卡片即可选择可执行文件", 0
     program = Path(resolve_launch_path(tool.path))

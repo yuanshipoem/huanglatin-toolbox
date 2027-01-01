@@ -2552,6 +2552,14 @@ class MainWindow(QWidget):
         confirm = BackupImportDialog(info, self)
         if confirm.exec() != QDialog.Accepted:
             return None
+        # 小精灵扫描线程会写 sprite.json；先等它停下，再由 import_backup 持同一把
+        # 共享锁写入，避免导入刚完成就被后台的旧快照覆盖。
+        sprite_thread = self._sprite_thread
+        if sprite_thread is not None:
+            sprite_thread.stop()
+            if sprite_thread.isRunning():
+                return False, "小精灵后台任务还没有停下，本次没有导入；请稍后再试。", False
+            self._sprite_thread = None
         try:
             result = import_backup(
                 data_dir,
@@ -2560,8 +2568,10 @@ class MainWindow(QWidget):
                 restore_clipboard=confirm.restore_clipboard,
             )
         except BackupError as exc:
+            self._sync_sprite_watch()
             return False, f"导入失败：{exc}", False
         except Exception as exc:
+            self._sync_sprite_watch()
             return False, f"导入失败：{exc}", False
         self._skip_save_on_quit = True
         self._restart_requested = True
@@ -3812,6 +3822,27 @@ class MainWindow(QWidget):
     # 工具管理
     # ------------------------------------------------------------------
 
+    def _confirm_imported_tool(self, tool: Tool) -> bool:
+        """导入清单里的可执行项只在本人看过程序与参数后放行一次。"""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Warning)
+        box.setWindowTitle("确认运行导入的工具")
+        box.setText(f"“{tool.name}”来自导入的工具清单。")
+        program = resolve_launch_path(tool.path) or str(tool.path or "")
+        arguments = str(tool.args or "（无）")
+        box.setInformativeText(
+            "请确认你信任下面这个程序，再允许它运行。\n\n"
+            f"程序：{program}\n"
+            f"参数：{arguments}\n\n"
+            "确认只会放行这一个工具；之后它像本机手动添加的工具一样启动。"
+        )
+        run_button = box.addButton("确认并运行", QMessageBox.AcceptRole)
+        cancel_button = box.addButton("取消", QMessageBox.RejectRole)
+        box.setDefaultButton(cancel_button)
+        box.setEscapeButton(cancel_button)
+        box.exec()
+        return box.clickedButton() is run_button
+
     def _on_launch(self, tool_id: str) -> None:
         found = self.catalog.find_tool(tool_id)
         if found is None:
@@ -3841,6 +3872,16 @@ class MainWindow(QWidget):
             path = resolve_launch_path(path) or path
             self.catalog.update_tool(tool_id, path=path, placeholder=False)
             tool.path = path
+            self._render_current_view()
+        if getattr(tool, "needs_confirmation", False):
+            if not self._confirm_imported_tool(tool):
+                self.toast.show_message(f"已取消启动“{tool.name}”", False)
+                return
+            tool.needs_confirmation = False
+            if not self.catalog.save():
+                tool.needs_confirmation = True
+                self.toast.show_message("确认状态没能保存，本次没有启动工具", False)
+                return
             self._render_current_view()
         ok, message, pid = launch_tool(tool)
         if ok:

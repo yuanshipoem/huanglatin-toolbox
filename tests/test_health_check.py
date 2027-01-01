@@ -46,3 +46,4 @@ def test_update_health_check_exits_cleanly_without_user_data(tmp_path: Path):
     receipt = cache / "health" / f"{token}.json"
     payload = json.loads(receipt.read_text(encoding="utf-8"))
     assert payload["token"] == token and payload["ok"] is True and payload["pid"] > 0
+    assert payload["parent_pid"] > 0 and payload["parent_pid"] != payload["pid"]

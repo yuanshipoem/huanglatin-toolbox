@@ -1009,7 +1009,10 @@ class ToolCard(QFrame):
     def _show_tip(self) -> None:
         if not self.hovered or not _CARD_TIPS_ENABLED:
             return
-        state = {"ready": "已就绪", "missing": "路径失效"}.get(self.tool.path_state, "待绑定")
+        if getattr(self.tool, "needs_confirmation", False) and self.tool.path_state == "ready":
+            state = "待确认（双击查看程序并确认）"
+        else:
+            state = {"ready": "已就绪", "missing": "路径失效"}.get(self.tool.path_state, "待绑定")
         meta = f"{self.category.name} · {state}"
         _show_card_tip(
             self.tool,
@@ -1267,6 +1270,8 @@ class ToolCard(QFrame):
 
     def _status_info(self, p) -> Tuple[str, QColor, QColor]:
         state = self.tool.path_state
+        if state == "ready" and getattr(self.tool, "needs_confirmation", False):
+            return "待确认", QColor(p.accent_soft), QColor(p.accent_on_soft or p.accent)
         if state == "ready":
             return "已就绪", QColor(p.accent_soft), QColor(p.accent_on_soft or p.accent)
         if state == "missing":

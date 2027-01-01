@@ -19,8 +19,12 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
 
-def atomic_write_json(path: str | Path, payload: Any) -> None:
-    """原子写入 JSON：先写 .tmp 并落盘，再替换目标文件，旧版本留成 .bak。"""
+def atomic_write_json(path: str | Path, payload: Any, *, keep_backup: bool = True) -> None:
+    """原子写入 JSON：先写 .tmp 并落盘，再替换目标文件。
+
+    普通数据默认把旧版本留成 .bak；剪贴板等敏感数据传 keep_backup=False，
+    避免过期/自动淘汰后旧明文又躺到备份里。
+    """
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_name(target.name + ".tmp")
@@ -32,7 +36,7 @@ def atomic_write_json(path: str | Path, payload: Any) -> None:
         # 不 fsync 的话，断电时可能"替换成功但内容还在页缓存里"
         os.fsync(handle.fileno())
 
-    if target.exists():
+    if keep_backup and target.exists():
         try:
             shutil.copy2(target, backup)
         except OSError:
@@ -48,6 +52,10 @@ def quarantine(path: str | Path) -> Optional[Path]:
         return None
     stamp = time.strftime("%Y%m%d-%H%M%S")
     target = source.with_name(f"{source.stem}.corrupt-{stamp}{source.suffix}")
+    counter = 2
+    while target.exists():
+        target = source.with_name(f"{source.stem}.corrupt-{stamp}-{counter}{source.suffix}")
+        counter += 1
     try:
         source.replace(target)
     except OSError:

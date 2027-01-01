@@ -9,7 +9,7 @@ from typing import Any, Iterable, List, Optional, Tuple
 
 from PySide6.QtCore import QThread, Signal
 
-from core.sprite import SpriteTracker, sprite_file_for_data_dir
+from core.sprite import SpriteStorageError, SpriteTracker, sprite_file_for_data_dir
 
 SPRITE_SCAN_SECONDS = 30.0
 
@@ -206,6 +206,13 @@ class SpriteWatchThread(QThread):
                     activity_until=self._activity(),
                     daily_goal=self._daily_goal_value(),
                 )
+            except SpriteStorageError as exc:
+                # 账本损坏时 tracker 已是只读预览。继续把受限快照和警告送到界面，
+                # 让用户知道原文件被另存到了哪里，而不是悄悄显示一只全新小精灵。
+                snapshot = tracker.snapshot(
+                    time.time(), daily_goal=self._daily_goal_value()
+                )
+                snapshot["storage_warning"] = str(exc)
             except Exception:
                 snapshot = None
             if not self._running:

@@ -357,8 +357,10 @@ def main() -> int:
         store.flush()
         store.record("第二条", "", "测试")
         store.flush()
-        assert backup.exists(), "第二次落盘应产生 .bak，才能复现清理场景"
-        assert "敏感口令-AAA" in backup.read_text(encoding="utf-8")
+        assert not backup.exists(), "剪贴板落盘不应再生成保留旧明文的 .bak"
+        assert not tmp.exists(), "落盘完成后不应残留 .tmp"
+        # 模拟旧版本遗留的明文备份；清空历史时必须一起清掉。
+        backup.write_text('{"items":[{"text":"旧版残留"}]}', encoding="utf-8")
         tmp.write_text("stale", encoding="utf-8")
         store.clear()
         assert not backup.exists(), "清空后 .bak 不应残留旧历史"

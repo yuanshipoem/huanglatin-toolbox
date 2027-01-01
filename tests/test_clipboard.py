@@ -20,17 +20,17 @@ def _store(tmp_path: Path, max_items: int = 100) -> ClipboardStore:
 
 def test_record_newest_first_dedup_and_limit(qapp, tmp_path: Path):
     store = _store(tmp_path, max_items=3)
-    store.record("first", "", "")
-    store.record("second", "", "")
-    store.record("third", "", "")
-    store.record("fourth", "", "")
+    store.record("first", "", "记事本")
+    store.record("second", "", "记事本")
+    store.record("third", "", "记事本")
+    store.record("fourth", "", "记事本")
     store.flush()
 
     assert [it["text"] for it in store.items] == ["fourth", "third", "second"]
-    assert store.record("fourth", "", "") is None
+    assert store.record("fourth", "", "记事本") is None
     assert len(store.items) == 3
 
-    store.record("fifth", "", "")
+    store.record("fifth", "", "记事本")
     assert [it["text"] for it in store.items] == ["fifth", "fourth", "third"]
 
 
@@ -50,16 +50,16 @@ def test_excluded_source_and_truncation(qapp, tmp_path: Path):
 
 def test_pin_moves_to_top_persists_and_survives_limits(qapp, tmp_path: Path):
     store = _store(tmp_path, max_items=3)
-    store.record("A", "", "")
-    store.record("B", "", "")
-    store.record("C", "", "")
+    store.record("A", "", "记事本")
+    store.record("B", "", "记事本")
+    store.record("C", "", "记事本")
 
     assert store.toggle_pin(2) is True  # A
     assert [it["text"] for it in store.items] == ["A", "C", "B"]
     assert store.pinned_count() == 1
 
-    store.record("D", "", "")
-    store.record("E", "", "")
+    store.record("D", "", "记事本")
+    store.record("E", "", "记事本")
     assert [it["text"] for it in store.items] == ["A", "E", "D"]
     assert store.pinned_count() == 1
     store.flush()
@@ -95,11 +95,13 @@ def test_expired_items_are_dropped_but_pinned_survive(qapp, tmp_path: Path):
 def test_clear_removes_plaintext_backups(qapp, tmp_path: Path):
     path = tmp_path / "clipboard_history.json"
     store = ClipboardStore(path)
-    store.record("第一段", "", "")
+    store.record("第一段", "", "记事本")
     store.flush()
-    store.record("第二段", "", "")
+    store.record("第二段", "", "记事本")
     store.flush()
-    assert (tmp_path / "clipboard_history.json.bak").exists()
+    # 新保存不再轮转出明文 .bak；即使用户目录里留有旧版本备份，清空也会删掉。
+    assert not (tmp_path / "clipboard_history.json.bak").exists()
+    (tmp_path / "clipboard_history.json.bak").write_text("old", encoding="utf-8")
     (tmp_path / "clipboard_history.json.tmp").write_text("{}", encoding="utf-8")
 
     store.clear()
@@ -112,7 +114,7 @@ def test_clear_removes_plaintext_backups(qapp, tmp_path: Path):
     assert ClipboardStore(path).items == []
 
 
-@pytest.mark.parametrize("source", ["", "Code"])
+@pytest.mark.parametrize("source", ["Code"])
 def test_empty_and_large_paste_sanity(qapp, tmp_path: Path, source: str):
     store = _store(tmp_path)
     store.record("   ", "", source)
@@ -181,3 +183,54 @@ def test_copy_sensitive_writes_clipboard_without_changing_history(qapp, tmp_path
     assert store.copy_sensitive("   ") is False
     store.flush()
     assert path.read_bytes() == before
+
+
+def test_excluded_content_stays_blocked_after_foreground_changes(qapp, tmp_path: Path):
+    """F01：密码管理器复制 → 工具箱粘贴面板成为前台，同一内容也不能再入账。"""
+    store = _store(tmp_path)
+    store.record("secret-token", "", "1Password 8 - 主密码")
+    assert store.items == []
+    store.record("secret-token", "", "黄拉丁工具箱 · 粘贴面板")
+    assert store.items == []
+    store.record("secret-token", "", "")
+    assert store.items == []
+    # 真正换了新内容，才解除内存里的拦截；拦截指纹本身不落盘。
+    store.record("公开的下一段", "", "记事本")
+    assert [it["text"] for it in store.items] == ["公开的下一段"]
+
+
+def test_unknown_source_and_excluded_image_fail_closed(qapp, tmp_path: Path):
+    store = ClipboardStore(tmp_path / "clipboard_history.json", images_enabled=True)
+    store.record("source unknown", "", "")
+    assert store.items == []
+    image = _png_bytes()
+    assert store.record_image(image, 4, 4, "") is False
+    assert store.record_image(image, 4, 4, "1Password 浏览器扩展") is False
+    assert store.record_image(image, 4, 4, "黄拉丁工具箱 · 粘贴面板") is False
+    assert store.items == []
+
+
+def test_automatic_cleanup_and_startup_leave_no_plaintext_backups(qapp, tmp_path: Path):
+    """F03：过期/超限后主文件与 .bak/.tmp 都不应残留旧明文。"""
+    path = tmp_path / "clipboard_history.json"
+    store = ClipboardStore(path, max_items=2)
+    legacy_bak = path.with_name(path.name + ".bak")
+    legacy_bak.write_text('{"old": "遗留明文"}', encoding="utf-8")
+    store = ClipboardStore(path, max_items=2)
+    assert not legacy_bak.exists()
+
+    store.record("sentinel-old", "", "记事本")
+    store.flush()
+    store.record("第二个", "", "记事本")
+    store.flush()
+    store.record("第三个", "", "记事本")  # 超限淘汰 sentinel-old
+    store.flush()
+    assert all("sentinel-old" not in it["text"] for it in store.items)
+    for name in (path.name, path.name + ".bak", path.name + ".tmp"):
+        sibling = path.with_name(name)
+        assert not sibling.exists() or "sentinel-old" not in sibling.read_text(encoding="utf-8")
+    # 即使手动伪造出旧备份，下一次正常保存也会清掉它。
+    legacy_bak.write_text('{"old": "sentinel-old"}', encoding="utf-8")
+    store.record("第四个", "", "记事本")
+    store.flush()
+    assert not legacy_bak.exists()

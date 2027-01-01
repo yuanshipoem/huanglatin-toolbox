@@ -10,6 +10,7 @@ import copy
 import hashlib
 import json
 import os
+import re
 import tempfile
 import time
 import zipfile
@@ -29,6 +30,12 @@ AUTO_EVERY_DAYS = 7
 AUTO_KEEP = 5
 MAX_MEMBER_BYTES = 48 * 1024 * 1024
 MAX_TOTAL_BYTES = 96 * 1024 * 1024
+MAX_MANIFEST_BYTES = 512 * 1024
+MAX_ARCHIVE_MEMBERS = 256
+MAX_COMPRESSION_RATIO = 200
+CLIPBOARD_IMAGE_DIR = "clipboard_images"
+_CLIPBOARD_IMAGE_RE = re.compile(r"^clipboard_images/[A-Za-z0-9_-]{1,128}\.png$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 CORE_FILES = (
     "user_tools.json",
@@ -51,6 +58,29 @@ MAX_DAY_RECORDS = 200
 
 class BackupError(Exception):
     """备份文件不可用或导入失败；消息直接给用户看。"""
+
+
+def _is_clipboard_image(name: str) -> bool:
+    return bool(_CLIPBOARD_IMAGE_RE.fullmatch(str(name or "")))
+
+
+def _atomic_write_bytes(path: Path, raw: bytes) -> None:
+    """同目录临时文件写完再替换；用于备份里的图片与导入回滚。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    temp_path = Path(temp_name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp_path, path)
+    except Exception:
+        try:
+            temp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 @dataclass
@@ -126,6 +156,27 @@ def _collect_files(data_dir: Path, include_clipboard: bool) -> Dict[str, bytes]:
         if total > MAX_TOTAL_BYTES:
             raise BackupError("本机数据超过备份大小上限，无法导出")
         files[name] = raw
+    if include_clipboard:
+        image_dir = data_dir / CLIPBOARD_IMAGE_DIR
+        if image_dir.is_dir():
+            try:
+                candidates = sorted(image_dir.iterdir(), key=lambda item: item.name)
+            except OSError as exc:
+                raise BackupError(f"读取剪贴板图片目录失败：{exc}") from exc
+            for path in candidates:
+                relative = f"{CLIPBOARD_IMAGE_DIR}/{path.name}"
+                if not _is_clipboard_image(relative) or not path.is_file():
+                    continue
+                try:
+                    raw = path.read_bytes()
+                except OSError as exc:
+                    raise BackupError(f"读取 {relative} 失败：{exc}") from exc
+                if len(raw) > MAX_MEMBER_BYTES:
+                    raise BackupError(f"{relative} 太大，无法放进备份")
+                total += len(raw)
+                if total > MAX_TOTAL_BYTES:
+                    raise BackupError("本机数据（含剪贴板图片）超过备份大小上限，无法导出")
+                files[relative] = raw
     if not files:
         raise BackupError("数据目录里还没有可以备份的内容")
     return files
@@ -298,15 +349,23 @@ def _read_archive(path: Path) -> Tuple[BackupInfo, Dict[str, bytes], Dict[str, A
     try:
         with zipfile.ZipFile(path) as zf:
             names = zf.namelist()
+            if len(names) != len(set(names)):
+                raise BackupError("备份中包含重复条目")
+            if len(names) > MAX_ARCHIVE_MEMBERS:
+                raise BackupError("备份里包含过多条目")
             if "manifest.json" not in names:
                 raise BackupError("这不是黄拉丁工具箱的备份文件（缺少 manifest）")
-            if len(names) > len(ALLOWED_FILES) + 1:
-                raise BackupError("备份里包含多余的条目")
+            manifest_info = zf.getinfo("manifest.json")
+            if manifest_info.flag_bits & 0x1:
+                raise BackupError("不支持加密的备份文件")
+            if manifest_info.file_size > MAX_MANIFEST_BYTES:
+                raise BackupError("备份清单异常大")
             try:
-                manifest_raw = zf.read("manifest.json")
-            except (OSError, zipfile.BadZipFile, KeyError) as exc:
+                with zf.open("manifest.json") as stream:
+                    manifest_raw = stream.read(MAX_MANIFEST_BYTES + 1)
+            except Exception as exc:
                 raise BackupError(f"读取备份清单失败：{exc}") from exc
-            if len(manifest_raw) > 512 * 1024:
+            if len(manifest_raw) > MAX_MANIFEST_BYTES:
                 raise BackupError("备份清单异常大")
             try:
                 manifest = json.loads(manifest_raw.decode("utf-8"))
@@ -332,44 +391,67 @@ def _read_archive(path: Path) -> Tuple[BackupInfo, Dict[str, bytes], Dict[str, A
                 if not isinstance(item, dict):
                     raise BackupError("备份清单中的文件条目不正确")
                 name = str(item.get("name") or "")
-                if name not in ALLOWED_FILES:
+                if name not in ALLOWED_FILES and not _is_clipboard_image(name):
                     raise BackupError(f"备份里包含未知文件：{name or '?'}")
                 if name in declared:
                     raise BackupError(f"备份清单重复列出：{name}")
+                expected_size = item.get("size")
+                expected_hash = item.get("sha256")
+                if type(expected_size) is not int or not (0 <= expected_size <= MAX_MEMBER_BYTES):
+                    raise BackupError(f"备份清单中 {name} 的大小不正确")
+                if not isinstance(expected_hash, str) or not _SHA256_RE.fullmatch(expected_hash):
+                    raise BackupError(f"备份清单中 {name} 的校验值不正确")
                 declared[name] = item
             archive_members = set(names) - {"manifest.json"}
             if archive_members != set(declared):
                 raise BackupError("备份清单与实际文件不一致")
-            includes_clipboard = bool(manifest.get("includes_clipboard"))
-            if any(name in CLIPBOARD_FILES for name in declared) and not includes_clipboard:
-                raise BackupError("备份包含剪贴板文件，但清单没有标注")
+            includes_clipboard_raw = manifest.get("includes_clipboard")
+            includes_clipboard = includes_clipboard_raw is True
+            has_clipboard_members = any(name in CLIPBOARD_FILES or _is_clipboard_image(name) for name in declared)
+            if has_clipboard_members and not includes_clipboard:
+                raise BackupError("备份包含剪贴板数据，但清单没有标注")
+            if any(_is_clipboard_image(name) for name in declared) and not any(
+                name in CLIPBOARD_FILES for name in declared
+            ):
+                raise BackupError("备份中的剪贴板图片缺少历史索引")
+            if sum(int(declared[name]["size"]) for name in declared) > MAX_TOTAL_BYTES:
+                raise BackupError("备份清单声明的解压大小超出限制")
             files: Dict[str, bytes] = {}
             total = 0
             for name in sorted(declared):
                 info = zf.getinfo(name)
+                if info.flag_bits & 0x1:
+                    raise BackupError("不支持加密的备份文件")
                 if info.file_size > MAX_MEMBER_BYTES:
                     raise BackupError(f"备份中的 {name} 超出大小限制")
+                if info.file_size > 1024 * 1024:
+                    if info.compress_size <= 0 or info.file_size / info.compress_size > MAX_COMPRESSION_RATIO:
+                        raise BackupError(f"备份中的 {name} 压缩比例异常")
                 try:
                     with zf.open(name) as stream:
                         raw = stream.read(MAX_MEMBER_BYTES + 1)
-                except (OSError, zipfile.BadZipFile, KeyError) as exc:
+                except Exception as exc:
                     raise BackupError(f"读取 {name} 失败：{exc}") from exc
                 if len(raw) > MAX_MEMBER_BYTES:
                     raise BackupError(f"备份中的 {name} 超出大小限制")
                 total += len(raw)
                 if total > MAX_TOTAL_BYTES:
                     raise BackupError("备份解压后超出大小限制")
-                expected_size = declared[name].get("size")
-                expected_hash = str(declared[name].get("sha256") or "")
-                if expected_size is not None and int(expected_size) != len(raw):
+                expected_size = declared[name]["size"]
+                expected_hash = declared[name]["sha256"]
+                if expected_size != len(raw):
                     raise BackupError(f"{name} 的大小与清单不一致")
                 if hashlib.sha256(raw).hexdigest() != expected_hash:
                     raise BackupError(f"{name} 的校验值不一致，文件可能损坏")
-                _read_json_bytes(raw, name)
+                if _is_clipboard_image(name):
+                    if not raw.startswith(b"\x89PNG\r\n\x1a\n"):
+                        raise BackupError(f"备份中的 {name} 不是有效的 PNG 图片")
+                else:
+                    _read_json_bytes(raw, name)
                 files[name] = raw
     except BackupError:
         raise
-    except (OSError, zipfile.BadZipFile, zipfile.LargeZipFile) as exc:
+    except Exception as exc:
         raise BackupError(f"无法读取备份：{exc}") from exc
 
     summary = manifest.get("summary")
@@ -479,13 +561,30 @@ def _merge_catalog(local: Dict[str, Any], incoming: Dict[str, Any]) -> Dict[str,
             if tid and tid in tools_by_id:
                 existing = tools_by_id[tid]
                 for key, value in incoming_tool.items():
-                    if key not in existing:
+                    if key not in existing and key not in {"path", "args", "needs_confirmation"}:
                         existing[key] = copy.deepcopy(value)
             else:
                 cloned_tool = copy.deepcopy(incoming_tool)
+                if cloned_tool.get("path"):
+                    cloned_tool["needs_confirmation"] = True
                 local_tools.append(cloned_tool)
                 if tid:
                     tools_by_id[tid] = cloned_tool
+    return result
+
+
+def _mark_imported_tools_untrusted(catalog: Dict[str, Any]) -> Dict[str, Any]:
+    """覆盖导入时，带程序的工具都必须由用户重新确认，不能自带可信标记。"""
+    result = copy.deepcopy(catalog)
+    categories = result.get("categories")
+    if not isinstance(categories, list):
+        return result
+    for category in categories:
+        if not isinstance(category, dict) or not isinstance(category.get("tools"), list):
+            continue
+        for tool in category["tools"]:
+            if isinstance(tool, dict):
+                tool["needs_confirmation"] = bool(tool.get("path"))
     return result
 
 
@@ -763,7 +862,7 @@ def import_backup(
     mode: str = "overwrite",
     restore_clipboard: bool = False,
 ) -> ImportResult:
-    """导入备份；导入前自动生成一份当前数据的安全备份。"""
+    """导入备份；先校验并生成安全备份，再串行提交，不留下半套文件。"""
     if mode not in ("overwrite", "merge"):
         raise ValueError("mode must be overwrite or merge")
     data_dir = Path(data_dir)
@@ -772,66 +871,148 @@ def import_backup(
     restore_names = [
         name
         for name in sorted(files)
-        if restore_clipboard or name not in CLIPBOARD_FILES
+        if restore_clipboard or (name not in CLIPBOARD_FILES and not _is_clipboard_image(name))
     ]
-    skipped_clipboard = any(name in CLIPBOARD_FILES for name in files) and not restore_clipboard
+    skipped_clipboard = any(
+        name in CLIPBOARD_FILES or _is_clipboard_image(name) for name in files
+    ) and not restore_clipboard
     if not restore_names:
         raise BackupError("备份里只有剪贴板历史，而你没有选择恢复它")
 
-    safety_path: Optional[Path] = None
-    try:
-        existing = _collect_files(data_dir, include_clipboard=True)
-    except BackupError:
-        existing = {}
-    if existing:
-        folder = backup_dir(data_dir)
-        folder.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-        safety_path = folder / f"pre-import-{stamp}{ARCHIVE_EXT}"
-        safety_path = export_backup(data_dir, safety_path, include_clipboard=True).path
+    from .sprite import _file_lock
 
-    restored: List[str] = []
-    for name in restore_names:
-        incoming = _read_json_bytes(files[name], name)
-        target = data_dir / name
-        if mode == "overwrite":
-            payload = incoming
-        else:
-            local_payload: Optional[Dict[str, Any]]
-            if target.exists():
-                local_payload, reason = read_json_object(target)
-                if local_payload is None:
-                    raise BackupError(f"本机 {name} 无法读取，已中止合并：{reason or '格式损坏'}")
-            else:
-                local_payload = None
-            if local_payload is None:
+    # 小精灵扫描线程每次读写都会取同一把锁并重新读盘。持有它直到提交完成，
+    # 可避免后台线程用导入前的旧状态覆盖新数据。
+    with _file_lock(data_dir / "sprite.json"):
+        existing_files = data_dir / "user_tools.json"
+        existing_clipboard = data_dir / "clipboard_history.json"
+        has_existing = any(
+            (data_dir / name).is_file() for name in ALLOWED_FILES
+        ) or any((data_dir / name).is_file() for name in files if _is_clipboard_image(name))
+        if not has_existing and not existing_files.exists() and not existing_clipboard.exists():
+            image_dir = data_dir / CLIPBOARD_IMAGE_DIR
+            has_existing = image_dir.is_dir() and any(
+                _is_clipboard_image(f"{CLIPBOARD_IMAGE_DIR}/{item.name}")
+                and item.is_file()
+                for item in image_dir.iterdir()
+            )
+
+        safety_path: Optional[Path] = None
+        if has_existing:
+            try:
+                existing = _collect_files(data_dir, include_clipboard=True)
+            except (BackupError, OSError) as exc:
+                raise BackupError(f"无法保存导入前的本机数据，已中止导入：{exc}") from exc
+            if existing:
+                folder = backup_dir(data_dir)
+                try:
+                    folder.mkdir(parents=True, exist_ok=True)
+                    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+                    safety_path = folder / f"pre-import-{stamp}{ARCHIVE_EXT}"
+                    counter = 2
+                    while safety_path.exists():
+                        safety_path = folder / f"pre-import-{stamp}-{counter}{ARCHIVE_EXT}"
+                        counter += 1
+                    safety_path = export_backup(data_dir, safety_path, include_clipboard=True).path
+                except (BackupError, OSError) as exc:
+                    raise BackupError(f"无法保存导入前的本机数据，已中止导入：{exc}") from exc
+
+        prepared: Dict[str, bytes] = {}
+        restored: List[str] = []
+        # 所有解析、合并和校验在写入第一个文件之前完成。
+        for name in restore_names:
+            if _is_clipboard_image(name):
+                prepared[name] = files[name]
+                restored.append(name)
+                continue
+            incoming = _read_json_bytes(files[name], name)
+            target = data_dir / name
+            if mode == "overwrite":
                 payload = incoming
-            elif name == "user_tools.json":
-                payload = _merge_catalog(local_payload, incoming)
-            elif name == "state.json":
-                payload = _merge_state(local_payload, incoming)
-            elif name == "hydration.json":
-                payload = _merge_hydration(local_payload, incoming)
-            elif name == "agent_activity.json":
-                payload = _merge_activity(local_payload, incoming)
-            elif name == "scenes.json":
-                payload = _merge_scenes(local_payload, incoming)
-            elif name == "weekly_report.json":
-                payload = _merge_weekly(local_payload, incoming)
-            elif name in CLIPBOARD_FILES:
-                payload = _merge_clipboard(local_payload, incoming) if name == "clipboard_history.json" else incoming
+                if name == "user_tools.json":
+                    payload = _mark_imported_tools_untrusted(incoming)
             else:
-                # 天气缓存是按机器/时间生成的缓存，合并时保留本机已有缓存
-                payload = incoming if not local_payload else local_payload
-        try:
-            data_dir.mkdir(parents=True, exist_ok=True)
-            atomic_write_json(target, payload)
-        except OSError as exc:
-            raise BackupError(f"写入 {name} 失败：{exc}") from exc
-        restored.append(name)
+                local_payload: Optional[Dict[str, Any]]
+                if target.exists():
+                    local_payload, reason = read_json_object(target)
+                    if local_payload is None:
+                        raise BackupError(f"本机 {name} 无法读取，已中止合并：{reason or '格式损坏'}")
+                else:
+                    local_payload = None
+                if local_payload is None:
+                    payload = incoming
+                    if name == "user_tools.json":
+                        payload = _mark_imported_tools_untrusted(incoming)
+                elif name == "user_tools.json":
+                    payload = _merge_catalog(local_payload, incoming)
+                elif name == "state.json":
+                    payload = _merge_state(local_payload, incoming)
+                elif name == "hydration.json":
+                    payload = _merge_hydration(local_payload, incoming)
+                elif name == "agent_activity.json":
+                    payload = _merge_activity(local_payload, incoming)
+                elif name == "scenes.json":
+                    payload = _merge_scenes(local_payload, incoming)
+                elif name == "weekly_report.json":
+                    payload = _merge_weekly(local_payload, incoming)
+                elif name in CLIPBOARD_FILES:
+                    payload = _merge_clipboard(local_payload, incoming) if name == "clipboard_history.json" else incoming
+                else:
+                    # 天气缓存是按机器/时间生成的缓存，合并时保留本机已有缓存
+                    payload = incoming if not local_payload else local_payload
+            if name == "clipboard_history.json" and restore_clipboard:
+                history = payload.get("items")
+                if isinstance(history, list):
+                    for item in history:
+                        if not isinstance(item, dict) or not (item.get("kind") == "image" or item.get("image")):
+                            continue
+                        image_name = item.get("image")
+                        member = f"{CLIPBOARD_IMAGE_DIR}/{image_name}" if isinstance(image_name, str) else ""
+                        if not _is_clipboard_image(member):
+                            raise BackupError("备份中的剪贴板图片引用不安全，已中止导入")
+                        available_in_backup = member in files
+                        available_locally = mode == "merge" and (data_dir / member).is_file()
+                        if not available_in_backup and not available_locally:
+                            raise BackupError("备份缺少剪贴板图片附件，已中止导入以免删除本机图片历史")
+            prepared[name] = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+            restored.append(name)
 
-    if not restored:
-        raise BackupError("没有可导入的数据")
+        if not restored:
+            raise BackupError("没有可导入的数据")
+
+        # 先保留旧字节，再逐个原子替换；任何中途失败都恢复已写目标。
+        originals: Dict[str, Optional[bytes]] = {}
+        try:
+            for name in restored:
+                target = data_dir / name
+                originals[name] = target.read_bytes() if target.is_file() else None
+        except OSError as exc:
+            raise BackupError(f"读取本机原文件失败，未修改任何数据：{exc}") from exc
+
+        committed: List[str] = []
+        try:
+            for name in restored:
+                _atomic_write_bytes(data_dir / name, prepared[name])
+                committed.append(name)
+        except Exception as exc:
+            rollback_errors: List[str] = []
+            for name in reversed(committed):
+                target = data_dir / name
+                try:
+                    previous = originals[name]
+                    if previous is None:
+                        target.unlink(missing_ok=True)
+                    else:
+                        _atomic_write_bytes(target, previous)
+                except OSError as rollback_exc:
+                    rollback_errors.append(f"{name}: {rollback_exc}")
+            if rollback_errors:
+                raise BackupError(
+                    f"写入 {name} 失败，且部分回滚未完成（{'; '.join(rollback_errors)}）；"
+                    f"导入前快照在 {safety_path or '未生成'}"
+                ) from exc
+            raise BackupError(f"写入 {name} 失败，已恢复导入前的数据：{exc}") from exc
+
     return ImportResult(
         info=info,
         mode=mode,

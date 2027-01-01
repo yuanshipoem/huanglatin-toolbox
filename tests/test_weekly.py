@@ -651,11 +651,54 @@ def test_merge_rejects_malformed_container_and_sanitizes_rows_reports_and_baseli
     assert merged["reports"]["2026-W50"]["headline"] == "远端补齐 W50"
     assert merged["messages"] == {"2026-W52": "本机留言", "2026-W53": "下周"}
     assert merged["tracking_since"] == "2026-12-14"
-    assert merged["capture_after"] == 250
+    assert merged["capture_after"] == 100
     assert merged["writing_baseline_pending"] is True
     assert merged["writing_baseline"]["2026-12-21"] == {"words": 800, "seconds": 300}
     assert merged["writing_baseline"]["2026-12-20"] == {"words": 10, "seconds": 2}
     assert "2026-12-22" not in merged["writing_baseline"]
+
+
+def test_merged_weekly_earliest_cutoff_replays_raw_events_not_yet_in_either_ledger(tmp_path):
+    incoming_cutoff = ts(2026, 12, 22, 8)
+    local_cutoff = ts(2026, 12, 24, 8)
+    launch_at = ts(2026, 12, 22, 10)
+    session_end = ts(2026, 12, 22, 11)
+    local = {
+        "version": 1,
+        "tracking_since": "2026-12-21",
+        "capture_after": local_cutoff,
+        "days": {},
+        "reports": {},
+        "messages": {},
+    }
+    incoming = {
+        "version": 1,
+        "tracking_since": "2026-12-21",
+        "capture_after": incoming_cutoff,
+        "days": {},
+        "reports": {},
+        "messages": {},
+    }
+    merged = merge_weekly_payload(local, incoming)
+    # 不能沿用本机更晚的边界，否则备份设备尚未入账的原始事件会被永久跳过。
+    assert merged["capture_after"] == incoming_cutoff
+
+    path = tmp_path / "merged_weekly.json"
+    path.write_text(json.dumps(merged, ensure_ascii=False), encoding="utf-8")
+    restored = WeeklyReportStore(path, now=local_cutoff)
+    catalog = make_state(
+        history=[{"id": "wps", "ts": launch_at}],
+        sessions=[{"id": "wps", "ts": session_end, "sec": 1800}],
+    )
+    assert restored.capture_usage(catalog, now=local_cutoff) is True
+    day = restored.days["2026-12-22"]["tools"]["wps"]
+    assert day["launches"] == 1
+    assert day["seconds"] == pytest.approx(1800, abs=0.2)
+    # 重放采用 max 收敛，不会因再次捕获或再次合并而叠加。
+    assert restored.capture_usage(catalog, now=local_cutoff) is False
+    remerged = merge_weekly_payload(restored._payload(), incoming)
+    assert remerged["capture_after"] == incoming_cutoff
+    assert remerged["days"]["2026-12-22"]["tools"]["wps"]["launches"] == 1
 
 
 def test_agent_activity_log_persists_sessions_done_and_closed_segments(tmp_path):

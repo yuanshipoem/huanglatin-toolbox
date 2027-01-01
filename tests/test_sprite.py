@@ -577,3 +577,126 @@ def test_sprite_ball_snap_helpers_move_to_target_top_left(qapp, monkeypatch) -> 
         ball._snap_timer.stop()
         ball._release_snap()
         ball.close()
+
+
+def test_ball_work_area_keeps_widget_inside_secondary_screen() -> None:
+    """整窗落在副屏时不能按主屏边界截断；离屏位置则退回最近屏幕。"""
+    from PySide6.QtCore import QPoint, QRect
+    from ui.floating_ball import _best_work_area, _clamp_rect_to_work_areas
+
+    primary = QRect(0, 0, 1920, 1040)
+    left = QRect(-1920, 0, 1920, 1080)
+    right = QRect(1920, 0, 2560, 1400)
+    areas = [primary, right, left]
+
+    on_right = QRect(right.left() + 420, 300, 300, 280)
+    assert _best_work_area(on_right, areas) == right
+    assert _clamp_rect_to_work_areas(on_right, areas) == on_right.topLeft()
+
+    on_left = QRect(-1500, 200, 300, 280)
+    assert _best_work_area(on_left, areas) == left
+    assert _clamp_rect_to_work_areas(on_left, areas) == on_left.topLeft()
+
+    # 显示器拔掉/换布局后，上次坐标可能没有任何交集：夹进最近屏幕。
+    too_high = QRect(-1500, -400, 300, 280)
+    assert _clamp_rect_to_work_areas(too_high, areas) == QPoint(-1500, 0)
+
+
+def test_ball_move_to_saved_accepts_secondary_and_recovers_offscreen(qapp, monkeypatch) -> None:
+    from PySide6.QtCore import QPoint, QRect
+    from ui import floating_ball
+    from ui.floating_ball import FloatingBall
+
+    primary = QRect(0, 0, 1920, 1040)
+    secondary = QRect(-1920, 0, 1920, 1080)
+    ball = FloatingBall("测试")
+    try:
+        ball.set_mini_mode("sprite")
+        ball._apply_size()
+        monkeypatch.setattr(floating_ball, "_work_areas", lambda: [primary, secondary])
+        saved = QPoint(-1400, 520)
+        ball.move_to_saved(saved)
+        assert ball.pos() == saved
+
+        # 上次在已经断开的屏幕外：按可用屏幕列表收回，而不是继续丢着。
+        monkeypatch.setattr(floating_ball, "_work_areas", lambda: [primary])
+        ball.move_to_saved(QPoint(5000, 5000))
+        assert primary.contains(ball.geometry())
+        assert ball.geometry().right() == primary.right()
+        assert ball.geometry().bottom() == primary.bottom()
+    finally:
+        ball._release_snap()
+        ball.close()
+
+
+def test_ball_dragging_suspends_snap_follow_but_click_keeps_it(qapp, monkeypatch) -> None:
+    from PySide6.QtCore import QPoint, QPointF, QRect, Qt
+    from PySide6.QtWidgets import QApplication
+    from ui import floating_ball, window_snap
+    from ui.floating_ball import FloatingBall
+
+    class _Mouse:
+        def __init__(self, x: float, y: float) -> None:
+            self._global = QPointF(x, y)
+
+        def button(self):
+            return Qt.LeftButton
+
+        def buttons(self):
+            return Qt.LeftButton
+
+        def globalPosition(self) -> QPointF:
+            return self._global
+
+        def position(self) -> QPointF:
+            return QPointF(40, 40)
+
+    ball = FloatingBall("测试")
+    try:
+        ball.set_mini_mode("sprite")
+        ball._apply_size()
+        ball.show()
+        ball.set_style("crt")
+        ball.move(120, 140)
+        ball._apply_size()
+        ball._snap_enabled = True
+        ball._snapped_hwnd = 4242
+        ball._snapped_side = "right"
+        ball._snap_timer.start()
+        QApplication.processEvents()
+        start = ball.pos()
+        press_x, press_y = start.x() + 40, start.y() + 40
+
+        # 轻点不拆散吸附关系：按住期间暂停，松手后重新跟随。
+        ball.mousePressEvent(_Mouse(press_x, press_y))
+        assert not ball._snap_timer.isActive()
+        assert ball._snapped_hwnd == 4242
+        monkeypatch.setattr(window_snap, "rect_of", lambda hwnd: QRect(500, 500, 600, 400))
+        monkeypatch.setattr(window_snap, "snap_position", lambda geometry, rect, side: QRect(10, 10, 300, 280))
+        # 定时器回调哪怕已经排在事件队列里，也必须在按住时自动退让。
+        ball._follow_snap()
+        assert ball.pos() == start
+        assert ball._snapped_hwnd == 4242
+        ball.mouseReleaseEvent(_Mouse(press_x, press_y))
+        assert ball._snap_timer.isActive()
+        assert ball._snapped_hwnd == 4242
+
+        # 真拖动：先松开吸附关系，再移动。之后就算旧的跟随定时器再触发，
+        # 也不能把球扯回目标窗口——这就是原先「拖动抽搐、过不了屏」的回归。
+        ball.mousePressEvent(_Mouse(press_x, press_y))
+        ball.mouseMoveEvent(_Mouse(press_x + 90, press_y + 70))
+        assert ball._snapped_hwnd is None
+        assert not ball._snap_timer.isActive()
+        assert ball.pos() == QPoint(start.x() + 90, start.y() + 70)
+        moved_pos = ball.pos()
+        ball._follow_snap()
+        assert ball.pos() == moved_pos
+        assert not ball._snap_timer.isActive()
+        monkeypatch.setattr(window_snap, "find_snap", lambda geometry, threshold: None)
+        monkeypatch.setattr(floating_ball, "_work_areas", lambda: [QRect(0, 0, 1920, 1040)])
+        ball.mouseReleaseEvent(_Mouse(press_x + 90, press_y + 70))
+        assert ball.pos() == moved_pos
+        assert ball._snapped_hwnd is None
+    finally:
+        ball._release_snap()
+        ball.close()

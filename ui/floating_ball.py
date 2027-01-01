@@ -26,6 +26,7 @@ from PySide6.QtCore import (
     QPoint,
     QPointF,
     QPropertyAnimation,
+    QRect,
     QRectF,
     Qt,
     QTimer,
@@ -64,6 +65,49 @@ SHADOW = 18  # 圆片画布留给投影的余量
 _HOT = "#E8605A"  # 高负载警示色，与卡片「路径失效」同一支红
 _BADGE_SPEECH_SECONDS = 5.5
 _BADGE_SPEECH_GAP_MS = 180
+
+
+def _best_work_area(rect: QRect, areas: list[QRect]) -> Optional[QRect]:
+    """多屏桌面：选与窗口重叠最多的屏幕；都不重叠时选离窗口最近的。"""
+    if not areas:
+        return None
+    overlapping = []
+    for index, area in enumerate(areas):
+        hit = rect.intersected(area)
+        if not hit.isEmpty():
+            overlapping.append((hit.width() * hit.height(), index, area))
+    if overlapping:
+        return max(overlapping, key=lambda item: (item[0], -item[1]))[2]
+
+    cx = rect.x() + rect.width() / 2.0
+    cy = rect.y() + rect.height() / 2.0
+
+    def distance_sq(item: tuple[int, QRect]) -> float:
+        index, area = item
+        dx = max(area.left() - cx, 0.0, cx - area.right())
+        dy = max(area.top() - cy, 0.0, cy - area.bottom())
+        return dx * dx + dy * dy
+
+    return min(enumerate(areas), key=distance_sq)[1]
+
+
+def _clamp_rect_to_work_areas(rect: QRect, areas: list[QRect]) -> Optional[QPoint]:
+    """把整个窗口夹进离它最近/重叠最多的那块屏幕，不强行拉回主屏。"""
+    area = _best_work_area(rect, areas)
+    if area is None:
+        return None
+    x = area.left() + min(max(0, rect.x() - area.left()), max(0, area.width() - rect.width()))
+    y = area.top() + min(max(0, rect.y() - area.top()), max(0, area.height() - rect.height()))
+    return QPoint(x, y)
+
+
+def _work_areas() -> list[QRect]:
+    return [
+        area
+        for screen in QApplication.screens()
+        if not (area := screen.availableGeometry()).isEmpty()
+    ]
+
 
 STATE_COLOR = {
     AgentState.WORKING: art.AMBER,
@@ -1664,13 +1708,9 @@ class FloatingBall(QWidget):
         self._clamp_to_screen()
 
     def _clamp_to_screen(self) -> None:
-        screen = self.screen() or QApplication.primaryScreen()
-        if screen is None:
-            return
-        area = screen.availableGeometry()
-        x = min(max(area.left(), self.x()), area.right() - self.width())
-        y = min(max(area.top(), self.y()), area.bottom() - self.height())
-        self.move(x, y)
+        target = _clamp_rect_to_work_areas(self.geometry(), _work_areas())
+        if target is not None and target != self.pos():
+            self.move(target)
 
     def _sync_clock(self) -> None:
         """只有能看见、且有东西在动时才跑帧。"""
@@ -1918,6 +1958,8 @@ class FloatingBall(QWidget):
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.LeftButton:
             self._idle_timer.stop()
+            # 手按住就暂停跟随；真拖起来后松开吸附关系，轻点则松手恢复。
+            self._snap_timer.stop()
             if self.windowOpacity() < 0.99:
                 self._fade_to(1.0)
             self._drag_offset = event.globalPosition().toPoint() - self.pos()
@@ -1943,6 +1985,8 @@ class FloatingBall(QWidget):
             return
         target = event.globalPosition().toPoint() - self._drag_offset
         if (target - self.pos()).manhattanLength() > 3:
+            if not self._dragged:
+                self._release_snap()
             self._dragged = True
             self._card.hide()
         step = target - self.pos()
@@ -1953,6 +1997,9 @@ class FloatingBall(QWidget):
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
         if event.button() != Qt.LeftButton:
             return
+        if not self._dragged and self._snapped_hwnd is not None and self._snap_enabled:
+            # 只是点了一下：继续跟随原窗口，不让点按顺手把手动吸附解开。
+            self._snap_timer.start()
         if self._suppress_sprite_release and not self._dragged:
             self._pressed_session = None
             self._pressed_lever = False
@@ -2113,6 +2160,9 @@ class FloatingBall(QWidget):
         """已吸附时跟随目标窗口移动；目标关闭/最小化/缩小到装不下就松开。"""
         if self._snapped_hwnd is None:
             self._snap_timer.stop()
+            return
+        # 已经按住准备拖走：旧定时器就算恰好在队列里也不能再拽一下。
+        if self._drag_offset is not None:
             return
         try:
             rect = window_snap.rect_of(self._snapped_hwnd)
@@ -3682,16 +3732,16 @@ class FloatingBall(QWidget):
 
     def move_to_saved(self, pos: Optional[QPoint]) -> None:
         """恢复上次位置；没有记录就贴右侧屏幕中部。"""
+        if pos is not None:
+            target = _clamp_rect_to_work_areas(QRect(pos, self.size()), _work_areas())
+            if target is not None:
+                self.move(target)
+            return
         screen = QApplication.primaryScreen() or self.screen()
         area = screen.availableGeometry() if screen else None
         if area is None:
             return
-        if pos is not None:
-            x = max(area.left(), min(pos.x(), area.right() - self.width()))
-            y = max(area.top(), min(pos.y(), area.bottom() - self.height()))
-            self.move(x, y)
-            return
         self.move(
-            area.right() - self.width() - 18,
+            area.left() + area.width() - self.width() - 18,
             area.top() + (area.height() - self.height()) // 2,
         )

@@ -153,6 +153,9 @@ class ClipboardStore(QObject):
         self.warnings: List[str] = []
         self.last_skip_reason: Optional[str] = None
         self._last_sig: Optional[str] = None
+        # 被排除来源复制过的内容，指纹只留在内存里。用户随后唤出粘贴面板时，
+        # 前台窗口变成工具箱自身；没有这个拦截，同一段内容会被当成新复制再记一次。
+        self._blocked_sig: Optional[str] = None
         self._dirty = False
         self._bytes = 0
         self._save_timer = QTimer(self)
@@ -160,6 +163,9 @@ class ClipboardStore(QObject):
         self._save_timer.setInterval(SAVE_DELAY_MS)
         self._save_timer.timeout.connect(self.save)
         self._load()
+        # 旧版本可能已经在 .bak/.tmp 里留下明文历史；启动时即清掉，
+        # 不等下一次记录或手动清空。
+        self._purge_plaintext_backups()
         # 载入时如果裁掉了过期/超限条目，尽快落盘一次，别让旧内容继续躺在文件里。
         if self._dirty and QApplication.instance() is not None:
             self._save_timer.start(0)
@@ -349,8 +355,11 @@ class ClipboardStore(QObject):
             return
         payload = {"version": 1, "items": self.items}
         try:
-            atomic_write_json(self.path, payload)
+            # 剪贴板历史不生成上一版 .bak：过期与自动淘汰删掉的条目，
+            # 不应在备份里继续活着。
+            atomic_write_json(self.path, payload, keep_backup=False)
             self._dirty = False
+            self._purge_plaintext_backups()
         except OSError:
             self._warn("剪贴板历史写入失败，本次记录可能没有保存")
 
@@ -406,10 +415,16 @@ class ClipboardStore(QObject):
         text = (text or "").strip()
         if not text:
             return
-        if source and any(k in source.lower() for k in self.exclude_apps):
-            return
         # 去重指纹按原始文本算，避免两条只在 64KB 之后不同的长文被误判成同一条。
         sig = self._signature(text)
+        # 来源未知时按敏感内容处理：读不到前台窗口时宁可漏记普通文本，
+        # 也不能把密码管理器里的内容当成“来源空白”写进历史。
+        excluded = (not source) or any(k in source.lower() for k in self.exclude_apps)
+        if excluded or sig == self._blocked_sig:
+            self._blocked_sig = sig
+            return
+        # 出现了别的新内容，之前拒绝过的指纹不再需要拦。
+        self._blocked_sig = None
         if sig == self._last_sig:
             return
         self._last_sig = sig
@@ -458,10 +473,13 @@ class ClipboardStore(QObject):
             self.last_skip_reason = f"图片超过 {self.image_max_kb} KB 上限"
             return False
         source = (source or "")[:60]
-        if source and any(k in source.lower() for k in self.exclude_apps):
+        sig = hashlib.sha1(raw).hexdigest()
+        excluded = (not source) or any(k in source.lower() for k in self.exclude_apps)
+        if excluded or sig == self._blocked_sig:
+            self._blocked_sig = sig
             self.last_skip_reason = "来源在排除列表"
             return False
-        sig = hashlib.sha1(raw).hexdigest()
+        self._blocked_sig = None
         if sig == self._last_sig:
             return False
         self._last_sig = sig
@@ -618,6 +636,7 @@ class ClipboardStore(QObject):
         self._clear_image_files()
         self.items = []
         self._last_sig = None
+        self._blocked_sig = None
         self._bytes = 0
         self._dirty = True
         self.flush()
@@ -640,6 +659,7 @@ class ClipboardStore(QObject):
         if app is None:
             return False
         self._last_sig = self._signature(text)
+        self._blocked_sig = None
         app.clipboard().setText(text)
         return True
 

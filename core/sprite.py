@@ -44,10 +44,21 @@ from .sprite_journal import (
     interaction_line,
     weekly_letter,
 )
-from .storage import atomic_write_json, read_json_object
+from .storage import atomic_write_json, quarantine, read_json_object
 
 SPRITE_FILE = "sprite.json"
 SPRITE_VERSION = 3
+
+
+class SpriteStorageError(RuntimeError):
+    """成长账本无法安全读取时抛出：此时绝不能拿默认进度覆盖原文件。"""
+
+
+def sprite_recovery_marker(path: str | Path) -> Path:
+    """损坏账本旁的小标记：应用重启后仍保持只读，直到有效账本被恢复。"""
+    target = Path(path)
+    return target.with_name(target.name + ".recovery-needed")
+
 
 # 只统计能稳定提取纯文本的格式：.doc/.wps 是旧二进制格式，缺解析库时
 # 宁可跳过也不编一个假字数。
@@ -1188,16 +1199,61 @@ class SpriteTracker:
 
     def __init__(self, path: str | Path):
         self.path = Path(path)
+        self.read_only = False
+        self.storage_warning = ""
 
     def _load_locked(self, now: float) -> tuple[Dict[str, Any], bool]:
-        payload, _err = read_json_object(self.path)
+        payload, err = read_json_object(self.path)
         if isinstance(payload, dict):
+            marker = sprite_recovery_marker(self.path)
+            if marker.exists():
+                try:
+                    marker.unlink()
+                except OSError:
+                    pass
+            self.read_only = False
+            self.storage_warning = ""
             data = _normalize_state(payload, now)
             migrated = int(payload.get("version", 1) or 1) < SPRITE_VERSION
             return data, migrated
+        marker = sprite_recovery_marker(self.path)
+        if not self.path.exists() and marker.exists() and not self.read_only:
+            info, _ = read_json_object(marker)
+            self.read_only = True
+            self.storage_warning = str((info or {}).get("message") or "") or (
+                "小精灵成长账本此前无法读取，原始文件已隔离保留；"
+                "本次仍为只读预览，请从备份恢复账本后重新打开工具箱。"
+            )
+        elif self.path.exists() and not self.read_only:
+            # 文件存在但读不出来：先原样改名留档，再以只读预览继续运行。
+            # 关键是绝不让默认进度写回，否则第一版坏文件会被第一次保存顶到 .bak，
+            # 第二次保存又把 .bak 也换成“新用户”，原始成长记录就彻底没有了。
+            saved = quarantine(self.path)
+            self.read_only = True
+            if saved is not None:
+                self.storage_warning = (
+                    f"小精灵成长账本无法读取（{err or '内容损坏'}）。"
+                    f"原文件已另存为 {saved.name}，本次不会写入新进度；"
+                    "请从备份恢复该文件后重新打开工具箱。"
+                )
+            else:
+                self.storage_warning = (
+                    f"小精灵成长账本无法读取（{err or '内容损坏'}），且原文件暂时无法改名保留。"
+                    "本次不会写入任何进度，请先保留原文件并检查磁盘权限。"
+                )
+            try:
+                # 让同一份原始账本在下次启动时仍保持只读；普通 JSON 写入失败
+                # 不影响本次保护，当前进程里已经拒绝任何覆盖。
+                atomic_write_json(marker, {"message": self.storage_warning})
+            except OSError:
+                pass
+        if self.read_only:
+            return _default_state(now), False
         return _default_state(now), False
 
     def _save(self, data: Dict[str, Any]) -> None:
+        if self.read_only:
+            raise SpriteStorageError(self.storage_warning or "小精灵成长账本当前为只读保护状态")
         atomic_write_json(self.path, data)
 
     def _build_snapshot(
@@ -1366,6 +1422,7 @@ class SpriteTracker:
                 "today_note": today_note,
                 "latest_reply": latest_reply,
             },
+            "storage_warning": self.storage_warning,
         }
 
     def scan(
@@ -1578,7 +1635,8 @@ class SpriteTracker:
             if _sync_diary_locked(data, now):
                 changed = True
             if changed:
-                self._save(data)
+                if not self.read_only:
+                    self._save(data)
             return self._build_snapshot(data, now, daily_goal)
 
     def record_interaction(
@@ -2182,4 +2240,8 @@ def reset_progress_file(path: str | Path) -> None:
     """把成长账本归零；保留文件本身，下一次扫描会重新建基线。"""
     target = Path(path)
     with _file_lock(target):
+        try:
+            sprite_recovery_marker(target).unlink(missing_ok=True)
+        except OSError:
+            pass
         atomic_write_json(target, _default_state(time.time()))

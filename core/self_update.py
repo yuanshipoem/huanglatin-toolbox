@@ -422,7 +422,18 @@ def complete_health_check(token: str, *, root: Optional[Path] = None) -> bool:
         return False
     try:
         base = ensure_cache_layout(root)
-        _write_json(base / "health" / f"{token}.json", {"token": token, "ok": True, "pid": os.getpid(), "at": utc_now()})
+        _write_json(
+            base / "health" / f"{token}.json",
+            {
+                "token": token,
+                "ok": True,
+                "pid": os.getpid(),
+                # PyInstaller 单文件成品由引导进程解包后再拉起子进程写回执。
+                # 发布烟测据此把回执对应回它亲自启动的引导进程。
+                "parent_pid": os.getppid(),
+                "at": utc_now(),
+            },
+        )
         return True
     except OSError:
         return False
