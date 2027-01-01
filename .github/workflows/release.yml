@@ -134,9 +134,14 @@ jobs:
           }
           $expected = Get-Content "dist/SHA256SUMS.txt" -Encoding utf8
           $manifest = Get-Content "dist/update-manifest.json" -Raw -Encoding utf8 | ConvertFrom-Json
-          $assetLine = $expected | Where-Object { $_ -match '  HuangLatinToolbox\.exe$' }
-          if (-not $assetLine -or $assetLine.Split()[0] -ne $manifest.asset.sha256) {
-            Write-Error "SHA256SUMS.txt 与 update-manifest.json 的程序摘要不一致"
+          $assetHash = (Get-FileHash -Algorithm SHA256 -FilePath "dist/HuangLatinToolbox.exe").Hash.ToLowerInvariant()
+          if ($assetHash -ne $manifest.asset.sha256) {
+            Write-Error "HuangLatinToolbox.exe 的实际 SHA-256 与 update-manifest.json 不一致"
+            exit 1
+          }
+          $assetLine = $expected | Where-Object { $_ -match '^[0-9a-fA-F]{64}  HuangLatinToolbox\.exe$' } | Select-Object -First 1
+          if (-not $assetLine -or ([regex]::Match($assetLine, '^[0-9a-fA-F]{64}').Value.ToLowerInvariant() -ne $manifest.asset.sha256)) {
+            Write-Error "SHA256SUMS.txt 缺少 ASCII 程序文件条目，或其摘要与 update-manifest.json 不一致"
             exit 1
           }
 

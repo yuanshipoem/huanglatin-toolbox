@@ -317,6 +317,9 @@ def main(argv: list[str] | None = None) -> int:
             update_asset = DIST / "HuangLatinToolbox.exe"
             if exe.resolve() != update_asset.resolve():
                 shutil.copy2(exe, update_asset)
+            # SHA256SUMS 必须同时覆盖 Release 中两个文件名的同一份程序字节：
+            # 中文名供用户手动核对，ASCII 名供应用内更新清单核对。
+            checksums = write_checksums(outputs + [update_asset])
             manifest_path = DIST / "update-manifest.json"
             manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             verify_signed_release(manifest_path, update_asset)

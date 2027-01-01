@@ -60,6 +60,13 @@ def test_release_requires_real_signatures_unless_maintainer_explicitly_allows_un
     assert "--notes-file \"$notes_file\"" in WORKFLOW
     assert "tools/verify_update_manifest.py" in WORKFLOW
     assert "tools/smoke_release.py" in WORKFLOW
+    assert "Get-FileHash -Algorithm SHA256" in WORKFLOW
+    assert "HuangLatinToolbox\\.exe$" in WORKFLOW
+
+
+def test_checksum_manifest_covers_both_released_executable_names():
+    builder = (ROOT / "tools" / "build_release.py").read_text(encoding="utf-8")
+    assert "checksums = write_checksums(outputs + [update_asset])" in builder
 
 
 def test_publish_waits_for_verified_build_and_verifies_existing_tag():
