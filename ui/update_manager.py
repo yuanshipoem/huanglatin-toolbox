@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 import threading
@@ -25,15 +26,23 @@ from core.self_update import UpdateInstallError
 from core.update import (
     MAX_MANIFEST_BYTES,
     MAX_UPDATE_BYTES,
+    SELF_UPDATE_API_URL,
     SELF_UPDATE_MANIFEST_URL,
     ENV_UPDATE_URL,
     UpdateInfo,
+    extract_embedded_signed_manifest,
     is_newer,
     parse_manifest,
     update_signing,
 )
 
 AUTO_CHECK_SECONDS = 24 * 60 * 60
+MANIFEST_FETCH_ATTEMPTS = 3
+MANIFEST_RETRY_DELAYS = (0.6, 1.5)
+MANIFEST_TIMEOUT_SECONDS = 10
+MAX_API_RELEASE_BYTES = 512 * 1024
+DOWNLOAD_ATTEMPTS = 4
+DOWNLOAD_RETRY_DELAYS = (0.6, 1.5, 3.0)
 _INSTALL_RESULT_STATUSES = frozenset({"installed", "rolled_back", "failed", "rollback_failed"})
 _FAILED_INSTALL_STATUSES = frozenset({"rolled_back", "failed", "rollback_failed"})
 DEFAULT_PREFERENCES = {
@@ -62,6 +71,7 @@ class UpdateManager(QObject):
         root: Optional[Path] = None,
         frozen: Optional[bool] = None,
         manifest_url: str = "",
+        api_url: str = "",
         parent_pid: Optional[int] = None,
     ) -> None:
         super().__init__()
@@ -70,6 +80,7 @@ class UpdateManager(QObject):
         self.root = (root or self_update.update_cache_root()).resolve()
         self.frozen = bool(getattr(sys, "frozen", False)) if frozen is None else bool(frozen)
         self.manifest_url = str(manifest_url or "").strip()
+        self.api_url = str(api_url or "").strip()
         self.parent_pid = int(os.getpid() if parent_pid is None else parent_pid)
         self._lock = threading.RLock()
         self._stop = threading.Event()
@@ -335,6 +346,14 @@ class UpdateManager(QObject):
     def _resolve_manifest_url(self) -> str:
         return self.manifest_url or os.environ.get(ENV_UPDATE_URL, "").strip() or SELF_UPDATE_MANIFEST_URL
 
+    def _resolve_api_url(self) -> str:
+        """仅官方默认通道使用 API 回退；自定义/测试清单不访问真实 GitHub。"""
+        if self.api_url:
+            return self.api_url
+        if not self.manifest_url and not os.environ.get(ENV_UPDATE_URL, "").strip():
+            return SELF_UPDATE_API_URL
+        return ""
+
     def _start_thread(self, target, name: str) -> bool:
         with self._lock:
             if (
@@ -385,33 +404,100 @@ class UpdateManager(QObject):
             return
         self._fetch_and_parse(url)
 
+    def _read_json_document(self, url: str, *, max_bytes: int, timeout: int) -> dict[str, Any]:
+        if not url.lower().startswith("https://"):
+            raise ValueError("更新清单地址必须使用 HTTPS")
+        request = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": f"HuangLatinToolbox/{self.current_version}",
+                "Accept": "application/json, application/octet-stream",
+                "Cache-Control": "no-cache",
+            },
+        )
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            status = getattr(response, "status", 200)
+            if status != 200:
+                raise ValueError(f"更新服务器返回 HTTP {status}")
+            final_url = str(getattr(response, "geturl", lambda: url)())
+            if not final_url.lower().startswith("https://"):
+                raise ValueError("更新清单被重定向到非 HTTPS 地址")
+            raw = response.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            raise ValueError("更新清单过大")
+        payload = json.loads(raw.decode("utf-8"))
+        if not isinstance(payload, dict):
+            raise ValueError("更新清单顶层必须是 JSON 对象")
+        return payload
+
+    def _read_json_resilient(self, url: str, *, max_bytes: int) -> dict[str, Any]:
+        """给短暂的 DNS/连接中断留重试机会；格式/签名错误仍由调用方严格拒绝。"""
+        last_error: Optional[BaseException] = None
+        for attempt in range(MANIFEST_FETCH_ATTEMPTS):
+            if self._stop.is_set():
+                raise InterruptedError("更新检查已停止")
+            try:
+                return self._read_json_document(
+                    url,
+                    max_bytes=max_bytes,
+                    timeout=MANIFEST_TIMEOUT_SECONDS,
+                )
+            except Exception as exc:  # noqa: BLE001 - 只重试读取，验签错误不在本函数内
+                last_error = exc
+                if attempt + 1 >= MANIFEST_FETCH_ATTEMPTS:
+                    break
+                delay = MANIFEST_RETRY_DELAYS[min(attempt, len(MANIFEST_RETRY_DELAYS) - 1)]
+                if delay > 0 and self._stop.wait(delay):
+                    raise InterruptedError("更新检查已停止") from exc
+        assert last_error is not None
+        raise last_error
+
+    def _parse_embedded_manifest(self, release_payload: Mapping[str, Any]) -> tuple[Optional[dict[str, Any]], UpdateInfo]:
+        embedded = extract_embedded_signed_manifest(release_payload.get("body"))
+        if embedded is None:
+            raise ValueError("Release 说明中没有可解码的签名更新清单")
+        info = parse_manifest(embedded, self.current_version)
+        tag = str(release_payload.get("tag_name") or "").strip()
+        expected = tag[1:] if tag[:1] in {"v", "V"} else tag
+        if not tag or info.latest != expected:
+            raise ValueError("签名清单版本与 Release 标签不一致")
+        return embedded, info
+
     def _fetch_and_parse(self, url: str) -> None:
-        try:
-            if not url.lower().startswith("https://"):
-                raise ValueError("更新清单地址必须使用 HTTPS")
-            request = urllib.request.Request(
-                url,
-                headers={
-                    "User-Agent": f"HuangLatinToolbox/{self.current_version}",
-                    "Accept": "application/json, application/octet-stream",
-                },
-            )
-            with urllib.request.urlopen(request, timeout=12) as response:
-                status = getattr(response, "status", 200)
-                if status != 200:
-                    raise ValueError(f"更新服务器返回 HTTP {status}")
-                final_url = str(getattr(response, "geturl", lambda: url)())
-                if not final_url.lower().startswith("https://"):
-                    raise ValueError("更新清单被重定向到非 HTTPS 地址")
-                raw = response.read(MAX_MANIFEST_BYTES + 1)
-            if len(raw) > MAX_MANIFEST_BYTES:
-                raise ValueError("更新清单过大")
-            payload = json.loads(raw.decode("utf-8"))
-            if not isinstance(payload, dict):
-                raise ValueError("更新清单顶层必须是 JSON 对象")
-            info = parse_manifest(payload, self.current_version)
-        except Exception as exc:  # noqa: BLE001 - 网络错误只影响可选更新
-            self._publish(status="error", message=f"检查更新失败：{_safe_error(exc)}", info=None)
+        errors: list[BaseException] = []
+        payload: Optional[dict[str, Any]] = None
+        info: Optional[UpdateInfo] = None
+        api_payload: Optional[dict[str, Any]] = None
+        api_url = self._resolve_api_url()
+        if api_url:
+            try:
+                api_payload = self._read_json_resilient(api_url, max_bytes=MAX_API_RELEASE_BYTES)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+        if api_payload is not None:
+            try:
+                payload, info = self._parse_embedded_manifest(api_payload)
+            except Exception as exc:  # noqa: BLE001 - 副本缺失/损坏时仍尝试官方签名资产
+                errors.append(exc)
+        if info is None:
+            try:
+                primary_payload = self._read_json_resilient(url, max_bytes=MAX_MANIFEST_BYTES)
+                info = parse_manifest(primary_payload, self.current_version)
+                payload = primary_payload
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+        if info is None and api_payload is not None:
+            # 未签名 API 数据只够告知“有新版”并打开官方发布页，不能触发下载。
+            try:
+                parsed = parse_manifest(api_payload, self.current_version)
+                if parsed.status in {"available", "latest"}:
+                    info = parsed
+                    payload = None
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+        if info is None:
+            error = errors[-1] if errors else ValueError("没有可用的更新清单")
+            self._publish(status="error", message=f"检查更新失败：{_safe_error(error)}", info=None)
             return
         now = time.time()
         with self._lock:
@@ -429,9 +515,10 @@ class UpdateManager(QObject):
         if not info.can_self_update:
             self._info = info
             self._payload = None
+            reason = "签名清单暂时无法取得" if payload is None else "此清单未签名"
             self._publish(
                 status="available_manual",
-                message=f"发现新版本 {info.latest}；此清单未签名，请前往发布页手动下载",
+                message=f"发现新版本 {info.latest}；{reason}，请前往发布页手动下载",
                 info=info,
                 last_checked_at=now,
             )
@@ -440,7 +527,7 @@ class UpdateManager(QObject):
             if previous_pending_version and previous_pending_version != info.latest:
                 self._clear_pending()
             self._info = info
-            self._payload = payload
+            self._payload = dict(payload) if payload is not None else None
             auto_download = self._preferences["auto_download"]
         self._state["last_checked_at"] = now
         if previous_pending_version == info.latest and previous_pending_sha == info.download_sha256:
@@ -510,50 +597,102 @@ class UpdateManager(QObject):
         try:
             if not info.download_url.lower().startswith("https://"):
                 raise ValueError("更新包地址必须使用 HTTPS")
-            request = urllib.request.Request(
-                info.download_url,
-                headers={"User-Agent": f"HuangLatinToolbox/{self.current_version}", "Accept": "application/octet-stream"},
-            )
-            with urllib.request.urlopen(request, timeout=25) as response:
-                status = getattr(response, "status", 200)
-                if status != 200:
-                    raise ValueError(f"下载服务器返回 HTTP {status}")
-                final_url = str(getattr(response, "geturl", lambda: info.download_url)())
-                if not final_url.lower().startswith("https://"):
-                    raise ValueError("更新包被重定向到非 HTTPS 地址")
-                length_header = response.headers.get("Content-Length")
-                if length_header:
-                    try:
-                        announced = int(length_header)
-                    except ValueError:
-                        announced = 0
-                    if announced and announced != info.download_size:
-                        raise ValueError("更新包大小与签名清单不一致")
-                with temporary.open("wb") as handle:
-                    while True:
-                        if self._download_cancel.is_set() or self._stop.is_set():
-                            raise InterruptedError("下载已取消")
-                        chunk = response.read(256 * 1024)
-                        if not chunk:
-                            break
-                        received += len(chunk)
-                        if received > info.download_size or received > MAX_UPDATE_BYTES:
-                            raise ValueError("更新包超过签名清单声明的大小")
-                        digest.update(chunk)
-                        handle.write(chunk)
-                        now = time.monotonic()
-                        if now - last_publish >= 0.12:
-                            last_publish = now
-                            progress = min(1.0, received / info.download_size) if info.download_size else 0.0
-                            self._publish(
-                                status="downloading",
-                                message=f"正在后台下载 v{info.latest}… {int(received * 100 / info.download_size)}%",
-                                progress=progress,
-                                downloaded=received,
-                                total=info.download_size,
-                            )
-                    handle.flush()
-                    os.fsync(handle.fileno())
+            for attempt in range(DOWNLOAD_ATTEMPTS):
+                if self._download_cancel.is_set() or self._stop.is_set():
+                    raise InterruptedError("下载已取消")
+                headers = {
+                    "User-Agent": f"HuangLatinToolbox/{self.current_version}",
+                    "Accept": "application/octet-stream",
+                    "Cache-Control": "no-cache",
+                }
+                if received > 0:
+                    headers["Range"] = f"bytes={received}-"
+                request = urllib.request.Request(info.download_url, headers=headers)
+                try:
+                    with urllib.request.urlopen(request, timeout=25) as response:
+                        status = getattr(response, "status", 200)
+                        final_url = str(getattr(response, "geturl", lambda: info.download_url)())
+                        if not final_url.lower().startswith("https://"):
+                            raise ValueError("更新包被重定向到非 HTTPS 地址")
+                        length_header = response.headers.get("Content-Length")
+                        try:
+                            announced = int(length_header) if length_header else 0
+                        except ValueError:
+                            announced = 0
+                        if status == 206 and received > 0:
+                            content_range = str(response.headers.get("Content-Range") or "")
+                            match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+|\*)", content_range.strip())
+                            if not match:
+                                raise ValueError("更新包续传响应缺少有效的 Content-Range")
+                            start, end = int(match.group(1)), int(match.group(2))
+                            total = match.group(3)
+                            if (
+                                start != received
+                                or end < start
+                                or end >= info.download_size
+                                or (total != "*" and int(total) != info.download_size)
+                            ):
+                                raise ValueError("更新包续传范围与签名清单不一致")
+                            if announced and announced != end - start + 1:
+                                raise ValueError("更新包续传长度与 Content-Range 不一致")
+                            mode = "ab"
+                        elif status == 200:
+                            if announced and announced != info.download_size:
+                                raise ValueError("更新包大小与签名清单不一致")
+                            if received > 0:
+                                # 服务器忽略了 Range，只能从头覆盖；不能让旧摘要污染校验。
+                                received = 0
+                                digest = hashlib.sha256()
+                            mode = "wb"
+                        else:
+                            raise ValueError(f"下载服务器返回 HTTP {status}")
+                        with temporary.open(mode) as handle:
+                            while True:
+                                if self._download_cancel.is_set() or self._stop.is_set():
+                                    raise InterruptedError("下载已取消")
+                                chunk = response.read(256 * 1024)
+                                if not chunk:
+                                    break
+                                received += len(chunk)
+                                if received > info.download_size or received > MAX_UPDATE_BYTES:
+                                    raise ValueError("更新包超过签名清单声明的大小")
+                                digest.update(chunk)
+                                handle.write(chunk)
+                                now = time.monotonic()
+                                if now - last_publish >= 0.12:
+                                    last_publish = now
+                                    progress = min(1.0, received / info.download_size) if info.download_size else 0.0
+                                    self._publish(
+                                        status="downloading",
+                                        message=f"正在后台下载 v{info.latest}… {int(received * 100 / info.download_size)}%",
+                                        progress=progress,
+                                        downloaded=received,
+                                        total=info.download_size,
+                                    )
+                            handle.flush()
+                            os.fsync(handle.fileno())
+                    if received == info.download_size:
+                        break
+                    raise ConnectionError(f"连接提前中断，已收到 {received}/{info.download_size} 字节")
+                except InterruptedError:
+                    raise
+                except ValueError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - 网络抖动时保留 .part 并续传
+                    if attempt + 1 >= DOWNLOAD_ATTEMPTS:
+                        raise
+                    delay = DOWNLOAD_RETRY_DELAYS[min(attempt, len(DOWNLOAD_RETRY_DELAYS) - 1)]
+                    percent = int(received * 100 / info.download_size) if info.download_size else 0
+                    self._publish(
+                        status="downloading",
+                        message=f"网络波动，正在重试下载 v{info.latest}（{attempt + 2}/{DOWNLOAD_ATTEMPTS}，已保留 {percent}%）…",
+                        info=info,
+                        progress=min(1.0, received / info.download_size) if info.download_size else 0.0,
+                        downloaded=received,
+                        total=info.download_size,
+                    )
+                    if delay > 0 and self._stop.wait(delay):
+                        raise InterruptedError("下载已取消") from exc
             if received != info.download_size:
                 raise ValueError(f"更新包大小不符：期望 {info.download_size}，实际 {received}")
             if digest.hexdigest().lower() != info.download_sha256.lower():

@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -40,6 +41,13 @@ UPDATE_MANIFEST_URL = "https://api.github.com/repos/yuanshipoem/huanglatin-toolb
 SELF_UPDATE_MANIFEST_URL = (
     "https://github.com/yuanshipoem/huanglatin-toolbox/releases/latest/download/update-manifest.json"
 )
+SELF_UPDATE_API_URL = "https://api.github.com/repos/yuanshipoem/huanglatin-toolbox/releases/latest"
+# 发布流水线把同一份已签名清单编码进 Release 的说明正文（GitHub 在 API 中
+# 原样返回）。国内网络访问 github.com 的资产跳转经常超时，但 API 往往可达；
+# 客户端只接受能用内置公钥验签的正文副本，绝不放松签名校验。
+EMBEDDED_MANIFEST_START = "<!-- HUANGLATIN_UPDATE_MANIFEST_BASE64_START -->"
+EMBEDDED_MANIFEST_END = "<!-- HUANGLATIN_UPDATE_MANIFEST_BASE64_END -->"
+MAX_EMBEDDED_MANIFEST_CHARS = 350 * 1024
 MAX_MANIFEST_BYTES = 128 * 1024
 MAX_UPDATE_BYTES = 512 * 1024 * 1024
 DEFAULT_TIMEOUT = 6.0
@@ -153,6 +161,33 @@ def resolve_update_url(
     source = os.environ if env is None else env
     from_env = str(source.get(ENV_UPDATE_URL, "") or "").strip()
     return from_env or str(UPDATE_MANIFEST_URL or "").strip()
+
+
+def extract_embedded_signed_manifest(body: Any) -> Optional[dict[str, Any]]:
+    """从 Release 正文取回签名清单副本；格式不合法时返回 None，由调用方回退。
+
+    这里只做传输解码，不判断清单是否可信；调用方仍须交给 parse_manifest
+    用内置公钥验签，并核对版本与 Release 标签一致。
+    """
+    text = body if isinstance(body, str) else ""
+    start = text.find(EMBEDDED_MANIFEST_START)
+    if start < 0:
+        return None
+    content_start = start + len(EMBEDDED_MANIFEST_START)
+    end = text.find(EMBEDDED_MANIFEST_END, content_start)
+    if end < 0 or end - content_start > MAX_EMBEDDED_MANIFEST_CHARS:
+        return None
+    compact = re.sub(r"\s+", "", text[content_start:end])
+    if not compact:
+        return None
+    try:
+        raw = base64.b64decode(compact, validate=True)
+        if len(raw) > MAX_MANIFEST_BYTES:
+            return None
+        payload = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return None
+    return payload if isinstance(payload, dict) else None
 
 
 def _validate_https(value: str, label: str) -> str:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import copy
 import hashlib
 import io
@@ -11,7 +12,13 @@ from pathlib import Path
 import pytest
 
 from core import self_update, update_signing
-from core.update import UpdateInfo, parse_manifest
+from core.update import (
+    EMBEDDED_MANIFEST_END,
+    EMBEDDED_MANIFEST_START,
+    UpdateInfo,
+    extract_embedded_signed_manifest,
+    parse_manifest,
+)
 from tools.make_update_manifest import build_signed_manifest, verify_signed_release
 
 
@@ -370,5 +377,264 @@ def test_manager_unsigned_manifest_never_self_installs(tmp_path, monkeypatch):
         assert seen == [manifest_url] and manager.can_install is False
         assert manager.start_install(relaunch=True, manual=True) is False
         assert manager.download_now() is False
+    finally:
+        manager.shutdown()
+
+
+def _release_with_manifest(manifest: dict, *, tag: str = "v2.0.0", marker_manifest: object = None) -> dict:
+    embedded = manifest if marker_manifest is None else marker_manifest
+    encoded = base64.b64encode(json.dumps(embedded).encode("utf-8")).decode("ascii")
+    body = (
+        "## 更新说明\n\n"
+        f"{EMBEDDED_MANIFEST_START}\n"
+        f"{encoded}\n"
+        f"{EMBEDDED_MANIFEST_END}\n"
+    )
+    return {"tag_name": tag, "html_url": f"https://example.test/releases/tag/{tag}", "body": body}
+
+
+def test_embedded_manifest_decoder_accepts_base64_and_rejects_garbage(tmp_path, signing_key):
+    manifest, _ = _manifest(tmp_path)
+    release = _release_with_manifest(manifest)
+    assert extract_embedded_signed_manifest(release["body"]) == manifest
+    assert extract_embedded_signed_manifest("普通更新说明") is None
+    assert extract_embedded_signed_manifest(
+        f"{EMBEDDED_MANIFEST_START}\n***not-base64***\n{EMBEDDED_MANIFEST_END}"
+    ) is None
+    assert extract_embedded_signed_manifest(
+        f"{EMBEDDED_MANIFEST_START}\naba\n{EMBEDDED_MANIFEST_END}"
+    ) is None
+
+
+def test_manager_prefers_signed_manifest_embedded_in_release_api(tmp_path, monkeypatch, signing_key):
+    from ui.update_manager import UpdateManager
+
+    manifest, _ = _manifest(tmp_path)
+    manifest_url = "https://example.test/releases/latest/download/update-manifest.json"
+    api_url = "https://api.example.test/releases/latest"
+    release = _release_with_manifest(manifest)
+    requests = []
+
+    def fake_urlopen(request, timeout=None):
+        requests.append(request.full_url)
+        if request.full_url == api_url:
+            return _Reply(api_url, json.dumps(release).encode("utf-8"))
+        raise AssertionError(f"API 内已有有效签名清单，不应再依赖不稳定资产地址：{request.full_url}")
+
+    monkeypatch.setattr("ui.update_manager.urllib.request.urlopen", fake_urlopen)
+    manager = UpdateManager(
+        current_version="1.6.0", target_exe=tmp_path / "app.exe", root=tmp_path / "cache",
+        frozen=True, manifest_url=manifest_url, api_url=api_url, parent_pid=0,
+    )
+    manager.set_preferences({"auto_check": True, "auto_download": False, "auto_install_on_exit": False})
+    try:
+        assert manager.start_check(force=True)
+        assert _wait(lambda: manager.state["status"] if manager.state["status"] not in {"idle", "checking"} else None) == "available"
+        info = manager.state["info"]
+        assert info.signed and info.schema == 2 and info.latest == "2.0.0" and info.can_self_update
+        assert manager._payload == manifest
+        assert requests == [api_url]
+    finally:
+        manager.shutdown()
+
+
+def test_manager_falls_back_to_direct_signed_manifest_when_api_has_no_copy(
+    tmp_path, monkeypatch, signing_key
+):
+    from ui.update_manager import UpdateManager
+
+    manifest, _ = _manifest(tmp_path)
+    manifest_url = "https://example.test/releases/latest/download/update-manifest.json"
+    api_url = "https://api.example.test/releases/latest"
+    direct = json.dumps(manifest).encode("utf-8")
+    requests = []
+
+    def fake_urlopen(request, timeout=None):
+        requests.append(request.full_url)
+        if request.full_url == api_url:
+            return _Reply(api_url, json.dumps({"tag_name": "v2.0.0", "body": "旧版说明，没有嵌入副本"}).encode("utf-8"))
+        if request.full_url == manifest_url:
+            return _Reply(manifest_url, direct)
+        raise AssertionError(request.full_url)
+
+    monkeypatch.setattr("ui.update_manager.urllib.request.urlopen", fake_urlopen)
+    manager = UpdateManager(
+        current_version="1.6.0", target_exe=tmp_path / "app.exe", root=tmp_path / "cache",
+        frozen=True, manifest_url=manifest_url, api_url=api_url, parent_pid=0,
+    )
+    manager.set_preferences({"auto_download": False})
+    try:
+        assert manager.start_check(force=True)
+        assert _wait(lambda: manager.state["status"] if manager.state["status"] not in {"idle", "checking"} else None) == "available"
+        assert manager.state["info"].signed and manager.state["info"].can_self_update
+        assert requests == [api_url, manifest_url]
+    finally:
+        manager.shutdown()
+
+
+def test_manager_retries_transient_check_failures(tmp_path, monkeypatch, signing_key):
+    from ui.update_manager import UpdateManager
+
+    manifest, _ = _manifest(tmp_path)
+    manifest_url = "https://example.test/releases/latest/download/update-manifest.json"
+    attempts = []
+
+    def flaky_urlopen(request, timeout=None):
+        attempts.append(request.full_url)
+        if len(attempts) < 3:
+            raise TimeoutError("temporary network timeout")
+        return _Reply(manifest_url, json.dumps(manifest).encode("utf-8"))
+
+    monkeypatch.setattr("ui.update_manager.urllib.request.urlopen", flaky_urlopen)
+    monkeypatch.setattr("ui.update_manager.MANIFEST_RETRY_DELAYS", (0.0, 0.0))
+    manager = UpdateManager(
+        current_version="1.6.0", target_exe=tmp_path / "app.exe", root=tmp_path / "cache",
+        frozen=True, manifest_url=manifest_url, parent_pid=0,
+    )
+    manager.set_preferences({"auto_download": False})
+    try:
+        assert manager.start_check(force=True)
+        assert _wait(lambda: manager.state["status"] if manager.state["status"] not in {"idle", "checking"} else None) == "available"
+        assert manager.state["info"].signed and len(attempts) == 3
+    finally:
+        manager.shutdown()
+
+
+def test_manager_unsigned_api_fallback_is_manual_only_and_tamper_is_not_trusted(
+    tmp_path, monkeypatch, signing_key
+):
+    from ui.update_manager import UpdateManager
+
+    manifest, _ = _manifest(tmp_path)
+    tampered = copy.deepcopy(manifest)
+    tampered["asset"]["url"] = "https://evil.test/HuangLatinToolbox.exe"
+    manifest_url = "https://example.test/releases/latest/download/update-manifest.json"
+    api_url = "https://api.example.test/releases/latest"
+    release = _release_with_manifest(manifest, marker_manifest=tampered)
+    release["assets"] = [{
+        "name": "HuangLatinToolbox.exe",
+        "browser_download_url": "https://example.test/download/HuangLatinToolbox.exe",
+        "size": 123,
+    }]
+    requests = []
+
+    def fake_urlopen(request, timeout=None):
+        requests.append(request.full_url)
+        if request.full_url == api_url:
+            return _Reply(api_url, json.dumps(release).encode("utf-8"))
+        raise TimeoutError("asset endpoint unavailable")
+
+    monkeypatch.setattr("ui.update_manager.urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr("ui.update_manager.MANIFEST_RETRY_DELAYS", (0.0, 0.0))
+    manager = UpdateManager(
+        current_version="1.6.0", target_exe=tmp_path / "app.exe", root=tmp_path / "cache",
+        frozen=True, manifest_url=manifest_url, api_url=api_url, parent_pid=0,
+    )
+    try:
+        assert manager.start_check(force=True)
+        status = _wait(lambda: manager.state["status"] if manager.state["status"] not in {"idle", "checking"} else None)
+        assert status == "available_manual", manager.state
+        info = manager.state["info"]
+        assert info.latest == "2.0.0" and not info.signed and not info.can_self_update
+        assert manager._payload is None and manager.can_install is False
+        assert manager.download_now() is False and manager.start_install(relaunch=True, manual=True) is False
+        assert "签名清单暂时无法取得" in manager.state["message"]
+        # API 一次成功；资产端点三次重试均失败后，才降级为仅手动提示。
+        assert requests == [api_url, manifest_url, manifest_url, manifest_url]
+    finally:
+        manager.shutdown()
+
+
+def test_manager_reports_error_after_retries_are_exhausted(tmp_path, monkeypatch, signing_key):
+    from ui.update_manager import UpdateManager
+
+    manifest_url = "https://example.test/update.json"
+    attempts = []
+
+    def offline(request, timeout=None):
+        attempts.append(request.full_url)
+        raise TimeoutError("network unreachable")
+
+    monkeypatch.setattr("ui.update_manager.urllib.request.urlopen", offline)
+    monkeypatch.setattr("ui.update_manager.MANIFEST_RETRY_DELAYS", (0.0, 0.0))
+    manager = UpdateManager(
+        current_version="1.6.0", target_exe=tmp_path / "app.exe", root=tmp_path / "cache",
+        frozen=True, manifest_url=manifest_url, parent_pid=0,
+    )
+    try:
+        assert manager.start_check(force=True)
+        status = _wait(lambda: manager.state["status"] if manager.state["status"] not in {"idle", "checking"} else None)
+        assert status == "error" and "检查更新失败：" in manager.state["message"]
+        assert len(attempts) == 3
+    finally:
+        manager.shutdown()
+
+
+class _DownloadReply(_Reply):
+    def __init__(self, url: str, body: bytes, *, status: int = 200, headers: dict | None = None):
+        super().__init__(url, body)
+        self.status = status
+        self.headers = {**self.headers, **(headers or {})}
+
+
+@pytest.mark.parametrize("honor_range", [True, False])
+def test_manager_resumes_truncated_download_and_rehashes(
+    tmp_path, monkeypatch, signing_key, honor_range
+):
+    from ui.update_manager import UpdateManager
+
+    manifest, asset = _manifest(tmp_path)
+    manifest_url = "https://example.test/releases/latest/download/update-manifest.json"
+    asset_url = manifest["asset"]["url"]
+    split = len(asset) // 3
+    asset_requests: list[str | None] = []
+
+    def fake_urlopen(request, timeout=None):
+        if request.full_url == manifest_url:
+            return _Reply(manifest_url, json.dumps(manifest).encode("utf-8"))
+        if request.full_url != asset_url:
+            raise AssertionError(request.full_url)
+        range_header = next(
+            (value for key, value in request.header_items() if key.lower() == "range"), None
+        )
+        asset_requests.append(range_header)
+        if range_header is None:
+            # 第一次连接只给前 1/3 就断开。
+            return _DownloadReply(
+                asset_url, asset[:split], headers={"Content-Length": str(len(asset))}
+            )
+        assert range_header == f"bytes={split}-"
+        if not honor_range:
+            # 某些 CDN 会忽略 Range；客户端必须丢弃旧摘要并从头校验。
+            return _DownloadReply(
+                asset_url, asset, headers={"Content-Length": str(len(asset))}
+            )
+        remaining = asset[split:]
+        return _DownloadReply(
+            asset_url,
+            remaining,
+            status=206,
+            headers={"Content-Range": f"bytes {split}-{len(asset) - 1}/{len(asset)}"},
+        )
+
+    monkeypatch.setattr("ui.update_manager.urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr("ui.update_manager.DOWNLOAD_RETRY_DELAYS", (0.0, 0.0, 0.0))
+    manager = UpdateManager(
+        current_version="1.6.0", target_exe=tmp_path / "app.exe", root=tmp_path / "cache",
+        frozen=True, manifest_url=manifest_url, parent_pid=0,
+    )
+    manager.set_preferences({"auto_download": True})
+    try:
+        assert manager.start_check(force=True)
+        status = _wait(
+            lambda: manager.state["status"]
+            if manager.state["status"] in {"ready", "error", "available"}
+            else None
+        )
+        assert status == "ready", manager.state
+        assert asset_requests == [None, f"bytes={split}-"]
+        assert manager.state["downloaded"] == manager.state["total"] == len(asset)
+        staged = self_update.staged_path(manifest["asset"]["sha256"], tmp_path / "cache")
+        assert staged.read_bytes() == asset
     finally:
         manager.shutdown()

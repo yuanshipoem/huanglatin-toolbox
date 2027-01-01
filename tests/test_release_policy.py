@@ -79,6 +79,24 @@ def test_publish_waits_for_verified_build_and_verifies_existing_tag():
     assert "failure()" in build and "release-failure-diagnostics" in build
 
 
+def test_publish_embeds_the_verified_signed_manifest_in_release_body():
+    """网络访问 Release 资产受限时，客户端可经 API 正文取回同一份已签清单。"""
+    _, publish = WORKFLOW.split("\n  publish:\n", 1)
+    assert "<!-- HUANGLATIN_UPDATE_MANIFEST_BASE64_START -->" in publish
+    assert "<!-- HUANGLATIN_UPDATE_MANIFEST_BASE64_END -->" in publish
+    assert "base64.b64encode(Path(sys.argv[2]).read_bytes())" in publish
+    assert '"$notes_file" "release-files/update-manifest.json"' in publish
+    assert 'cat docs/release-notes.md >> "$notes_file"' in publish
+    assert publish.index("HUANGLATIN_UPDATE_MANIFEST_BASE64_START") < publish.index(
+        "gh release create"
+    )
+    # 嵌入的只能是构建阶段已验签、哈希一致的下载资产对应清单，而非 API 的未签资料。
+    build, _ = WORKFLOW.split("\n  publish:\n", 1)
+    assert "python tools/verify_update_manifest.py --manifest dist/update-manifest.json" in build
+    assert "release-files/update-manifest.json" in publish
+    assert "notes_file=\"$RUNNER_TEMP/release-notes-final.md\"" in publish
+
+
 def test_release_dependencies_are_fully_locked_and_match_verified_environment():
     first_content_line = next(line for line in LOCK.splitlines() if line.strip() and not line.startswith("#"))
     assert "==" in first_content_line
