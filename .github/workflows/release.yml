@@ -134,7 +134,7 @@ jobs:
           }
           $expected = Get-Content "dist/SHA256SUMS.txt" -Encoding utf8
           $manifest = Get-Content "dist/update-manifest.json" -Raw -Encoding utf8 | ConvertFrom-Json
-          $assetHash = (Get-FileHash -Algorithm SHA256 -FilePath "dist/HuangLatinToolbox.exe").Hash.ToLowerInvariant()
+          $assetHash = (Get-FileHash -Algorithm SHA256 -Path "dist/HuangLatinToolbox.exe").Hash.ToLowerInvariant()
           if ($assetHash -ne $manifest.asset.sha256) {
             Write-Error "HuangLatinToolbox.exe 的实际 SHA-256 与 update-manifest.json 不一致"
             exit 1
