@@ -1042,13 +1042,15 @@ class ActivityPage(QWidget):
 
     def _style_period_buttons(self) -> None:
         p = Theme.palette()
+        controls = p.control_colors()
         for key, button in self._period_buttons.items():
             checked = key == self.period
             button.setStyleSheet(
                 "QPushButton {"
                 f"color:{p.accent_text if checked else p.text_secondary};"
-                f"background:{p.accent if checked else p.surface_alt};"
+                f"background:{controls['primary'] if checked else p.surface_alt};"
                 "border:none; border-radius:8px; padding:0 12px; font-size:11px;"
                 "}"
-                f"QPushButton:hover {{ background:{p.accent if checked else p.surface_hover}; }}"
+                f"QPushButton:hover {{ background:{controls['hover'] if checked else p.surface_hover}; }}"
+                f"QPushButton:pressed {{ background:{controls['pressed'] if checked else p.surface_alt}; }}"
             )

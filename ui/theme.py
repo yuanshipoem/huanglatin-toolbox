@@ -56,12 +56,18 @@ class Palette:
     shadow: str = "#16263D"
     primary_hover: str = ""
     primary_pressed: str = ""
+    # 实色强调填充与“表面上的强调文字”分开取色：醇黑主题靠它托住白字，
+    # 同时保留更亮的 accent 给深色表面上的链接、选中态和描边。
+    accent_fill: str = ""
+    scroll_track: str = ""
 
     def control_colors(self) -> dict[str, str]:
         text = self.accent_text
+        primary = self.accent_fill or self.accent
         return {
-            "primary": self.accent, "primary_fg": text,
-            "hover": self.accent_hover or self.accent, "pressed": self.primary_pressed or self.accent_hover or self.accent,
+            "primary": primary, "primary_fg": text,
+            "hover": self.primary_hover or self.accent_hover or primary,
+            "pressed": self.primary_pressed or self.primary_hover or self.accent_hover or primary,
             "secondary": self.surface_alt, "secondary_fg": self.text, "secondary_hover": self.surface_hover,
             "soft": self.accent_soft, "soft_fg": self.accent_on_soft or self.accent,
             "quiet": "transparent", "quiet_fg": self.text_secondary,
@@ -89,13 +95,16 @@ LIGHT = Palette(
     text_secondary="#5F5F64",
     text_tertiary="#6F6F74",
     accent="#0071E3",
+    accent_fill="#0071E3",
     accent_hover="#0062C4",
     primary_pressed="#004FA3",
     accent_soft="#EAF3FD",
     accent_text="#FFFFFF",
+    accent_on_soft="#005FC4",
     border="#E8E8ED",
     separator="#E5E5EA",
-    scroll_handle="#D2D2D7",
+    scroll_handle="#86868B",
+    scroll_track="#EBEBF0",
     icon_tint="#6F6F74",
     window_btn="#6F6F74",
     window_btn_hover="#E8E8ED",
@@ -115,15 +124,20 @@ DARK = Palette(
     surface_hover="#343436",
     surface_selected="#1E3A5F",
     text="#F5F5F7",
-    text_secondary="#A1A1A6",
-    text_tertiary="#9A9A9F",
-    accent="#0A84FF",
+    text_secondary="#B4B4BA",
+    text_tertiary="#A8A8AD",
+    # 亮蓝留给深色表面上的文字与描边；实色按钮用较深的填充托住白字。
+    accent="#5CB3FF",
+    accent_fill="#0A72D6",
+    accent_on_soft="#5CB3FF",
     accent_hover="#0874E0",
     accent_soft="#1C3552",
     accent_text="#FFFFFF",
+    primary_hover="#0874E0",
     border="#3A3A3C",
     separator="#38383A",
-    scroll_handle="#48484A",
+    scroll_handle="#98989D",
+    scroll_track="#3A3A3C",
     icon_tint="#98989D",
     window_btn="#98989D",
     window_btn_hover="#3A3A3C",
@@ -146,15 +160,19 @@ CREAM = Palette(
     danger="#A32F27",
     danger_soft="#F7E5DD",
     shadow="#4B341A",
-    primary_hover="#EDAA50",
-    primary_pressed="#BA7619",
+    # 暖底配深墨字：悬停、按下用更明亮的姜黄来托住小字（5.8 / 6.9），
+    # 不再沿用会压暗前景的旧 hover/pressed。
+    primary_hover="#E09A35",
+    primary_pressed="#EDAA50",
     accent="#D98A1F",         # 姜黄强调（指示灯橙黄，略压深保证可读）
+    accent_fill="#D98A1F",
     accent_hover="#BF7617",
     accent_soft="#F6E3B8",    # 强调柔底
     accent_text="#3A2A10",    # 强调色上的深棕文字（姜黄底配深字，对比度更佳）
     border="#E9DFC4",         # 边框（暖米）
     separator="#E5D9B8",      # 分隔线
-    scroll_handle="#D8C9A4",  # 滚动条
+    scroll_handle="#8B7650",  # 滚动条（静息滑块与表面 ≥3:1）
+    scroll_track="#EADDC0",  # 滚动条轨道：比卡片略深一档
     icon_tint="#8A7C5E",      # 图标
     window_btn="#786A4E",     # 窗口按钮（小字/图标也需要 3:1 以上）
     window_btn_hover="#E9DFC4",
@@ -181,12 +199,14 @@ RETRO = Palette(
     primary_hover="#FFCA79",
     primary_pressed="#E3A23F",
     accent="#F0AE45",         # 姜黄指示灯（强调色；提亮后压得住墨绿与选中底）
+    accent_fill="#F0AE45",
     accent_hover="#FFBE59",
     accent_soft="#3E4A2A",    # 强调色柔底：墨绿里偏暖的一档，不再是突兀的棕色
     accent_text="#241C08",    # 强调色上的深色文字
     border="#465242",         # 边框
     separator="#4A5648",      # 分隔线（比卡片 surface 亮一档，发丝线/网格才看得见）
-    scroll_handle="#6C7863",  # 滚动条
+    scroll_handle="#A3B496",  # 滚动条（比原稿更亮，静息可见）
+    scroll_track="#344034",  # 滚动条轨道
     icon_tint="#C2CFAD",      # 图标
     window_btn="#C2CFAD",     # 窗口按钮
     window_btn_hover="#41503F",
@@ -613,7 +633,7 @@ def stylesheet() -> str:
 
     # 主按钮上的焦点环必须同时在填充色和窗口底色上清晰：深色主题用白环，
     # 浅色主题用深环（主题主色都足够亮，深环对比度 >= 4.4:1）。
-    primary_ring = "#FFFFFF" if Theme.dark or _luminance(p.accent) < 0.12 else "#121212"
+    primary_ring = "#FFFFFF" if Theme.dark or _luminance(c["primary"]) < 0.12 else "#121212"
     font_stack = (
         '"SF Pro Display", "SF Pro Text", -apple-system, "Segoe UI", '
         '"PingFang SC", "Microsoft YaHei", sans-serif'
@@ -660,7 +680,7 @@ def stylesheet() -> str:
         padding: 7px 30px 7px 34px;
         min-height: 20px;
         color: {p.text};
-        selection-background-color: {p.accent};
+        selection-background-color: {c['primary']};
         selection-color: {p.accent_text};
     }}
     QLineEdit#search:focus {{ border: 2px solid {p.accent}; padding: 6px 29px 6px 33px; }}
@@ -669,17 +689,23 @@ def stylesheet() -> str:
     QScrollArea {{ background: transparent; border: none; }}
     QScrollArea > QWidget > QWidget {{ background: transparent; }}
     QScrollBar:vertical {{
-        background: transparent; border: none; width: 8px; margin: 5px 2px 5px 0;
+        background: {p.scroll_track or p.surface_alt};
+        border: none; width: 14px; margin: 3px 2px 3px 1px; border-radius: 7px;
     }}
     QScrollBar::handle:vertical {{
-        background: {p.scroll_handle}; border: none; border-radius: 3px; min-height: 30px;
+        background: {p.scroll_handle}; border: none; border-radius: 7px; min-height: 36px;
     }}
-    QScrollBar::handle:vertical:hover, QScrollBar::handle:vertical:pressed {{ background: {p.text_tertiary}; }}
+    QScrollBar::handle:vertical:hover, QScrollBar::handle:vertical:pressed {{ background: {p.text_secondary}; }}
     QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
     QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: transparent; }}
-    QScrollBar:horizontal {{ height: 7px; background: transparent; border: none; }}
-    QScrollBar::handle:horizontal {{ background: {p.scroll_handle}; border: none; border-radius: 3px; min-width: 28px; }}
-    QScrollBar::handle:horizontal:hover, QScrollBar::handle:horizontal:pressed {{ background: {p.text_tertiary}; }}
+    QScrollBar:horizontal {{
+        height: 14px; background: {p.scroll_track or p.surface_alt};
+        border: none; margin: 1px 3px 2px 3px; border-radius: 7px;
+    }}
+    QScrollBar::handle:horizontal {{
+        background: {p.scroll_handle}; border: none; border-radius: 7px; min-width: 36px;
+    }}
+    QScrollBar::handle:horizontal:hover, QScrollBar::handle:horizontal:pressed {{ background: {p.text_secondary}; }}
     QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{ width: 0; }}
     QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{ background: transparent; }}
 
@@ -766,7 +792,7 @@ def stylesheet() -> str:
         border-radius: 9px; padding: 6px;
     }}
     QMenu::item {{ padding: 7px 26px 7px 12px; border-radius: 5px; }}
-    QMenu::item:selected {{ background: {p.accent}; color: {p.accent_text}; }}
+    QMenu::item:selected {{ background: {c['primary']}; color: {p.accent_text}; }}
     QMenu::separator {{ height: 1px; background: {p.separator}; margin: 5px 8px; }}
 
     QDialog {{ background: {p.window}; }}
@@ -782,7 +808,7 @@ def stylesheet() -> str:
         border: 1px solid {p.border}; border-radius: 4px;
     }}
     QCheckBox::indicator:hover {{ border: 1px solid {p.accent}; }}
-    QCheckBox::indicator:checked {{ background: {p.accent}; border: 1px solid {p.accent}; }}
+    QCheckBox::indicator:checked {{ background: {c['primary']}; border: 1px solid {c['primary']}; }}
     QCheckBox::indicator:disabled {{ background: {p.surface_alt}; }}
     QComboBox QAbstractItemView {{
         background: {p.surface}; color: {p.text}; border: 1px solid {p.border};

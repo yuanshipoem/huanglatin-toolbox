@@ -258,8 +258,11 @@ class _EditorialHero(QWidget):
             start = _mix(p.text, "#000000", 0.08)
             end = _mix(p.text, p.accent, 0.18)
             ink = QColor(p.surface)
-        muted = _mix(ink, end, 0.38)
-        accent = _mix(p.accent, ink, 0.24 if not Theme.dark else 0.10)
+        # 封面是一块深色画布：注脚和强调字都要真的读得清。
+        # 旧值在回应的半透明底板上只有 3.5–4.4:1；提高与墨色的混合比例后，
+        # 四套主题的强调小字、弱化注脚在各自底板都达到 4.5:1。
+        muted = _mix(ink, end, 0.22)
+        accent = _mix(p.accent, ink, 0.52 if not Theme.dark else 0.28)
         return {"start": start, "end": end, "ink": ink, "muted": muted, "accent": accent}
 
     def paintEvent(self, event) -> None:  # noqa: N802
@@ -781,6 +784,7 @@ class WeeklyPage(QWidget):
         # ① 封面式的一句话回顾
         hero = _EditorialHero(report_week)
         tones = hero.tones(p)
+        controls = p.control_colors()
         box = QVBoxLayout(hero)
         box.setContentsMargins(30, 18, 30, 19)
         box.setSpacing(0)
@@ -852,8 +856,8 @@ class WeeklyPage(QWidget):
                     "font-size:11px; }"
                     f"QPushButton#weeklyResponseChoice:hover {{ background:{hover_bg.name()}; "
                     f"border-color:{tones['accent'].name()}; }}"
-                    f"QPushButton#weeklyResponseChoice:checked {{ background:{tones['accent'].name()}; "
-                    f"color:{p.accent_text}; border-color:{tones['accent'].name()}; font-weight:600; }}"
+                    f"QPushButton#weeklyResponseChoice:checked {{ background:{controls['primary']}; "
+                    f"color:{controls['primary_fg']}; border-color:{controls['primary']}; font-weight:600; }}"
                 )
                 button.clicked.connect(lambda _checked=False, value=status: self._on_response_choice(value))
                 button.installEventFilter(self)
@@ -870,7 +874,7 @@ class WeeklyPage(QWidget):
             response_edit.setStyleSheet(
                 f"QPlainTextEdit#weeklyResponseText {{ background:{tones['end'].name()}; color:{tones['ink'].name()}; "
                 f"border:1px solid {panel_border.name()}; border-radius:8px; padding:6px 8px; "
-                f"selection-background-color:{tones['accent'].name()}; selection-color:{p.accent_text}; }}"
+                f"selection-background-color:{controls['primary']}; selection-color:{controls['primary_fg']}; }}"
                 f"QPlainTextEdit#weeklyResponseText:focus {{ border:1px solid {tones['accent'].name()}; }}"
             )
             self._response_edit = response_edit
@@ -903,7 +907,8 @@ class WeeklyPage(QWidget):
             save_response_button.setStyleSheet(
                 f"QPushButton#weeklyResponseSave {{ background:{tones['ink'].name()}; color:{tones['end'].name()}; "
                 "border:none; border-radius:8px; padding:0 12px; font-size:11px; font-weight:600; }"
-                f"QPushButton#weeklyResponseSave:hover {{ background:{tones['accent'].name()}; color:{p.accent_text}; }}"
+                f"QPushButton#weeklyResponseSave:hover {{ background:{controls['primary']}; "
+                f"color:{controls['primary_fg']}; }}"
             )
             save_response_button.clicked.connect(self.save_response)
             save_response_button.installEventFilter(self)

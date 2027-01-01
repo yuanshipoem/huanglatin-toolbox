@@ -320,6 +320,7 @@ class ScenesPage(QWidget):
 
     def _apply_style(self) -> None:
         p = Theme.palette()
+        controls = p.control_colors()
         px = Theme.px
         dark = Theme.mode() == "dark"
         good = "#6FD0A3" if dark else "#2D855E"
@@ -390,11 +391,11 @@ class ScenesPage(QWidget):
             QLabel#emptyTitle {{ color:{p.text}; font-family:"Noto Serif SC","Source Han Serif SC","STSong","SimSun"; font-size:{px(18)}px; font-weight:700; }}
             QLabel#emptyHint {{ color:{p.text_secondary}; font-size:{px(11.5)}px; }}
             QPushButton#scenesPrimary {{
-                background:{p.accent}; color:{p.accent_text}; border:none; border-radius:9px;
+                background:{controls['primary']}; color:{p.accent_text}; border:none; border-radius:9px;
                 padding:7px 17px; font-weight:700; min-height:18px; max-height:18px;
             }}
-            QPushButton#scenesPrimary:hover {{ background:{p.primary_hover}; }}
-            QPushButton#scenesPrimary:pressed {{ background:{p.primary_pressed}; }}
+            QPushButton#scenesPrimary:hover {{ background:{controls['hover']}; }}
+            QPushButton#scenesPrimary:pressed {{ background:{controls['pressed']}; }}
             QPushButton#scenesPrimary:disabled {{ background:{p.surface_alt}; color:{p.text_tertiary}; }}
             QPushButton#scenesSecondary {{
                 background:{p.surface}; color:{p.text_secondary}; border:1px solid {p.border}; border-radius:9px;

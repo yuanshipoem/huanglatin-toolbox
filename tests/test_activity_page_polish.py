@@ -144,14 +144,19 @@ def test_reports_restore_full_charts_and_use_agent_specific_empty_copy(qapp, tmp
 
 
 def test_scrollbars_explicitly_paint_transparent_tracks(qapp) -> None:
-    original = bool(Theme.dark)
+    original = (Theme.light_theme, Theme.dark_theme, Theme.theme_mode, bool(Theme.dark))
     try:
-        for dark in (False, True):
-            Theme.dark = dark
+        for dark, expected in ((False, "light"), (True, "dark")):
+            Theme.set_pair("light", "dark", dark=dark, theme_mode=expected)
+            p = Theme.palette()
             qss = stylesheet()
             assert "QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }" in qss
             assert "QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal { background: transparent; }" in qss
             assert "QScrollBar::handle:vertical:hover, QScrollBar::handle:vertical:pressed" in qss
-            assert "border: none; border-radius: 3px; min-height: 30px;" in qss
+            # 滚动条不只是“可见”：轨道铺满宽度，滑块加宽并保留圆头与足够长度。
+            assert f"QScrollBar:vertical {{\n        background: {p.scroll_track};" in qss
+            assert f"QScrollBar::handle:vertical {{\n        background: {p.scroll_handle}; border: none; border-radius: 7px; min-height: 36px;" in qss
+            assert "QScrollBar:vertical" in qss and "width: 14px;" in qss
+            assert f"QScrollBar::handle:vertical:hover, QScrollBar::handle:vertical:pressed {{ background: {p.text_secondary}; }}" in qss
     finally:
-        Theme.dark = original
+        Theme.light_theme, Theme.dark_theme, Theme.theme_mode, Theme.dark = original

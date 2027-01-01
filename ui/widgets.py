@@ -124,11 +124,12 @@ _DANGER = "#E8605A"
 
 def menu_style() -> str:
     p = Theme.palette()
+    primary = p.control_colors()["primary"]
     return (
         f"QMenu {{ background:{p.surface}; border:1px solid {p.border}; "
         f"border-radius:10px; padding:6px; }}"
         f"QMenu::item {{ padding:8px 26px 8px 12px; border-radius:6px; }}"
-        f"QMenu::item:selected {{ background:{p.accent}; color:{p.accent_text}; }}"
+        f"QMenu::item:selected {{ background:{primary}; color:{p.accent_text}; }}"
         f"QMenu::separator {{ height:1px; background:{p.separator}; margin:5px 8px; }}"
     )
 
@@ -146,6 +147,8 @@ class WindowButton(QPushButton):
         self.symbol = symbol
         self.setObjectName("windowButton")
         self.setToolTip(tooltip)
+        # 纯图标按钮没有可见文字，显式给出稳定的无障碍名称。
+        self.setAccessibleName(tooltip)
         self.setFixedSize(30, 30)
         self.setCursor(Qt.ArrowCursor)
         if symbol == "close":
@@ -457,6 +460,7 @@ class CategoryButton(_MotionMixin, QFrame):
         painter.setRenderHint(QPainter.Antialiasing, True)
 
         sel, hov = self._sel, self._hov
+        controls = p.control_colors()
         cy = self.height() / 2
         center = round(cy)
         rect = self.rect().adjusted(1, 0, -1, 0)
@@ -524,7 +528,7 @@ class CategoryButton(_MotionMixin, QFrame):
             badge_rect = QRect(
                 self.width() - target_width - 8, round(cy - 8), target_width, 18
             )
-            painter.setBrush(QColor(p.accent))
+            painter.setBrush(QColor(controls["primary"]))
             painter.setPen(Qt.NoPen)
             painter.drawRoundedRect(badge_rect, 9, 9)
             painter.setPen(QColor(p.accent_text))
@@ -1360,7 +1364,7 @@ class ToolCard(QFrame):
 
         button_rect = QRect(width - 46, 123, 28, 28)
         active = self.hovered or self.kb_selected or self._focused
-        painter.setBrush(QColor(p.accent if active else p.surface_alt))
+        painter.setBrush(QColor(p.control_colors()["primary"] if active else p.surface_alt))
         painter.setPen(Qt.NoPen)
         painter.drawEllipse(button_rect)
         arrow = glyph_icon("arrow", 13, p.accent_text if active else p.accent)
@@ -1451,7 +1455,7 @@ class ToolCard(QFrame):
 
         active = self.hovered or self.kb_selected or self._focused
         button_rect = QRect(width - 46, (height - 28) // 2, 28, 28)
-        painter.setBrush(QColor(p.accent if active else p.surface_alt))
+        painter.setBrush(QColor(p.control_colors()["primary"] if active else p.surface_alt))
         painter.setPen(Qt.NoPen)
         painter.drawEllipse(button_rect)
         arrow = glyph_icon("arrow", 13, p.accent_text if active else p.accent)
@@ -1717,6 +1721,7 @@ class SectionDropPanel(QFrame):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
         paint = Theme.palette()
+        primary = paint.control_colors()["primary"]
         wash = QColor(paint.accent)
         wash.setAlpha(24)
         painter.setBrush(wash)
@@ -1733,7 +1738,7 @@ class SectionDropPanel(QFrame):
             x = max(10, self.width() - box_w - 12)
             box = QRectF(x, 5, box_w, box_h)
             painter.setPen(Qt.NoPen)
-            painter.setBrush(QColor(paint.accent))
+            painter.setBrush(QColor(primary))
             painter.drawRoundedRect(box, 7, 7)
             painter.setPen(QColor(paint.accent_text))
             painter.drawText(box, Qt.AlignVCenter | Qt.AlignHCenter, text)
@@ -2049,7 +2054,7 @@ class ToggleSwitch(QWidget):
             painter.setOpacity(0.45)
 
         track = QRectF(2.5, 2.5, self.W - 1.0, self.H - 1.0)
-        on_color = QColor(p.accent)
+        on_color = QColor(p.control_colors()["primary"])
         off_color = QColor(p.surface_alt if Theme.dark else p.border)
         # 滑动过程中在两种底色间插值，避免中途出现生硬色块
         mix = self._pos
@@ -2552,6 +2557,10 @@ class _DialogBase(QDialog):
     def _apply_dialog_sheet(self) -> None:
         """整套对话框配色：换主题后重刷这里，不用重建控件。"""
         p = Theme.palette()
+        controls = p.control_colors()
+        primary = controls["primary"]
+        primary_hover = controls["hover"]
+        primary_pressed = controls["pressed"]
         self.setStyleSheet(
             f"QDialog {{ background:transparent; }}"
             f"QFrame#dialogShell {{ background:{p.window}; border:1px solid {p.border}; border-radius:14px; }}"
@@ -2559,12 +2568,16 @@ class _DialogBase(QDialog):
             f"QLabel#dialogDesc {{ color:{p.text_secondary}; font-size:12px; }}"
             f"QCheckBox {{ color:{p.text_secondary}; font-size:12px; spacing:7px; }}"
             f"QLabel#fieldLabel {{ color:{p.text_secondary}; font-size:12px; font-weight:600; }}"
+            f"QLabel#autofillHint {{ color:{p.text_secondary}; font-size:11.5px; }}"
             f"QLineEdit#field, QComboBox#field, QPlainTextEdit#field {{ background:{p.surface}; color:{p.text}; "
             f"border:1px solid {p.border}; border-radius:9px; padding:8px 11px; }}"
-            f"QPushButton#primary {{ background:{p.accent}; color:{p.accent_text}; border:none; "
+            f"QPushButton#primary {{ background:{primary}; color:{p.accent_text}; border:none; "
             f"border-radius:9px; padding:9px 20px; font-weight:600; }}"
+            f"QPushButton#primary:hover {{ background:{primary_hover}; }}"
+            f"QPushButton#primary:pressed {{ background:{primary_pressed}; }}"
             f"QPushButton#secondary {{ background:{p.surface}; color:{p.text}; "
             f"border:1px solid {p.border}; border-radius:9px; padding:9px 20px; }}"
+            f"QPushButton#secondary:hover {{ border-color:{primary}; background:{p.surface_hover}; }}"
             f"QPushButton#small {{ background:{p.surface}; color:{p.text}; "
             f"border:1px solid {p.border}; border-radius:8px; padding:5px 12px; "
             f"font-size:11.5px; min-height:18px; }}"
@@ -2642,6 +2655,11 @@ class _DialogBase(QDialog):
         self.footer.setSpacing(10)
         shell_layout.addLayout(self.footer)
         self._height_capped = False
+        # 标题、说明、边距和页脚加在一起是定值；正文视口怎么变它都不变。
+        # 首次布局后量一次并记住，之后不能拿「当前窗高 - 当前视口」现减：
+        # setFixedHeight 后 Qt 的布局/尺寸传播可能还没落定，那一减会把视口
+        # 又被算进 chrome，展开时多长出一截，反而把页脚顶出小屏。
+        self._dialog_chrome: Optional[int] = None
         # 高度自适应是默认：内容多长窗口多高。带标签页的面板自己定高，
         # 免得换一页就跳一次高度（见 AppSettingsDialog）。
         self._auto_height = True
@@ -2669,6 +2687,11 @@ class _DialogBase(QDialog):
 
     # ---- 高度：装不下就滚动，标题栏永远留在屏幕里 ----
 
+    def _available_height(self) -> int:
+        """当前屏幕扣掉任务栏后的可用高度；测试可覆写来模拟小屏。"""
+        screen = self.screen() or QGuiApplication.primaryScreen()
+        return screen.availableGeometry().height() if screen is not None else 0
+
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
         if self._height_capped:
@@ -2676,36 +2699,47 @@ class _DialogBase(QDialog):
         self._height_capped = True
         if not self._auto_height:
             # 定高的面板只在小屏上退让：页内自带滚动条，压一压还能用完
-            screen = self.screen() or QGuiApplication.primaryScreen()
-            if screen is not None:
-                limit = int(screen.availableGeometry().height() * 0.9)
+            available = self._available_height()
+            if available > 0:
+                limit = int(available * 0.9)
                 if self.height() > limit:
                     self.setFixedHeight(max(360, limit))
             self._center_pending = True
+            self._center_on_parent()
             return
+        if self._dialog_chrome is None and self.scroll.height() > 0:
+            # 显示前的首轮布局已经让窗体与滚动区形成了一套一致的几何，
+            # 这是最可靠的一次「窗高 - 视口高」；之后再改视口就不能现减。
+            measured = self.height() - self.scroll.height()
+            if measured >= 80:
+                self._dialog_chrome = measured
         self._relayout(first=True)
         self._center_pending = True  # 布局还会再长一次，等最终尺寸出来再居中
+        self._center_on_parent()
 
     def _relayout(self, first: bool = False) -> None:
         """按当前内容重算内容区高度。
 
         换 tab 后两页内容能差一半长，不重算不是留一大块空白，就是把底下的行切掉。
         """
-        screen = self.screen() or QGuiApplication.primaryScreen()
-        if screen is None:
+        available = self._available_height()
+        if available <= 0:
             return
-        available = screen.availableGeometry().height()
-        # 先按内容要高度，超出可用空间才让内容区滚动
+        # 先按内容要高度，超出可用空间才让内容区滚动。整窗（含阴影留白）
+        # 不超过屏幕可用高度的 90%，小屏上任务栏、标题和底部按钮都留得住。
         content_height = self._content_height()
         self.body.setMinimumHeight(content_height)  # 别让行被压扁，说明文字才不会被切
-        # 标题、说明、底部按钮的高度是固定的，剩下的才留给内容区
-        if first:
+        total_limit = max(1, int(available * 0.9))
+        chrome = self._dialog_chrome
+        if chrome is None:
+            # 首次 showEvent 时还没有真实稳定几何，用 sizeHint 偏保守地估。
             chrome = max(80, self.sizeHint().height() - self.scroll.height())
-        else:
-            chrome = max(80, self.height() - self.scroll.height())
-        limit = max(160, int(available * 0.9) - chrome)
-        self.scroll.setFixedHeight(min(max(120, content_height + 3), limit))
-        self.adjustSize()
+        limit = max(1, total_limit - chrome)
+        viewport = min(max(120, content_height + 3), limit)
+        self.scroll.setFixedHeight(viewport)
+        # adjustSize() 在顶层窗口上只可靠地放大，缩小时会沿用先前的默认
+        # 高度；直接算出整窗目标高度，才能让小屏上的弹窗也真正缩下来。
+        self.resize(self.width(), chrome + viewport)
 
     def _center_on_parent(self) -> None:
         """首次显示时把自己摆在父窗口中央（无父窗口则摆屏幕中央）。"""
@@ -2717,10 +2751,24 @@ class _DialogBase(QDialog):
             if screen is None:
                 return
             anchor = screen.availableGeometry()
-        self.move(anchor.center().x() - self.width() // 2, anchor.center().y() - self.height() // 2)
+        x = anchor.center().x() - self.width() // 2
+        y = anchor.center().y() - self.height() // 2
+        # 父窗靠边或小屏时也把弹窗夹回当前屏幕可用区域，不让底栏或
+        # 右上角关闭键落到屏幕外。
+        screen = self.screen() or QGuiApplication.primaryScreen()
+        if screen is not None:
+            available = screen.availableGeometry()
+            x = max(available.left(), min(x, available.right() - self.width() + 1))
+            y = max(available.top(), min(y, available.bottom() - self.height() + 1))
+        self.move(x, y)
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
+        # adjustSize 的几何传播要等这一轮布局落定；每次窗口真正定下来时
+        # 顺手刷新固定部分高度。setFixedHeight(正文) 不会触发窗口 resize，
+        # 所以不会把「新视口 + 旧窗高」那段瞬态量进去。
+        if self._auto_height and self.scroll.height() > 0 and self.height() >= self.scroll.height() + 80:
+            self._dialog_chrome = self.height() - self.scroll.height()
         if getattr(self, "_center_pending", False):
             self._center_on_parent()
 
@@ -2756,9 +2804,16 @@ class _DialogBase(QDialog):
         """
         margins = layout.contentsMargins()
         total = margins.top() + margins.bottom()
-        total += layout.spacing() * max(0, layout.count() - 1)
+        visible_items = []
         for index in range(layout.count()):
             item = layout.itemAt(index)
+            widget = item.widget()
+            # 明确隐藏的控件（例如折叠起来的图标网格）不应占高度或间距。
+            if widget is not None and widget.isHidden():
+                continue
+            visible_items.append(item)
+        total += layout.spacing() * max(0, len(visible_items) - 1)
+        for item in visible_items:
             widget = item.widget()
             if widget is not None and widget.hasHeightForWidth():
                 height = max(widget.heightForWidth(width), widget.minimumSizeHint().height())
@@ -2778,14 +2833,16 @@ class _DialogBase(QDialog):
         self.reject()
 
 
-class IconTile(QWidget):
-    """图标选择网格中的单个候选块：自绘精修，无边框、悬停浅底、选中细环。"""
+class IconTile(QAbstractButton):
+    """图标选择网格中的单个候选块：可聚焦、可用键盘选择的紧凑芯片。"""
 
-    TILE_W = 46
-    TILE_H = 52
+    TILE_W = 48
+    TILE_H = 48
     ICON_SIZE = 20
 
     selected = Signal(str)
+    focused = Signal(str)
+    navigate = Signal(str, str)
 
     def __init__(self, token: str, title: str, render, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -2796,11 +2853,24 @@ class IconTile(QWidget):
         self.hovered = False
         self._override: Optional[QPixmap] = None  # 本地图片预览
         self.setFixedSize(self.TILE_W, self.TILE_H)
+        self.setCheckable(True)
+        # 网格只保留一个 Tab 停靠点；其余芯片由方向键到达（见 IconPicker）。
+        self.setFocusPolicy(Qt.ClickFocus)
         self.setCursor(Qt.PointingHandCursor)
         self.setToolTip(title)
+        self.setAccessibleName(f"选择图标：{title}")
+        self.setAccessibleDescription("图标选项，未选中；按空格或回车选择")
+        self.clicked.connect(lambda _checked=False: self.selected.emit(self.token))
 
     def set_selected(self, selected: bool) -> None:
         self.selected_state = selected
+        if self.isChecked() != selected:
+            self.blockSignals(True)
+            self.setChecked(selected)
+            self.blockSignals(False)
+        self.setAccessibleDescription(
+            "图标选项，已选中" if selected else "图标选项，未选中；按空格或回车选择"
+        )
         self.update()
 
     def set_pixmap_override(self, pixmap: Optional[QPixmap]) -> None:
@@ -2817,45 +2887,76 @@ class IconTile(QWidget):
         self.update()
         super().leaveEvent(event)
 
+    def focusInEvent(self, event: QEvent) -> None:  # noqa: N802
+        super().focusInEvent(event)
+        self.focused.emit(self.token)
+        self.update()
+
+    def focusOutEvent(self, event: QEvent) -> None:  # noqa: N802
+        super().focusOutEvent(event)
+        self.update()
+
     def paintEvent(self, event) -> None:  # noqa: N802
         p = Theme.palette()
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
 
         # 背景：默认完全透明，悬停浅底，选中淡蓝底 + 细环
-        box = QRectF(1, 1, self.width() - 2, self.height() - 2)
-        if self.selected_state:
-            painter.setPen(QPen(QColor(p.accent), 1.2))
+        box = QRectF(2, 2, self.width() - 4, self.height() - 4)
+        selected = self.isChecked()
+        if selected:
+            painter.setPen(QPen(QColor(p.accent_fill or p.accent), 1.5))
             painter.setBrush(QColor(p.accent_soft))
             painter.drawRoundedRect(box, 9, 9)
         elif self.hovered:
             painter.setPen(Qt.NoPen)
-            painter.setBrush(QColor(p.surface_alt))
+            painter.setBrush(QColor(p.surface_hover))
             painter.drawRoundedRect(box, 9, 9)
+        if self.hasFocus():
+            # 键盘焦点用独立、清楚的环；和选中描边可同时出现，不靠颜色单独传达。
+            focus_box = QRectF(0.75, 0.75, self.width() - 1.5, self.height() - 1.5)
+            painter.setBrush(Qt.NoBrush)
+            painter.setPen(QPen(QColor(p.focus), 1.8))
+            painter.drawRoundedRect(focus_box, 10, 10)
 
         # 图形
         icon_size = self.ICON_SIZE
         if self._override is not None and not self._override.isNull():
             pixmap = self._override
         else:
-            pixmap = self._render(icon_size, p.accent if self.selected_state else p.icon_tint)
+            pixmap = self._render(icon_size, p.accent if selected else p.icon_tint)
         painter.drawPixmap(
-            (self.width() - icon_size) // 2, 7, icon_size, icon_size, pixmap
+            (self.width() - icon_size) // 2, 6, icon_size, icon_size, pixmap
         )
 
         # 中文名
         name_font = QFont()
         name_font.setPixelSize(Theme.px(9))
         painter.setFont(name_font)
-        painter.setPen(QColor(p.accent if self.selected_state else p.text_secondary))
+        painter.setPen(QColor(p.accent if selected else p.text_secondary))
         painter.drawText(
-            QRectF(0, 32, self.width(), 14), Qt.AlignHCenter | Qt.AlignTop, self.title
+            QRectF(0, 30, self.width(), 14), Qt.AlignHCenter | Qt.AlignTop, self.title
         )
         painter.end()
 
-    def mousePressEvent(self, event) -> None:  # noqa: N802
-        self.selected.emit(self.token)
-        super().mousePressEvent(event)
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        directions = {
+            Qt.Key_Left: "left",
+            Qt.Key_Right: "right",
+            Qt.Key_Up: "up",
+            Qt.Key_Down: "down",
+            Qt.Key_Home: "home",
+            Qt.Key_End: "end",
+        }
+        if event.key() in directions:
+            self.navigate.emit(self.token, directions[event.key()])
+            event.accept()
+            return
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter):
+            self.click()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
 
 class IconPicker(QWidget):
@@ -2864,32 +2965,48 @@ class IconPicker(QWidget):
     FILE_TOKEN = "__file__"
     AUTO_TOKEN = ""
     EXE_TOKEN = "@exe"
+    GRID_COLUMNS = 9
+    expandedChanged = Signal(bool)
 
     def __init__(
         self,
         initial: str = "",
         allow_program_icon: bool = False,
         parent: Optional[QWidget] = None,
+        compact: bool = False,
     ):
         super().__init__(parent)
         self._value = ""
         self._file_name = ""
+        self._compact = bool(compact)
+        self._expanded = not self._compact
+        self._active_token = ""
+        self._toggle_button: Optional[QPushButton] = None
+        self._preview: Optional[QLabel] = None
 
         column = QVBoxLayout(self)
         column.setContentsMargins(0, 0, 0, 0)
         column.setSpacing(8)
 
-        # 网格
+        # 展开后的选择网格：48×48 紧凑芯片，固定 9 列，行优先排列。
         self.grid_host = QWidget()
-        grid = FlowLayout(self.grid_host)
+        grid = QGridLayout(self.grid_host)
         grid.setContentsMargins(0, 0, 0, 0)
-        grid.setSpacing(6)
+        grid.setHorizontalSpacing(3)
+        grid.setVerticalSpacing(3)
+        grid.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+        self._grid = grid
+        self._tile_count = 0
         self.tiles: dict[str, IconTile] = {}
 
         def make_tile(token: str, title: str, render) -> IconTile:
             tile = IconTile(token, title, render, self.grid_host)
             tile.selected.connect(self._pick)
-            grid.addWidget(tile)
+            tile.focused.connect(self._set_active_token)
+            tile.navigate.connect(self._move_focus)
+            row, column = divmod(self._tile_count, self.GRID_COLUMNS)
+            grid.addWidget(tile, row, column, Qt.AlignLeft | Qt.AlignTop)
+            self._tile_count += 1
             self.tiles[token] = tile
             return tile
 
@@ -2904,16 +3021,153 @@ class IconPicker(QWidget):
             make_tile(self.EXE_TOKEN, "程序图标", lambda s, c: self._exe_tile(s, c))
         make_tile(self.FILE_TOKEN, "本地图片", lambda s, c: self._file_tile(s, c))
 
-        column.addWidget(self.grid_host)
-
-        # 当前选择的说明
+        # 当前选择的说明：始终单行，过长时中间省略，全文留在提示与可访问名里。
         self.caption = QLabel("")
         caption_font = QFont()
         caption_font.setPixelSize(Theme.px(11))
         self.caption.setFont(caption_font)
-        column.addWidget(self.caption)
+        self.caption.setWordWrap(False)
+        self.caption.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.caption.setMinimumHeight(self.caption.fontMetrics().height() + 2)
+
+        if self._compact:
+            bar = QWidget(self)
+            bar.setObjectName("iconPickerBar")
+            bar_layout = QHBoxLayout(bar)
+            bar_layout.setContentsMargins(0, 0, 0, 0)
+            bar_layout.setSpacing(8)
+            preview = QLabel(bar)
+            preview.setObjectName("iconPickerPreview")
+            preview.setFixedSize(IconTile.TILE_W, IconTile.TILE_H)
+            preview.setAlignment(Qt.AlignCenter)
+            preview.setAccessibleName("当前图标预览")
+            bar_layout.addWidget(preview)
+            bar_layout.addWidget(self.caption, 1)
+            toggle = QPushButton("更换图标…", bar)
+            toggle.setObjectName("secondary")
+            toggle.setCheckable(True)
+            toggle.setAccessibleName("更换图标")
+            toggle.setToolTip("展开图标选择")
+            toggle.clicked.connect(self._on_toggle_clicked)
+            bar_layout.addWidget(toggle, 0, Qt.AlignVCenter)
+            self._preview = preview
+            self._toggle_button = toggle
+            self.grid_host.hide()
+            column.addWidget(bar)
+            column.addWidget(self.grid_host)
+        else:
+            column.addWidget(self.grid_host)
+            column.addWidget(self.caption)
 
         self.set_value(initial)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        if hasattr(self, "caption"):
+            self._refresh_caption()
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        # 展开的网格是弹窗里的一个临时选择层：Esc 先退出这一层，不把
+        # 整个添加/编辑工具弹窗一并关掉。焦点在磁贴时按键会冒泡到这里。
+        if event.key() == Qt.Key_Escape and self._compact and self._expanded:
+            self._set_expanded(False)
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    # ---------- 紧凑模式与键盘导航 ----------
+
+    def _on_toggle_clicked(self, checked: bool = False) -> None:
+        self._set_expanded(bool(checked))
+
+    def _set_expanded(self, expanded: bool) -> None:
+        """紧凑模式的展开/收起；变更后由所属对话框重算高度。"""
+        if not self._compact or self._toggle_button is None:
+            return
+        expanded = bool(expanded)
+        if expanded == self._expanded:
+            return
+        self._expanded = expanded
+        button = self._toggle_button
+        button.blockSignals(True)
+        button.setChecked(expanded)
+        button.blockSignals(False)
+        button.setText("收起图标" if expanded else "更换图标…")
+        button.setToolTip("收起图标选择" if expanded else "展开图标选择")
+        button.setAccessibleName("收起图标" if expanded else "更换图标")
+        if expanded:
+            self.grid_host.show()
+            QTimer.singleShot(0, self, self._focus_active_tile)
+        else:
+            had_focus = self.grid_host.isAncestorOf(QApplication.focusWidget())
+            self.grid_host.hide()
+            if had_focus:
+                button.setFocus(Qt.TabFocusReason)
+        self.updateGeometry()
+        self.expandedChanged.emit(expanded)
+
+    def _focus_active_tile(self) -> None:
+        tile = self.tiles.get(self._active_token) or self.tiles.get(self.AUTO_TOKEN)
+        if tile is not None and tile.isVisible():
+            tile.setFocus(Qt.TabFocusReason)
+
+    def _tile_key_for_value(self) -> str:
+        if self._value.startswith("file:"):
+            return self.FILE_TOKEN
+        if self._value in self.tiles:
+            return self._value
+        return self.AUTO_TOKEN
+
+    def _set_active_token(self, token: str) -> None:
+        """Roving tab stop：整个网格只有一个 Tab 入口，其余仅能点击/方向键到达。"""
+        if token not in self.tiles:
+            return
+        self._active_token = token
+        for key, tile in self.tiles.items():
+            tile.setFocusPolicy(Qt.StrongFocus if key == token else Qt.ClickFocus)
+
+    def _move_focus(self, token: str, direction: str) -> None:
+        order = list(self.tiles)
+        if token not in order:
+            return
+        index = order.index(token)
+        target = index
+        if direction == "home":
+            target = 0
+        elif direction == "end":
+            target = len(order) - 1
+        elif direction == "left":
+            target = max(0, index - 1)
+        elif direction == "right":
+            target = min(len(order) - 1, index + 1)
+        elif direction == "up":
+            target = max(0, index - self.GRID_COLUMNS)
+        elif direction == "down":
+            candidate = index + self.GRID_COLUMNS
+            target = candidate if candidate < len(order) else index
+        tile = self.tiles[order[target]]
+        tile.setFocus(Qt.TabFocusReason)
+        self._set_active_token(tile.token)
+
+    def _refresh_preview(self) -> None:
+        if not self._compact or self._preview is None:
+            return
+        p = Theme.palette()
+        key = self._tile_key_for_value()
+        tile = self.tiles[key]
+        size = IconTile.ICON_SIZE + 8
+        pixmap: Optional[QPixmap] = None
+        if key == self.FILE_TOKEN and self._value.startswith("file:"):
+            icon = icon_from_file(self._value[5:], size)
+            if not icon.isNull():
+                pixmap = icon_pixmap(icon, size)
+        if pixmap is None or pixmap.isNull():
+            pixmap = tile._render(size, p.accent)
+        self._preview.setPixmap(pixmap)
+        self._preview.setStyleSheet(
+            f"QLabel#iconPickerPreview {{ background:{p.accent_soft}; "
+            f"border:1px solid {p.border}; border-radius:10px; }}"
+        )
 
     # ---------- 值语义 ----------
     # ""          自动（分类图标 / 程序图标）
@@ -2972,12 +3226,16 @@ class IconPicker(QWidget):
                 "图片文件 (*.png *.jpg *.jpeg *.bmp *.ico *.svg *.webp);;所有文件 (*.*)",
             )
             if not path:
+                # 点击已把候选芯片切到选中；取消选择文件时要退回原来的图标。
+                self._sync_tiles()
                 return
             token = f"file:{path}"
             self._file_name = path.replace("\\", "/").split("/")[-1]
         self._value = token
         self._sync_tiles()
         self._refresh_caption()
+        if self._compact and self._expanded:
+            self._set_expanded(False)
 
     def _sync_tiles(self) -> None:
         for token, tile in self.tiles.items():
@@ -2988,6 +3246,7 @@ class IconPicker(QWidget):
                 self.tiles[self.FILE_TOKEN].set_pixmap_override(icon_pixmap(icon, IconTile.ICON_SIZE))
         else:
             self.tiles[self.FILE_TOKEN].set_pixmap_override(None)
+        self._set_active_token(self._tile_key_for_value())
 
     def _refresh_caption(self) -> None:
         p = Theme.palette()
@@ -3002,7 +3261,22 @@ class IconPicker(QWidget):
             glyph = token[6:]
             text = f"当前：{GLYPH_NAMES.get(glyph, glyph)}"
         self.caption.setStyleSheet(f"color:{p.text_secondary}; background:transparent;")
-        self.caption.setText(text)
+        self.caption.setToolTip(text)
+        self.caption.setAccessibleName(text)
+        if self._compact and self._preview is not None:
+            self._preview.setAccessibleName(f"当前图标预览：{self.caption_plain_text(text)}")
+            self._preview.setToolTip(text)
+            self._refresh_preview()
+        if self.caption.width() > 40:
+            width = max(60, self.caption.width() - 2)
+        else:
+            reserved = 188 if self._compact else 4
+            width = max(60, self.width() - reserved)
+        self.caption.setText(self.caption.fontMetrics().elidedText(text, Qt.ElideMiddle, width))
+
+    @staticmethod
+    def caption_plain_text(text: str) -> str:
+        return text.removeprefix("当前：")
 
 
 class ColorSwatch(QLabel):
@@ -3096,6 +3370,8 @@ class ColorPicker(QWidget):
 class ToolDialog(_DialogBase):
     """工具添加 / 编辑面板。"""
 
+    AUTOFILL_IDLE_HINT = "选择程序后，自动补全空着的资料。"
+
     def __init__(
         self,
         categories: List[Category],
@@ -3106,15 +3382,18 @@ class ToolDialog(_DialogBase):
     ):
         super().__init__(
             "添加工具" if tool is None else "编辑工具",
-            "填写工具信息；选择程序后会自动读取名称、版本与详情。",
+            "先选择程序，空着的名称、版本与详情会自动补齐；再确认图标并保存。",
             parent,
-            width=560,
+            width=580,
         )
         self.tool = tool
         self.categories = categories
         self._initial_section_id = (tool.section_id if tool else section_id) or ""
 
-        self.icon_picker = IconPicker(tool.icon if tool else "", allow_program_icon=True, parent=self)
+        self.icon_picker = IconPicker(
+            tool.icon if tool else "", allow_program_icon=True, parent=self, compact=True
+        )
+        self.icon_picker.expandedChanged.connect(self._on_icon_expanded)
         self.name_edit = QLineEdit(tool.name if tool else "")
         self.name_edit.setObjectName("field")
         self.name_edit.setPlaceholderText("工具名称")
@@ -3144,15 +3423,44 @@ class ToolDialog(_DialogBase):
         self.path_edit = QLineEdit((tool.path or "") if tool else "")
         self.path_edit.setObjectName("field")
         self.path_edit.setPlaceholderText("选择 .exe 程序文件（可选）")
-        self.path_edit.editingFinished.connect(self._autofill_from_path)
+        self.path_edit.textEdited.connect(self._clear_autofill_hint)
+        self.path_edit.editingFinished.connect(lambda: self._autofill_from_path(notify=True))
         self.args_edit = QLineEdit(tool.args if tool else "")
         self.args_edit.setObjectName("field")
         self.args_edit.setPlaceholderText("启动参数（可选）")
+        self.autofill_hint = QLabel(self.AUTOFILL_IDLE_HINT)
+        self.autofill_hint.setObjectName("autofillHint")
+        self.autofill_hint.setWordWrap(False)
+        self.autofill_hint.setToolTip(self.AUTOFILL_IDLE_HINT)
+        self.autofill_hint.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
 
-        self.add_field("图标", self.icon_picker)
+        # 主路径先行：先选程序并读取信息，再确认名称和图标；其余选填项放后面。
+        path_row = QHBoxLayout()
+        path_row.setSpacing(8)
+        path_row.addWidget(self.path_edit, 1)
+        browse = QPushButton("浏览…")
+        browse.setObjectName("secondary")
+        browse.clicked.connect(self._browse)
+        path_row.addWidget(browse)
+        browse_folder = QPushButton("文件夹…")
+        browse_folder.setObjectName("secondary")
+        browse_folder.clicked.connect(self._browse_folder)
+        path_row.addWidget(browse_folder)
+        self.add_field("程序路径", path_row)
+
+        autofill_row = QHBoxLayout()
+        autofill_row.setSpacing(8)
+        autofill = QPushButton("读取程序信息")
+        autofill.setObjectName("secondary")
+        autofill.setToolTip("从程序文件读取名称、版本、发行商等，只填入空白项")
+        autofill.clicked.connect(lambda _checked=False: self._autofill_from_path(notify=True))
+        autofill_row.addWidget(autofill)
+        autofill_row.addWidget(self.autofill_hint, 1)
+        self.root.addLayout(autofill_row)
+
         self.add_field("名称", self.name_edit)
+        self.add_field("图标", self.icon_picker)
         self.add_field("描述", self.desc_edit)
-        self.add_field("详细介绍", self.detail_edit)
 
         # 版本与分类并排一行，控制对话框高度
         version_column = QVBoxLayout()
@@ -3173,28 +3481,7 @@ class ToolDialog(_DialogBase):
         pair_row.addLayout(category_column, 1)
         self.root.addLayout(pair_row)
         self.add_field("分栏", self.section_combo)
-
-        path_row = QHBoxLayout()
-        path_row.setSpacing(8)
-        path_row.addWidget(self.path_edit, 1)
-        browse = QPushButton("浏览…")
-        browse.setObjectName("secondary")
-        browse.clicked.connect(self._browse)
-        path_row.addWidget(browse)
-        browse_folder = QPushButton("文件夹…")
-        browse_folder.setObjectName("secondary")
-        browse_folder.clicked.connect(self._browse_folder)
-        path_row.addWidget(browse_folder)
-        self.add_field("程序路径", path_row)
-        autofill_row = QHBoxLayout()
-        autofill_row.setSpacing(8)
-        autofill = QPushButton("读取程序信息")
-        autofill.setObjectName("secondary")
-        autofill.setToolTip("从程序文件读取名称、版本、发行商等，只填入空白项")
-        autofill.clicked.connect(self._autofill_from_path)
-        autofill_row.addWidget(autofill)
-        autofill_row.addStretch(1)
-        self.root.addLayout(autofill_row)
+        self.add_field("详细介绍", self.detail_edit)
         self.add_field("启动参数", self.args_edit)
         self.add_buttons()
         # 编辑旧条目时顺手补齐此前空着的版本/详情，打开即可看到，取消则不落盘
@@ -3217,43 +3504,73 @@ class ToolDialog(_DialogBase):
         self.section_combo.setCurrentIndex(index if index >= 0 else 0)
         self.section_combo.blockSignals(False)
 
-    def _autofill_from_path(self) -> None:
+    def _set_autofill_hint(self, text: str) -> None:
+        self.autofill_hint.setText(text)
+        self.autofill_hint.setToolTip(text)
+
+    def _clear_autofill_hint(self, *_args) -> None:
+        self._set_autofill_hint(self.AUTOFILL_IDLE_HINT)
+
+    def _on_icon_expanded(self, _expanded: bool) -> None:
+        """图标区展开/收起后，让弹窗重新计算高度，页脚始终留在屏幕内。"""
+        self.root.invalidate()
+        self.root.activate()
+        self.body.adjustSize()
+        self._relayout()
+        QTimer.singleShot(0, self, self._relayout)
+
+    def _autofill_from_path(self, notify: bool = False) -> None:
         """从程序版本资源补全空白项；手动写过的内容永远不覆盖。"""
         raw = self.path_edit.text().strip()
         if not raw:
+            if notify:
+                self._set_autofill_hint("先在上方选择程序文件，再读取信息。")
             return
         resolved = resolve_launch_path(raw) or raw
         target = Path(resolved)
         if not target.exists():
+            if notify:
+                self._set_autofill_hint("找不到这个路径，请检查程序文件是否还在。")
             return
         if resolved != raw:
             self.path_edit.setText(resolved)
         self.path_edit.setCursorPosition(0)
         fields = program_fields(resolved)
+        filled: List[str] = []
         if not self.name_edit.text().strip() and fields.get("name"):
             self.name_edit.setText(fields["name"])
+            filled.append("名称")
         if not self.desc_edit.text().strip() and fields.get("description"):
             self.desc_edit.setText(fields["description"])
+            filled.append("描述")
         if not self.version_edit.text().strip() and fields.get("version"):
             self.version_edit.setText(fields["version"])
+            filled.append("版本")
         if not self.detail_edit.toPlainText().strip() and fields.get("detail"):
             self.detail_edit.setPlainText(fields["detail"])
+            filled.append("详情")
         # 导入软件默认展示程序自身图标：自动态时切到程序图标
         if not self.icon_picker.value():
             self.icon_picker.set_value(IconPicker.EXE_TOKEN)
+            filled.append("图标")
+        if notify:
+            if filled:
+                self._set_autofill_hint("已读取程序信息，自动填入：" + "、".join(filled) + "。")
+            else:
+                self._set_autofill_hint("已读取程序信息；已有内容保持不变，可按需修改。")
 
     def _browse(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "选择程序", "", FILE_DIALOG_FILTER)
         if path:
             path = resolve_launch_path(path) or path
             self.path_edit.setText(path)
-            self._autofill_from_path()
+            self._autofill_from_path(notify=True)
 
     def _browse_folder(self) -> None:
         path = QFileDialog.getExistingDirectory(self, "选择文件夹")
         if path:
             self.path_edit.setText(path)
-            self._autofill_from_path()
+            self._autofill_from_path(notify=True)
 
     def accept(self) -> None:  # noqa: D401
         if not self.name_edit.text().strip():
@@ -3331,7 +3648,7 @@ class CategoryDialog(_DialogBase):
             "添加分类" if category is None else "编辑分类",
             "分类用来组织你的工具；还可以在分类里再分栏。",
             parent,
-            width=560,
+            width=580,
         )
         self.category = category
         self.sections = [

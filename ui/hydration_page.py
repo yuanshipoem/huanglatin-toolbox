@@ -1340,15 +1340,17 @@ class HydrationPage(QWidget):
 
     def _apply_button_styles(self) -> None:
         p = Theme.palette()
+        controls = p.control_colors()
         record_font = _page_font(12, "demi")
         clear_font = _page_font(11, "medium")
         self._button_style = (
-            f'QPushButton#hydrationPrimary {{ background:{p.accent}; color:{p.accent_text}; '
-            f'border:1px solid {p.accent}; border-radius:10px; padding:8px 18px; '
+            f'QPushButton#hydrationPrimary {{ background:{controls["primary"]}; color:{p.accent_text}; '
+            f'border:1px solid {controls["primary"]}; border-radius:10px; padding:8px 18px; '
             f'font-family: "{record_font.family()}"; font-size: {Theme.px(12)}px; font-weight: 600; }}'
-            f"QPushButton#hydrationPrimary:hover {{ background:{_mix(p.accent, '#FFFFFF', 0.12).name()}; "
-            f"border-color:{_mix(p.accent, '#FFFFFF', 0.12).name()}; }}"
-            f"QPushButton#hydrationPrimary:pressed {{ background:{_mix(p.accent, '#000000', 0.12).name()}; }}"
+            f'QPushButton#hydrationPrimary:hover {{ background:{controls["hover"]}; '
+            f'border-color:{controls["hover"]}; }}'
+            f'QPushButton#hydrationPrimary:pressed {{ background:{controls["pressed"]}; '
+            f'border-color:{controls["pressed"]}; }}'
             f'QPushButton#hydrationClear {{ background:transparent; color:{p.text_secondary}; '
             f'border:none; padding:4px 6px; border-radius:6px; '
             f'font-family: "{clear_font.family()}"; font-size: {Theme.px(11)}px; font-weight: 500; }}'

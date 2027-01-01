@@ -68,9 +68,10 @@ def _pixel_path(rect: QRectF, cut: float) -> QPainterPath:
 def _palette(dark: bool) -> Dict[str, str]:
     """小精灵页复用当前主题的表面、文字和交互色；只保留像素舞台自己的配色。"""
     p = Theme.palette()
+    controls = p.control_colors()
     shared = {
-        "primary": p.accent, "primary_hover": p.accent_hover,
-        "primary_pressed": p.primary_pressed or p.accent_hover or p.accent,
+        "primary": controls["primary"], "primary_hover": controls["hover"],
+        "primary_pressed": controls["pressed"],
         "primary_fg": p.accent_text, "focus": p.focus,
         "accent": p.accent, "accent_soft": p.accent_soft, "text": p.text,
         "muted": p.text_secondary, "orange": p.accent, "line": p.border,
@@ -141,9 +142,9 @@ def _palette(dark: bool) -> Dict[str, str]:
         "button_hover": p.surface_hover,
         "disabled_bg": p.surface_alt,
         "disabled_line": p.border,
-        "primary": p.accent,
-        "primary_hover": p.accent_hover,
-        "primary_pressed": p.accent,
+        "primary": controls["primary"],
+        "primary_hover": controls["hover"],
+        "primary_pressed": controls["pressed"],
         "primary_fg": p.accent_text,
         "focus_contrast": p.accent_text,
         "track": "#D6C39E",

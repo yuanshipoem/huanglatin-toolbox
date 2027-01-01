@@ -37,6 +37,7 @@ from PySide6.QtCore import (
     Signal,
 )
 from PySide6.QtGui import (
+    QAction,
     QColor,
     QCursor,
     QDesktopServices,
@@ -71,6 +72,7 @@ from PySide6.QtWidgets import (
     QStackedWidget,
     QSystemTrayIcon,
     QTextEdit,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -603,12 +605,29 @@ class MainWindow(QWidget):
         self.search_edit = QLineEdit()
         self.search_edit.setObjectName("search")
         self.search_edit.setPlaceholderText("搜索工具 · 拼音")
+        # 至少容纳 32×32 的清除热区与上下留白；无全局样式表时也不能挤成 22px 高。
+        self.search_edit.setMinimumHeight(36)
         self.search_edit.setToolTip("↑↓ 选择 · Enter 启动 · Esc 清空（Ctrl+F 聚焦）")
         self.search_edit.installEventFilter(self)
         self.search_edit.addAction(glyph_icon("search", 16), QLineEdit.LeadingPosition)
-        self.search_action = self.search_edit.addAction(glyph_icon("clear", 14), QLineEdit.TrailingPosition)
+        # QLineEdit 自带的尾部动作只有约 22×18，既是低视力用户的难点，也不便触屏。
+        # 用同属搜索框的 32×32 按钮接管清空动作：动作的可见性、图标与提示仍同源。
+        self.search_action = QAction(glyph_icon("clear", 14), "清空搜索", self)
+        self.search_action.setToolTip("清空搜索")
         self.search_action.setVisible(False)
-        self.search_action.triggered.connect(self.search_edit.clear)
+        self.search_action.triggered.connect(self._clear_search_button_clicked)
+        self.search_clear_button = QToolButton(self.search_edit)
+        self.search_clear_button.setObjectName("searchClearButton")
+        self.search_clear_button.setDefaultAction(self.search_action)
+        self.search_action.changed.connect(self._sync_search_clear_button_visibility)
+        self.search_clear_button.setAutoRaise(True)
+        self.search_clear_button.setIconSize(QSize(16, 16))
+        self.search_clear_button.setFixedSize(32, 32)
+        self.search_clear_button.setCursor(QCursor(Qt.PointingHandCursor))
+        self.search_clear_button.setAccessibleName("清空搜索")
+        # 不依赖 QLineEdit 的私有尾部按钮几何；尺寸或字体变化后仍贴右缘并留在框内。
+        self.search_clear_button.move(self.search_edit.width() - self.search_clear_button.width() - 2, 2)
+        self.search_clear_button.setFocusPolicy(Qt.TabFocus)
         self.search_edit.textChanged.connect(self._on_search)
         layout.addWidget(self.search_edit)
 
@@ -640,6 +659,7 @@ class MainWindow(QWidget):
         style_control(self.add_category_button, "icon")
         self.add_category_button.setIcon(glyph_icon("plus", 15))
         self.add_category_button.setToolTip("添加分类")
+        self.add_category_button.setAccessibleName("添加分类")
         self.add_category_button.setFixedSize(26, 26)
         self.add_category_button.clicked.connect(lambda: self.open_category_dialog(None))
         self.add_category_button.hide()
@@ -3384,25 +3404,27 @@ class MainWindow(QWidget):
         self._on_launch(tool.id)
         return True
 
-    def eventFilter(self, obj, event) -> bool:  # noqa: N802
-        """搜索框键盘导航：↑↓ 选择、Enter 启动、Esc 清空。"""
-        if obj is getattr(self, "search_edit", None) and event.type() == QEvent.KeyPress:
-            key = event.key()
-            modifiers = event.modifiers()
-            if key in (Qt.Key_Down, Qt.Key_Up):
-                self._move_search_selection(1 if key == Qt.Key_Down else -1)
-                return True
-            if modifiers & Qt.ControlModifier and key in (Qt.Key_N, Qt.Key_P):
-                self._move_search_selection(1 if key == Qt.Key_N else -1)
-                return True
-            if key in (Qt.Key_Return, Qt.Key_Enter):
-                self._launch_search_selection()
-                return True
-            if key == Qt.Key_Escape:
-                if self.search_edit.text():
-                    self.search_edit.clear()
-                return True
-        return super().eventFilter(obj, event)
+    def _position_search_clear_button(self) -> None:
+        """让清除按钮贴住输入框右缘，但不越出可点击的父控件区域。"""
+        button = getattr(self, "search_clear_button", None)
+        edit = getattr(self, "search_edit", None)
+        if button is None or edit is None:
+            return
+        x = max(0, edit.width() - button.width() - 2)
+        y = max(0, (edit.height() - button.height()) // 2)
+        button.move(x, y)
+
+    def _sync_search_clear_button_visibility(self) -> None:
+        """自定义子按钮不随 QAction 自动隐藏，显式镜像动作的可见性。"""
+        button = getattr(self, "search_clear_button", None)
+        action = getattr(self, "search_action", None)
+        if button is not None and action is not None:
+            button.setVisible(action.isVisible())
+
+    def _clear_search_button_clicked(self) -> None:
+        self.search_edit.clear()
+        # 按钮随搜索词清空而隐藏，焦点回到输入框，键盘用户可以继续输入。
+        self.search_edit.setFocus(Qt.OtherFocusReason)
 
     def _clear_search(self) -> None:
         if self.search_edit.text():
@@ -4148,7 +4170,25 @@ class MainWindow(QWidget):
             grid.setAcceptDrops(True)
             grid.installEventFilter(self)
 
-    def eventFilter(self, obj, event) -> bool:
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        if obj is getattr(self, "search_edit", None) and event.type() in (QEvent.Resize, QEvent.Show):
+            self._position_search_clear_button()
+        if obj is getattr(self, "search_edit", None) and event.type() == QEvent.KeyPress:
+            key = event.key()
+            modifiers = event.modifiers()
+            if key in (Qt.Key_Down, Qt.Key_Up):
+                self._move_search_selection(1 if key == Qt.Key_Down else -1)
+                return True
+            if modifiers & Qt.ControlModifier and key in (Qt.Key_N, Qt.Key_P):
+                self._move_search_selection(1 if key == Qt.Key_N else -1)
+                return True
+            if key in (Qt.Key_Return, Qt.Key_Enter):
+                self._launch_search_selection()
+                return True
+            if key == Qt.Key_Escape:
+                if self.search_edit.text():
+                    self.search_edit.clear()
+                return True
         if self._handle_window_resize_event(event):
             return True
         if self._custom_mode and obj.property("customDropTarget") and event.type() in (

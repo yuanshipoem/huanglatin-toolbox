@@ -298,6 +298,7 @@ class QuitDialog(QDialog):
 
     def _apply_sheet(self) -> None:
         p = Theme.palette()
+        controls = p.control_colors()
         self.shell.setStyleSheet(
             f"QFrame#quitShell {{ background:{p.window}; "
             f"border:1px solid {p.border}; border-radius:18px; }}"
@@ -310,10 +311,11 @@ class QuitDialog(QDialog):
         # 取消：强调按钮，安全默认
         self.cancel_button.setStyleSheet(
             "QPushButton#quitSafe {"
-            f"background:{p.accent}; color:{p.accent_text}; "
+            f"background:{controls['primary']}; color:{p.accent_text}; "
             "border:1px solid transparent; border-radius:9px; font-size:12px; font-weight:600;"
             "}"
-            f"QPushButton#quitSafe:hover {{ background:{QColor(p.accent).lighter(115).name()}; }}"
+            f"QPushButton#quitSafe:hover {{ background:{controls['hover']}; }}"
+            f"QPushButton#quitSafe:pressed {{ background:{controls['pressed']}; }}"
             f"QPushButton#quitSafe:focus {{ border:2px solid {p.text_tertiary}; }}"
         )
         # 退出：危险描边次级，必须主动点
@@ -336,7 +338,7 @@ class QuitDialog(QDialog):
             f"border:1px solid {p.border}; background:{indicator_bg};"
             "}"
             "QCheckBox#quitRemember::indicator:checked {"
-            f"background:{p.accent}; border:1px solid {p.accent};"
+            f"background:{controls['primary']}; border:1px solid {controls['primary']};"
             "}"
             "QCheckBox#quitRemember::indicator:hover {"
             f"border:1px solid {p.accent};"

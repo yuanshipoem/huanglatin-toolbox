@@ -47,13 +47,14 @@ class UpdatePanel(QWidget):
         layout.setSpacing(10)
 
         p = Theme.palette()
+        controls = p.control_colors()
         self.status_card = QFrame()
         self.status_card.setObjectName("selfUpdateCard")
         self.status_card.setAttribute(Qt.WA_StyledBackground, True)
         self.status_card.setStyleSheet(
             f"QFrame#selfUpdateCard {{ background:{p.surface}; border:1px solid {p.border}; border-radius:11px; }}"
             f"QProgressBar {{ border:none; border-radius:3px; background:{p.surface_alt}; height:6px; text-align:center; }}"
-            f"QProgressBar::chunk {{ background:{p.accent}; border-radius:3px; }}"
+            f"QProgressBar::chunk {{ background:{controls['primary']}; border-radius:3px; }}"
         )
         status_layout = QVBoxLayout(self.status_card)
         status_layout.setContentsMargins(16, 13, 16, 13)
