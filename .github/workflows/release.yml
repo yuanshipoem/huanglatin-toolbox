@@ -4,6 +4,13 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      allow_unsigned:
+        description: "应急发布：明确允许 Windows 未签名版本（仍需更新清单签名；仅在缺少代码签名证书时使用）"
+        required: false
+        default: false
+        type: boolean
 
 # 构建任务只读；只有校验产物后的独立发布任务可以写 Release。
 permissions:
@@ -17,6 +24,8 @@ jobs:
   build:
     runs-on: windows-latest
     timeout-minutes: 60
+    outputs:
+      unsigned: ${{ steps.signing.outputs.unsigned }}
     permissions:
       contents: read
     env:
@@ -64,13 +73,20 @@ jobs:
           "HUANGLATIN_ISCC=$($iscc.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8NoBOM
 
       - name: Decode required signing certificate
+        id: signing
         shell: pwsh
         env:
           SIGN_B64: ${{ secrets.HUANGLATIN_SIGN_CERT_BASE64 }}
         run: |
           if ([string]::IsNullOrWhiteSpace($env:SIGN_B64)) {
-            Write-Error "未配置 HUANGLATIN_SIGN_CERT_BASE64，拒绝生成未签名正式版本"
-            exit 1
+            if ("${{ inputs.allow_unsigned }}" -ne "true") {
+              Write-Error "未配置 HUANGLATIN_SIGN_CERT_BASE64，拒绝生成未签名正式版本；如确需无证书应急发布，请由维护者手动触发并显式勾选 allow_unsigned=true"
+              exit 1
+            }
+            Write-Warning "维护者已显式选择无 Windows 证书应急发布；本次不会生成 Windows 数字签名，Release 将置顶披露。"
+            "HUANGLATIN_UNSIGNED_RELEASE=1" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8NoBOM
+            "unsigned=1" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8NoBOM
+            exit 0
           }
           $path = Join-Path $env:RUNNER_TEMP "huanglatin-signing.pfx"
           [IO.File]::WriteAllBytes($path, [Convert]::FromBase64String($env:SIGN_B64))
@@ -86,7 +102,12 @@ jobs:
             Write-Error "未配置 HUANGLATIN_UPDATE_SIGNING_KEY，拒绝发布无法自动更新的版本"
             exit 1
           }
-          python tools/build_release.py --require-sign --require-update-signing
+          if ($env:HUANGLATIN_UNSIGNED_RELEASE -eq "1") {
+            python tools/build_release.py --skip-sign --require-update-signing
+          } else {
+            python tools/build_release.py --require-sign --require-update-signing
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Verify signed update manifest
         shell: pwsh
@@ -100,6 +121,10 @@ jobs:
             "dist/HuangLatinToolbox.exe",
             "dist/HuangLatinToolbox-Setup-$version.exe"
           )
+          if ($env:HUANGLATIN_UNSIGNED_RELEASE -eq "1") {
+            Write-Warning "本次为显式应急发布：更新清单签名已验证，但程序与安装包未做 Windows Authenticode 签名，不声称它们已签名。"
+            $files = @()
+          }
           foreach ($file in $files) {
             $sig = Get-AuthenticodeSignature -FilePath $file
             if ($sig.Status -ne "Valid") {
@@ -199,13 +224,25 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          UNSIGNED_RELEASE: ${{ needs.build.outputs.unsigned }}
         run: |
           set -euo pipefail
           version="${GITHUB_REF_NAME#v}"
+          notes_file="docs/release-notes.md"
+          if [ "${UNSIGNED_RELEASE}" = "1" ]; then
+            notes_file="$RUNNER_TEMP/release-notes-final.md"
+            cat > "$notes_file" <<'EOF'
+          > [!WARNING]
+          > **本版本 Windows 程序与安装包未做 Authenticode 数字签名。**
+          > 仓库没有配置 Windows 代码签名证书；本次由维护者在 Actions 中显式选择无证书应急发布。程序仍会正常检查并安装带 Ed25519 签名的更新清单，发布前也通过了真实安装、跨版本升级、卸载与启动自检。Windows 可能在下载或运行时显示“未知发布者”提示。校验值请看 Release 附件中的 `SHA256SUMS.txt`。
+
+          EOF
+            cat docs/release-notes.md >> "$notes_file"
+          fi
           gh release create "$GITHUB_REF_NAME" \
             --verify-tag \
             --title "黄拉丁工具箱 $version" \
-            --notes-file docs/release-notes.md \
+            --notes-file "$notes_file" \
             release-files/HuangLatinToolbox-Setup-*.exe \
             release-files/HuangLatinToolbox.exe \
             release-files/SHA256SUMS.txt \

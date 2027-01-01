@@ -1,4 +1,4 @@
-"""发布流水线的安全边界：只从标签构建、必须签名、最小权限、依赖冻结。"""
+"""发布流水线的安全边界：签名优先、应急签名缺失必须显式披露、最小权限。"""
 
 from __future__ import annotations
 
@@ -16,7 +16,9 @@ LOCK = (ROOT / "requirements-release.txt").read_text(encoding="utf-8")
 
 
 def test_release_runs_only_for_version_tags_with_concurrency_guard():
-    assert "workflow_dispatch" not in WORKFLOW
+    assert "workflow_dispatch:" in WORKFLOW
+    assert "allow_unsigned:" in WORKFLOW and "default: false" in WORKFLOW
+    assert "手动触发并显式勾选 allow_unsigned=true" in WORKFLOW
     assert '      - "v*"' in WORKFLOW
     assert "permissions:\n  contents: read" in WORKFLOW
     assert "cancel-in-progress: false" in WORKFLOW
@@ -40,14 +42,22 @@ def test_build_is_read_only_and_only_the_separate_publish_job_can_write():
     assert "if: startsWith(github.ref, 'refs/tags/v')" in publish
 
 
-def test_release_cannot_be_built_without_both_real_signatures():
+def test_release_requires_real_signatures_unless_maintainer_explicitly_allows_unsigned():
     assert "HUANGLATIN_UPDATE_SIGNING_KEY" in WORKFLOW
     assert "--require-sign --require-update-signing" in WORKFLOW
-    assert "--skip-sign" not in WORKFLOW
+    # 只允许工作流内唯一的应急分支使用 skip-sign，且仍强制更新清单签名。
+    assert WORKFLOW.count("--skip-sign") == 1
+    assert "--skip-sign --require-update-signing" in WORKFLOW
+    assert 'if ("${{ inputs.allow_unsigned }}" -ne "true")' in WORKFLOW
+    assert 'if ($env:HUANGLATIN_UNSIGNED_RELEASE -eq "1")' in WORKFLOW
     assert WORKFLOW.count("未配置 HUANGLATIN_SIGN_CERT_BASE64") == 1
     assert "拒绝生成未签名正式版本" in WORKFLOW
     assert "Get-AuthenticodeSignature" in WORKFLOW
     assert 'if ($sig.Status -ne "Valid")' in WORKFLOW
+    assert "不声称它们已签名" in WORKFLOW
+    assert "UNSIGNED_RELEASE: ${{ needs.build.outputs.unsigned }}" in WORKFLOW
+    assert "未做 Authenticode 数字签名" in WORKFLOW
+    assert "--notes-file \"$notes_file\"" in WORKFLOW
     assert "tools/verify_update_manifest.py" in WORKFLOW
     assert "tools/smoke_release.py" in WORKFLOW
 
